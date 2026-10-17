@@ -263,11 +263,17 @@ func (p *DB) StagePreProduction(ctx context.Context, indexName, method string, t
 	// 1. Query Stage-1 survivors from latest run with their Markov persistence and score trajectory
 	query := `
 WITH recent_runs AS (
-    SELECT as_of_date 
+    SELECT as_of_date, ROW_NUMBER() OVER (ORDER BY as_of_date DESC) as rn
     FROM pit_runs 
     WHERE index_name = ? AND method = ? AND as_of_date <= ?
     ORDER BY as_of_date DESC 
     LIMIT 5
+),
+t_dates AS (
+    SELECT 
+        MAX(CASE WHEN rn = 2 THEN as_of_date END) AS d_t1,
+        MAX(CASE WHEN rn = 4 THEN as_of_date END) AS d_t3
+    FROM recent_runs
 ),
 candidate_history AS (
     SELECT 
@@ -275,9 +281,12 @@ candidate_history AS (
         COUNT(DISTINCT c.as_of_date) AS runs_present,
         SUM(CASE WHEN c.passed_stage1 THEN 1 ELSE 0 END) AS runs_passed,
         AVG(c.raw_score) AS avg_score,
-        STDDEV_POP(c.raw_score) AS std_score
+        STDDEV_POP(c.raw_score) AS std_score,
+        MAX(CASE WHEN c.as_of_date = d.d_t1 AND c.passed_stage1 AND NOT COALESCE(c.data_fetch_failed, false) THEN c.raw_score END) AS s_t1,
+        MAX(CASE WHEN c.as_of_date = d.d_t3 AND c.passed_stage1 AND NOT COALESCE(c.data_fetch_failed, false) THEN c.raw_score END) AS s_t3
     FROM pit_candidate_scores c
     JOIN recent_runs r ON c.as_of_date = r.as_of_date
+    CROSS JOIN t_dates d
     WHERE c.index_name = ? AND c.method = ?
     GROUP BY c.ticker
 ),
@@ -295,7 +304,9 @@ latest_candidates AS (
         CASE 
             WHEN COALESCE(h.avg_score, 0) > 0 THEN COALESCE(h.std_score, 0) / h.avg_score 
             ELSE 0.0 
-        END AS score_cv
+        END AS score_cv,
+        CASE WHEN h.s_t1 IS NOT NULL AND h.s_t1 > 0 THEN c.raw_score - h.s_t1 ELSE NULL END AS delta_1d,
+        CASE WHEN h.s_t3 IS NOT NULL AND h.s_t3 > 0 THEN c.raw_score - h.s_t3 ELSE NULL END AS delta_3d
     FROM v_pit_candidate_scores c
     LEFT JOIN candidate_history h ON c.ticker = h.ticker
     WHERE c.as_of_date = ?
@@ -314,7 +325,9 @@ SELECT
     delivery_delta,
     rvol_z_score,
     persistence_streak,
-    score_cv
+    score_cv,
+    delta_1d,
+    delta_3d
 FROM latest_candidates
 WHERE persistence_streak >= 1
 ORDER BY raw_score DESC;
@@ -328,6 +341,7 @@ ORDER BY raw_score DESC;
 	for rows.Next() {
 		var cand StagedCandidate
 		var eff, rvol float64
+		var d1Ptr, d3Ptr *float64
 		if err := rows.Scan(
 			&cand.Ticker,
 			&cand.Sector,
@@ -339,7 +353,21 @@ ORDER BY raw_score DESC;
 			&rvol,
 			&cand.PersistenceStreak,
 			&cand.ScoreCV,
+			&d1Ptr,
+			&d3Ptr,
 		); err == nil {
+			// Automated FADE-SHARP & Distribution Quarantine Rule (v4.1.2 Canonical):
+			// 1. 1D score drop <= -4.0pt (unless Tight-Coil Guard holds: VCP <= 0.75, Deliv > 0, drop > -10.0pt)
+			// 2. 3D score bleed <= -8.0pt (unless Rebound Guard holds: 1D >= +3.0pt, VCP <= 0.75, Deliv > 0)
+			// 3. Heavy delivery outflow <= -8.0%
+			isTightCoil := d1Ptr != nil && *d1Ptr > -10.0 && cand.VCPRatio <= 0.75 && cand.DeliveryDelta > 0
+			isRebound := d1Ptr != nil && *d1Ptr >= 3.0 && cand.VCPRatio <= 0.75 && cand.DeliveryDelta > 0
+			isQuarantined := (d1Ptr != nil && *d1Ptr <= -4.0 && !isTightCoil) ||
+				(d3Ptr != nil && *d3Ptr <= -8.0 && !isRebound) ||
+				cand.DeliveryDelta <= -0.08
+			if isQuarantined {
+				continue
+			}
 			cand.SetupQuality = CalculateSetupQuality(cand.CompositeRS, cand.VCPRatio)
 			cand.IgnitionCode, cand.IgnitionSignal = GetIgnitionStatus(cand.DeliveryDelta)
 			rawCandidates = append(rawCandidates, cand)

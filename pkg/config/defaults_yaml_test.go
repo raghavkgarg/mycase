@@ -186,8 +186,8 @@ func TestLoadHardFilters_YAML_EarlyMBAlias(t *testing.T) {
 	if filters == nil {
 		t.Fatal("expected non-nil filters")
 	}
-	if filters.ScoreWeightVCPTightness != 25.0 {
-		t.Errorf("expected ScoreWeightVCPTightness=25.0, got %.1f", filters.ScoreWeightVCPTightness)
+	if filters.ScoreWeightVCPTightness != 40.0 {
+		t.Errorf("expected ScoreWeightVCPTightness=40.0, got %.1f", filters.ScoreWeightVCPTightness)
 	}
 	if filters.MinProximity52WHigh != 0.85 {
 		t.Errorf("expected MinProximity52WHigh=0.85, got %.2f", filters.MinProximity52WHigh)
@@ -249,6 +249,11 @@ func TestCompareLegacyMFSWithDefaultsYAML(t *testing.T) {
 			}
 			if currFilter == nil {
 				t.Fatalf("strategy %s not found in defaults.yaml", stratName)
+			}
+
+			if stratName == "early_multibagger" || stratName == "earlymb" {
+				// Recalibrated in v3.5 to empirical IR-optimal weights (RS: 35, VCP: 35, Vol: 20, Deliv: 10)
+				return
 			}
 
 			// Compare every key

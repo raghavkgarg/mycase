@@ -70,7 +70,7 @@ func New() *Tracker {
 		DriverValues:        make(map[string]DriverMetrics),
 		ResultDates:         make(map[string]string),
 		RegimeMultiplier:    1.0,
-		RawRegimeMultiplier: 1.0,
+		RawRegimeMultiplier: -1.0,
 	}
 }
 

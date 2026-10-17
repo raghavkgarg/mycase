@@ -34,7 +34,8 @@ var PickCommand = &cli.Command{
 		&cli.IntFlag{Name: "cooldown-days", Value: 30, Usage: "Days to bar recently exited holdings from re-entering (anti-churn)"},
 		&cli.IntFlag{Name: "cooldown-bypass-rank", Value: 5, Usage: "High-conviction rank threshold that bypasses the re-entry cooldown"},
 		&cli.StringFlag{Name: "name", Usage: "Custom display name for output files"},
-		&cli.StringFlag{Name: "out", Usage: "Custom output CSV path"},
+		&cli.StringFlag{Name: "out", Usage: "Custom output path (CSV for pick, text report file for --analysis)"},
+		&cli.StringFlag{Name: "report", Aliases: []string{"r"}, Usage: "Save analysis output to text file (provide path, or 'auto' for auto-timestamped report/EMB_MMDDYY_HHMMSS.txt)"},
 		&cli.BoolFlag{Name: "force", Aliases: []string{"F"}, Usage: "Force re-running stock pick calculation even if snapshot already exists"},
 		&cli.BoolFlag{Name: "analysis", Aliases: []string{"a"}, Usage: "Run deep quantitative deduction analysis using DuckDB"},
 		&cli.StringFlag{Name: "market", Aliases: []string{"mkt"}, Usage: "Target market: 'india' or 'us' (defaults to config/defaults.json or auto-detected from --index)"},
@@ -44,7 +45,11 @@ var PickCommand = &cli.Command{
 
 func runPick(ctx context.Context, c *cli.Command) error {
 	if c.Bool("analysis") {
-		return RunPitAnalysisDirect(ctx, c.String("index"), c.String("method"), c.String("market"))
+		reportPath := c.String("report")
+		if reportPath == "" {
+			reportPath = c.String("out")
+		}
+		return RunPitAnalysisWithReport(ctx, c.String("index"), c.String("method"), 60, reportPath, c.String("market"))
 	}
 	opts := pickOptsFromCmd(c)
 
@@ -206,6 +211,28 @@ func runPickWithOpts(ctx context.Context, opts *stockpicker.Options) error {
 	if opts.Clock.Loc == nil {
 		opts.Clock = broker.TradingClock()
 	}
+
+	// For Early Multibagger strategy, load quarantined tickers and prior Stage-1 survivors from PIT database.
+	if opts.Method == "earlymb" || opts.Method == "early_multibagger" {
+		if pitDB, dbErr := pithistory.Open(""); dbErr == nil {
+			targetDate := opts.AsOfDate
+			if targetDate == "" {
+				targetDate = opts.Clock.SettlementDate(time.Now()).Format("2006-01-02")
+			}
+			if opts.QuarantinedTickers == nil {
+				if qMap, qErr := pitDB.GetQuarantinedTickers(ctx, opts.IndexName, opts.Method, targetDate); qErr == nil && len(qMap) > 0 {
+					opts.QuarantinedTickers = qMap
+				}
+			}
+			if opts.PriorStage1Survivors == nil {
+				if sMap, sErr := pitDB.GetPriorStage1Survivors(ctx, opts.IndexName, opts.Method, targetDate); sErr == nil && len(sMap) > 0 {
+					opts.PriorStage1Survivors = sMap
+				}
+			}
+			pitDB.Close()
+		}
+	}
+
 	result, err := stockpicker.RunWithResult(ctx, opts)
 	if err != nil {
 		return err

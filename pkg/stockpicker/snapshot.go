@@ -42,7 +42,7 @@ type PITRunSnapshot struct {
 	IndexName         string                          `json:"index_name"`
 	Method            string                          `json:"method"`
 	RegimeMultiplier  float64                         `json:"regime_multiplier"`
-	RRaw              float64                         `json:"r_raw,omitempty"`
+	RRaw              float64                         `json:"r_raw"`
 	REff              float64                         `json:"r_eff,omitempty"`
 	HurdleRawPts      float64                         `json:"hurdle_raw_pts,omitempty"`
 	SelectionPolicy   string                          `json:"selection_policy,omitempty"`

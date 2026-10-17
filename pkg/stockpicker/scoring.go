@@ -1037,6 +1037,7 @@ type SmartHysteresisConfig struct {
 	RequireGrowthAcceleration bool    // if true, buffer grace is forfeited if sales growth decelerates (TTM < 3Y CAGR)
 	EnableSentryGate          bool    // if true, enforces Sentry Level-3 technical health gate (price >= 0.95*SMA200 and DD <= 20%)
 	AsOfDate                  string  // target market settlement date (YYYY-MM-DD)
+	QuarantinedTickers        map[string]string // tickers quarantined due to momentum collapse, rapid fade, or distribution (ticker -> reason)
 }
 
 func resolveSmartHysteresis(scores map[string]float64, fundamentals map[string]yfinance.Fundamentals, smartHysteresis []SmartHysteresisConfig) SmartHysteresisConfig {
@@ -1063,6 +1064,9 @@ func resolveSmartHysteresis(scores map[string]float64, fundamentals map[string]y
 		}
 		cfg.RequireGrowthAcceleration = custom.RequireGrowthAcceleration
 		cfg.EnableSentryGate = custom.EnableSentryGate
+		if custom.QuarantinedTickers != nil {
+			cfg.QuarantinedTickers = custom.QuarantinedTickers
+		}
 	}
 	return cfg
 }
@@ -1423,10 +1427,10 @@ func ScoreEarlyMultibagger(
 		f := fundamentals[t]
 		hist := fullHistory[t]
 
-		wIdioRS := 25.0
-		wVCP := 25.0
-		wVol := 25.0
-		wDeliv := 25.0
+		wIdioRS := 40.0
+		wVCP := 40.0
+		wVol := 10.0
+		wDeliv := 10.0
 
 		if hardFilters != nil {
 			if hardFilters.ScoreWeightIdiosyncraticRS > 0 {
@@ -1467,7 +1471,32 @@ func ScoreEarlyMultibagger(
 		delivDelta, _, _, _ := yfinance.GetDeliveryDelta(f.DeliveryHistory, settledDate, 0)
 		p4 := NormScore(delivDelta, DeliveryDeltaBounds, wDeliv, false)
 
-		raw := p1 + p2 + p3 + p4
+		// Dampen speculative intraday churn in Pillar 3
+		p3 = ApplyDeliveryQualityToPillar3(p3, delivDelta)
+
+		// 1. Compute orthogonal 4-pillar sum (Range: 0.0 - 100.0)
+		pillarsSum := p1 + p2 + p3 + p4
+
+		// 2. Apply non-linear structural interaction modifiers
+		var closePx, sma20, atr10 float64
+		ret1d := 0.0
+		if hist != nil && len(hist.Closes) > 0 {
+			closePx, sma20, atr10 = CalculateSMA20AndATR10(hist.Closes, hist.Opens)
+			if len(hist.Closes) >= 2 && hist.Closes[len(hist.Closes)-2] > 0 {
+				prevC := hist.Closes[len(hist.Closes)-2]
+				currC := hist.Closes[len(hist.Closes)-1]
+				ret1d = (currC - prevC) / prevC
+			}
+		}
+		mod, _, _, _ := CalculateInteractionModifiers(vcpRatio, delivDelta, closePx, sma20, atr10, ret1d)
+		finalRawScore := math.Round(pillarsSum*mod*10.0) / 10.0
+
+		// 3. Bound score within [0.0, 100.0]
+		if finalRawScore > 100.0 {
+			finalRawScore = 100.0
+		} else if finalRawScore < 0.0 {
+			finalRawScore = 0.0
+		}
 
 		// Base duration graduated multiplier:
 		// 0-1 week base: multiplier x0.50
@@ -1483,7 +1512,17 @@ func ScoreEarlyMultibagger(
 			baseMult = BaseDurationMultiplier(weeks)
 		}
 
-		scores[t] = raw * baseMult
+		// Working capital graduated penalty:
+		// DSO expansion between 15% and 20% triggers a 0.90x scoring discount
+		dsoMult := 1.0
+		if _, dsoPrev, dsoLatest := yfinance.CalculateDSO(&f); dsoPrev > 0 {
+			dsoDeltaPct := ((dsoLatest - dsoPrev) / dsoPrev) * 100.0
+			if dsoDeltaPct > 15.0 && dsoDeltaPct <= 20.0 {
+				dsoMult = 0.90
+			}
+		}
+
+		scores[t] = finalRawScore * baseMult * dsoMult
 	}
 
 	sort.Slice(activeKeys, func(i, j int) bool {
@@ -1629,6 +1668,31 @@ func SelectTopNEarlyMultibaggerWithCooldown(
 		}
 		tracker.RecordAdditionDriver(t, driverStr)
 
+		// Automated Institutional Distribution Quarantine:
+		// Stocks experiencing severe delivery outflow (delivDelta <= -0.08) are barred from new selection
+		if (existingHoldings == nil || existingHoldings[t] <= 0) && delivDelta <= -0.08 {
+			tracker.RecordCooldownDrop(t, fmt.Sprintf("Quarantined: Institutional delivery distribution (Deliv Δ %+.1f%% <= -8.0%%)", delivDelta*100.0))
+			continue
+		}
+
+		// Automated FADE-SHARP / Momentum Quarantine:
+		// Stocks experiencing sharp score collapse (1D <= -4.0pt or 3D <= -8.0pt) are barred from new selection
+		if (existingHoldings == nil || existingHoldings[t] <= 0) && len(smartHysteresis) > 0 && smartHysteresis[0].QuarantinedTickers != nil {
+			cleanSym := strings.TrimPrefix(t, "NSE:")
+			cleanSym = strings.TrimPrefix(cleanSym, "BSE:")
+			qReason, isQuar := smartHysteresis[0].QuarantinedTickers[t]
+			if !isQuar {
+				qReason, isQuar = smartHysteresis[0].QuarantinedTickers[cleanSym]
+			}
+			if !isQuar {
+				qReason, isQuar = smartHysteresis[0].QuarantinedTickers["NSE:"+cleanSym]
+			}
+			if isQuar {
+				tracker.RecordCooldownDrop(t, fmt.Sprintf("Quarantined: %s", qReason))
+				continue
+			}
+		}
+
 		secMax := hardFilters.GetMaxStocksForSector(sec)
 		if sectorCounts[sec] >= secMax {
 			tracker.RecordSectorCapDrop(t, sec, sectorTopTickers[sec])
@@ -1669,4 +1733,93 @@ func BaseDurationMultiplier(weeksInZone int) float64 {
 	default:
 		return 0.50
 	}
+}
+
+// CalculatePivotProximityDampener scores the entry timing relative to base formation.
+// - Awards up to +15% boost for entries tightly coiled around 20-SMA (|Z| <= 0.5 ATR10)
+// - Penalizes overextended momentum (Z > 1.5 ATR10) down to a 0.50x floor
+// - Penalizes structural base breakdowns (Z < -1.5 ATR10) down to a 0.60x floor
+func CalculatePivotProximityDampener(closePx, sma20, atr10 float64) float64 {
+	if atr10 <= 0.0 || sma20 <= 0.0 {
+		return 1.0
+	}
+
+	zBase := (closePx - sma20) / atr10
+
+	switch {
+	// 1. Ideal Base Pivot Coil: Price within +/- 0.5 ATR of 20-SMA
+	case zBase >= -0.5 && zBase <= 0.5:
+		return 1.15
+
+	// 2. Initial Breakout Thrust: +0.5 to +1.5 ATR
+	case zBase > 0.5 && zBase <= 1.5:
+		// Linear slope from 1.15x down to 1.00x
+		return 1.15 - 0.15*(zBase-0.5)
+
+	// 3. Overextended Impulse Wave: Z > 1.5 ATR
+	case zBase > 1.5:
+		// Shaves 25% per ATR above 1.5, floor at 0.50x
+		return math.Max(0.50, 1.00-0.25*(zBase-1.5))
+
+	// 4. Minor Base Dip: -0.5 to -1.5 ATR
+	case zBase < -0.5 && zBase >= -1.5:
+		return 1.15 + 0.15*(zBase+0.5) // 1.15 down to 1.00x
+
+	// 5. Base Breakdown: Z < -1.5 ATR
+	default:
+		return math.Max(0.60, 1.00+0.20*(zBase+1.5))
+	}
+}
+
+// CalculateInteractionModifiers calculates non-linear structural dampeners for Stage-2 scoring:
+// - vcpDampener: Penalizes loose bases (VCP > 0.85) down to a floor of 0.50x.
+// - delivMultiplier: Asymmetric multiplier [0.60x, 1.20x] for institutional demat absorption.
+// - pivotDampener: Continuous Pivot Proximity modifier [0.50x, 1.15x] relative to 20-SMA base.
+//   Guard: Sweet-spot boost (>1.0x) is suppressed if 1D price return < -4.0% or delivDelta < -5.0%.
+func CalculateInteractionModifiers(
+	vcpRatio float64,
+	delivDelta float64,
+	closePx float64,
+	sma20 float64,
+	atr10 float64,
+	ret1dOpt ...float64,
+) (float64, float64, float64, float64) {
+	// 1. Volatility Base Contraction Dampener (Dvcp)
+	vcpDampener := 1.0
+	if vcpRatio > 0.85 {
+		vcpDampener = math.Max(0.50, 1.0-0.50*(vcpRatio-0.85))
+	}
+
+	// 2. Asymmetric Institutional Delivery Multiplier (Mdeliv)
+	clampedDelivDelta := math.Max(-0.20, math.Min(0.10, delivDelta))
+	delivMultiplier := 1.0 + (2.0 * clampedDelivDelta)
+
+	// 3. Continuous Pivot Proximity Modifier (Dpivot)
+	pivotDampener := CalculatePivotProximityDampener(closePx, sma20, atr10)
+
+	// Distribution crash / breakdown guard:
+	// A single-day price crash (ret1d < -4.0%) or heavy delivery outflow (delivDelta < -5.0%)
+	// crashing down into the 20-SMA is an active distribution breakdown, not a tight base coil.
+	// Suppress the >1.0x sweet-spot bonus.
+	ret1d := 0.0
+	if len(ret1dOpt) > 0 {
+		ret1d = ret1dOpt[0]
+	}
+	if (ret1d < -0.04 || delivDelta < -0.05) && pivotDampener > 1.0 {
+		pivotDampener = 1.0
+	}
+
+	totalModifier := vcpDampener * delivMultiplier * pivotDampener
+	return totalModifier, vcpDampener, delivMultiplier, pivotDampener
+}
+
+// CalculateSMA20AndATR10 computes the 20-day Simple Moving Average and 10-day Average True Range (unnormalized price units).
+func CalculateSMA20AndATR10(closes, opens []float64) (closePx float64, sma20 float64, atr10 float64) {
+	return yfinance.CalculateSMA20AndATR10(closes, opens)
+}
+
+// ApplyDeliveryQualityToPillar3 dampens speculative intraday churn in Pillar 3 volume scoring
+// when high-volume days are accompanied by delivery outflows.
+func ApplyDeliveryQualityToPillar3(rawPillar3Score float64, delivDelta float64) float64 {
+	return yfinance.ApplyDeliveryQualityToPillar3(rawPillar3Score, delivDelta)
 }

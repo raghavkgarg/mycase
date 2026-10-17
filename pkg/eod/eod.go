@@ -310,6 +310,29 @@ func syncThemes(ctx context.Context, db *themedb.DB, res *Result) {
 // stockpicker) because pithistory imports stockpicker — the reverse edge would be
 // an import cycle. The DataFetcher must already be set on opts by the caller.
 func runPick(ctx context.Context, dbPath string, opts *stockpicker.Options) error {
+	if (opts.Method == "earlymb" || opts.Method == "early_multibagger") && (opts.QuarantinedTickers == nil || opts.PriorStage1Survivors == nil) {
+		if pitDB, dbErr := pithistory.Open(dbPath); dbErr == nil {
+			targetDate := opts.AsOfDate
+			if targetDate == "" {
+				if opts.Clock.Loc != nil {
+					targetDate = opts.Clock.SettlementDate(time.Now()).Format("2006-01-02")
+				} else {
+					targetDate = time.Now().Format("2006-01-02")
+				}
+			}
+			if opts.QuarantinedTickers == nil {
+				if qMap, qErr := pitDB.GetQuarantinedTickers(ctx, opts.IndexName, opts.Method, targetDate); qErr == nil && len(qMap) > 0 {
+					opts.QuarantinedTickers = qMap
+				}
+			}
+			if opts.PriorStage1Survivors == nil {
+				if sMap, sErr := pitDB.GetPriorStage1Survivors(ctx, opts.IndexName, opts.Method, targetDate); sErr == nil && len(sMap) > 0 {
+					opts.PriorStage1Survivors = sMap
+				}
+			}
+			pitDB.Close()
+		}
+	}
 	result, err := stockpicker.RunWithResult(ctx, opts)
 	if err != nil {
 		return err

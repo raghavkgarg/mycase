@@ -1,0 +1,182 @@
+package stockpicker
+
+import (
+	"context"
+	"testing"
+
+	"github.com/raghavkgarg/mycase/pkg/config"
+	"github.com/raghavkgarg/mycase/pkg/selectiontracker"
+	"github.com/raghavkgarg/mycase/pkg/yfinance"
+)
+
+func TestEvaluatePriceGatesWithCooldown(t *testing.T) {
+	// 1. Prior survivor hysteresis: at 83% of 52W high, passes (minProximity=0.82)
+	survivor := &CandidatePriceGateMetrics{
+		Close:                   83.0,
+		High52W:                 100.0,
+		SMA200:                  80.0,
+		WasSurvivorPriorSession: true,
+	}
+	passed, reason := EvaluatePriceGatesWithCooldown(survivor)
+	if !passed {
+		t.Errorf("expected prior survivor to pass at 83%% with hysteresis, failed: %s", reason)
+	}
+
+	// 2. New entry below 85%: fails
+	newSub85 := &CandidatePriceGateMetrics{
+		Close:                   84.5,
+		High52W:                 100.0,
+		SMA200:                  80.0,
+		WasSurvivorPriorSession: false,
+	}
+	passed, _ = EvaluatePriceGatesWithCooldown(newSub85)
+	if passed {
+		t.Errorf("expected new candidate below 85%% to fail")
+	}
+
+	// 3. Borderline flip with >= 2 crossings and clearance buffer < 150 bps (< 86.5%):
+	// Price = 85.5% (clearance buffer = 0.5% < 1.5%): suppressed
+	flickering := &CandidatePriceGateMetrics{
+		Close:                       85.5,
+		High52W:                     100.0,
+		SMA200:                      80.0,
+		WasSurvivorPriorSession:     false,
+		BoundaryCrossingsTrailing5D: 2,
+	}
+	passed, reason = EvaluatePriceGatesWithCooldown(flickering)
+	if passed {
+		t.Errorf("expected flickering candidate with < 150 bps buffer to be suppressed")
+	}
+	if reason != "GATE-COOLDOWN: Suppressed boundary flicker (< 1.5% re-entry buffer)" {
+		t.Errorf("unexpected reason: %s", reason)
+	}
+
+	// 4. Strong re-entry with clearance buffer >= 150 bps (>= 86.5%): passes
+	convictionEntry := &CandidatePriceGateMetrics{
+		Close:                       87.0,
+		High52W:                     100.0,
+		SMA200:                      80.0,
+		WasSurvivorPriorSession:     false,
+		BoundaryCrossingsTrailing5D: 2,
+	}
+	passed, reason = EvaluatePriceGatesWithCooldown(convictionEntry)
+	if !passed {
+		t.Errorf("expected conviction re-entry (>= 86.5%%) to pass, failed: %s", reason)
+	}
+
+	// 5. Below 200 SMA (Close < 95% of SMA200): fails
+	subSMA := &CandidatePriceGateMetrics{
+		Close:                   90.0,
+		High52W:                 100.0,
+		SMA200:                  100.0, // 90 < 95
+		WasSurvivorPriorSession: false,
+	}
+	passed, _ = EvaluatePriceGatesWithCooldown(subSMA)
+	if passed {
+		t.Errorf("expected below 200-SMA to fail")
+	}
+}
+
+func TestApplySectorCFORelief(t *testing.T) {
+	// Candidate in Financial Services with high ROE (15%), RS > 0, tight VCP (0.50), but zero CFO
+	fFin := yfinance.Fundamentals{
+		Sector:            "Financial Services",
+		OperatingCashflow: -100, // Negative CFO (would fail standard CFO/PAT)
+		NetIncome:         1000,
+		ROE:               0.15,
+	}
+
+	// Create 50 rising price bars for positive Comp RS and tight VCP
+	closes := make([]float64, 50)
+	opens := make([]float64, 50)
+	for i := 0; i < 50; i++ {
+		closes[i] = 100.0 + float64(i)*0.5
+		opens[i] = 100.0 + float64(i)*0.5 - 0.2
+	}
+
+	// 1. Under active macro expansion (R_eff >= 0.50): live promotion
+	passedLive, channelLive := ApplySectorCFORelief(&fFin, closes, opens, "NSE:TOPBANK", 0.65)
+	if !passedLive {
+		t.Errorf("expected live relief promotion when R_eff >= 0.50")
+	}
+	if channelLive != "sector_cfo_relief_live" {
+		t.Errorf("expected channel sector_cfo_relief_live, got %s", channelLive)
+	}
+
+	// 2. Under defensive contraction regime (R_eff < 0.50): gated in shadow mode
+	passedGated, channelGated := ApplySectorCFORelief(&fFin, closes, opens, "NSE:TOPBANK", 0.35)
+	if passedGated {
+		t.Errorf("expected candidate to remain gated when R_eff < 0.50")
+	}
+	if channelGated != "sector_cfo_relief_shadow" {
+		t.Errorf("expected channel sector_cfo_relief_shadow, got %s", channelGated)
+	}
+
+	// 3. Industrial / Non-Financial sector: does NOT qualify for sector CFO relief
+	fCons := yfinance.Fundamentals{
+		Sector:            "Industrials",
+		OperatingCashflow: -100,
+		NetIncome:         1000,
+		ROE:               0.15,
+	}
+	passedNonFin, _ := ApplySectorCFORelief(&fCons, closes, opens, "NSE:IND", 0.70)
+	if passedNonFin {
+		t.Errorf("expected non-financial sector to NOT receive sector CFO relief")
+	}
+}
+
+func TestApplySafetyFilters_PriorSurvivorHysteresis(t *testing.T) {
+	ctx := context.Background()
+	hardFilters := &config.HardFilters{
+		MinProximity52WHigh: 0.85,
+	}
+
+	fundamentals := map[string]yfinance.Fundamentals{
+		"NSE:SURVIVOR": {
+			Sector: "Technology",
+		},
+		"NSE:NEWBIE": {
+			Sector: "Technology",
+		},
+	}
+
+	// 83.5% of 52W high: 52W high = 100.0, current close = 83.5
+	closes := make([]float64, 250)
+	for i := range closes {
+		closes[i] = 70.0
+	}
+	closes[200] = 100.0 // 52W high
+	closes[249] = 83.5  // Current close: 83.5% of high (above 82.0%, below 85.0%)
+
+	fullHistory := map[string]*yfinance.HistoricalData{
+		"NSE:SURVIVOR": {Closes: closes},
+		"NSE:NEWBIE":   {Closes: closes},
+	}
+
+	priorSurvivors := map[string]bool{
+		"NSE:SURVIVOR": true,
+	}
+
+	tracker := selectiontracker.New()
+	activeKeys := []string{"NSE:SURVIVOR", "NSE:NEWBIE"}
+
+	filtered := ApplySafetyFilters(ctx, activeKeys, "earlymb", hardFilters, fundamentals, fullHistory, tracker, nil, priorSurvivors)
+
+	survivorPassed := false
+	newbiePassed := false
+	for _, k := range filtered {
+		if k == "NSE:SURVIVOR" {
+			survivorPassed = true
+		}
+		if k == "NSE:NEWBIE" {
+			newbiePassed = true
+		}
+	}
+
+	if !survivorPassed {
+		t.Errorf("expected NSE:SURVIVOR to pass Stage-1 via 82.0%% hysteresis floor")
+	}
+	if newbiePassed {
+		t.Errorf("expected NSE:NEWBIE to fail Stage-1 at 83.5%% (< 85.0%% entry floor)")
+	}
+}

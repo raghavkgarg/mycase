@@ -154,21 +154,41 @@ Every candidate that clears Stage-1 hard gates is evaluated across four mathemat
      - **Production Reference Bounds**: $[0.0, \, 3.0]$.
    - **3B: Bounded Decayed Pocket Pivot** (12.5 pts): Identifies volume footprints exceeding max down-day volume of prior 10 sessions.
      - **Production Reference Bounds**: $[0.0, \, 12.0]$.
-   - **Empirical Calibration (OOS)**: RVOL Z IC = $-0.071$, PP IC = $-0.108$ — **weakest pillars out-of-sample**; contribute to composite scoring but have limited standalone predictive power.
+   - **Delivery Quality Dampener (`ApplyDeliveryQualityToPillar3`)**:
+     Speculative intraday churn (e.g. `SUNTV` at $\text{RVOL} = +2.09\sigma$ with $\Delta\text{Deliv} = -27.9\%$) is shaved up to 50% when delivery delta drops below $-5.0\%$:
+     $$\text{churnPenalty} = \min\left(0.50, \, |\Delta\text{Delivery} + 0.05| \times 2.5\right)$$
+     $$\text{Score}_{\text{P3, adjusted}} = (\text{Score}_{\text{RVOL}} + \text{Score}_{\text{PP}}) \times (1.0 - \text{churnPenalty})$$
 
 4. **Pillar 4: Institutional Delivery Delta (25 Points)**
    $$\Delta_{\text{deliv}} = \overline{\text{Delivery\%}}_{5\text{D}} - \overline{\text{Delivery\%}}_{20\text{D Baseline}}$$
    - Extracted directly from official 21:00 PM NSE Bhavcopy MTO records.
    - Uses **disjoint windowing** (5D recent vs prior 20D baseline) to avoid self-contamination.
    - **Production Reference Bounds**: $[-10\%, \, +15\%]$.
-   - **Empirical Calibration (OOS)**: Mean IC = $+0.017$, IR = $+0.16$, Hit Rate = $55.6\%$ — **positive but noisy standalone**; strongest value is as a confirmation overlay, not as a primary ranking factor.
 
-> [!WARNING]
-> **Pillar 4 Empirical Calibration Pre-Dates Disjoint Baseline Fix**:
-> The out-of-sample calibration figures above ($\text{Mean IC} = +0.017, \text{IR} = +0.16, \text{Hit Rate} = 55.6\%$) were evaluated under the legacy baseline formula $(\text{DeliveryPct} - 35\%)$, which granted an artificial subsidy to ~46% of the universe. In `data/mycase.db`, pre-migration runs are formally tagged `pillar4_uncalibrated = true`. Formal statistical recalibration over the disjoint baseline is pending accumulation of 30+ clean post-fix sessions.
+#### Stage-2 Non-Linear Interaction & Base Extension Modifiers
+
+To eliminate **additive metric cannibalization** (momentum widening ranges vs base tightness) and **holding-period mismatch** (overextended impulse moves mean-reverting over 5–10 days), raw scores are transformed through three multiplicative dampeners (`CalculateInteractionModifiers` in `pkg/stockpicker/scoring.go`):
+
+1. **Volatility Base Contraction Dampener ($D_{\text{vcp}}$)**:
+   $$D_{\text{vcp}} = \begin{cases} \max\left(0.50, \, 1.0 - 0.50 \times (\text{VCP Ratio} - 0.85)\right) & \text{if } \text{VCP Ratio} > 0.85 \\ 1.0 & \text{otherwise} \end{cases}$$
+
+2. **Asymmetric Institutional Delivery Multiplier ($M_{\text{deliv}}$)**:
+   $$M_{\text{deliv}} = 1.0 + \left(2.0 \times \text{Clamp}(\Delta\text{Delivery}, \, -0.20, \, 0.10)\right) \quad \in [0.60\times, \, 1.20\times]$$
+
+3. **Pivot Extension Dampener ($D_{\text{ext}}$)**:
+   Penalizes setups trading $> 2.0\times \text{ATR}_{10}$ above their 20-day SMA down to a $0.60\times$ floor:
+   $$\text{dist}_{\text{ATR}} = \frac{\text{Close} - \text{SMA}_{20}}{\text{ATR}_{10}}$$
+   $$D_{\text{ext}} = \begin{cases} \max\left(0.60, \, 1.0 - 0.20 \times (\text{dist}_{\text{ATR}} - 2.0)\right) & \text{if } \text{dist}_{\text{ATR}} > 2.0 \\ 1.0 & \text{otherwise} \end{cases}$$
+
+**Final Raw Score Formulation**:
+$$\text{TotalModifier} = D_{\text{vcp}} \times M_{\text{deliv}} \times D_{\text{ext}}$$
+$$\text{Final Raw Score} = \text{Clamp}\left(\frac{\text{Round}((P_1 + P_2 + P_{3, \text{adj}} + P_4) \times \text{TotalModifier} \times 10.0)}{10.0}, \, 0.0, \, 100.0\right)$$
 
 > [!IMPORTANT]
-> **Key Calibration Insight**: Out-of-sample IC results (see [Early Multibagger](1-20-strategy-early-multibagger.md)) show that **VCP Tightness and Composite RS are the dominant predictive pillars**. Delivery Delta is valuable as a timing/confirmation signal but noisy when used as a ranking multiplier. This directly informs the Coiled Spring Index decomposition below.
+> **Empirical Calibration Milestone**: Following deployment of the non-linear interaction modifiers, out-of-sample rolling Spearman Rank IC calibration across $T+10$ forward return horizons (`mycase calibrate --index niftytotalmarket --method earlymb --step 21 --forward 10`) achieved:
+> * **Raw Composite IC**: **$+0.0910$** with $t$-statistic of **$+1.96$** ($p \le 0.05$).
+> * **Monotonicity Across Full Universe**: $T+5$ $t$-statistic $= +4.01$ ($90\%$ positive sessions); $T+10$ $t$-statistic $= +3.75$ ($80\%$ positive sessions).
+> * **Coiled Spring Integrity**: Coiled bases with institutional absorption (`QUESS`) rise to top ranks in Section 7, while extended speculative spikes (`CUPID`, `ATLANTAELE`) are suppressed.
 
 ---
 
@@ -478,6 +498,9 @@ When a stock exists in **both** `data/microsmall.csv` (live holding) and qualifi
 | **Shadow Mode Divergence** | `mycase pit stats --shadow` | Stage-1 legacy vs relief gate divergence audit. | ✅ Live |
 | **Stage Pre-Production** | `mycase pit stage --output data/pre_microsmall.csv --top 15` | Generates the pre-production staging basket with Inverse-Vol risk parity, stock (8%) & sector (25%) caps. | ✅ Live |
 | **Holding Sentry Audit** | `mycase pit sentry --basket data/microsmall.csv --staged data/pre_microsmall.csv` | Evaluates live holdings for L1 Coil Decay, L2 Distribution, L3 Trend Rupture with automated swap triggers and basket overlap audit. | ✅ Live |
+| **Point-in-Time Update & Historical Recalibration** | `mycase pit update --index niftytotalmarket --method earlymb --force` | Executes daily PIT screening and re-computes all historical candidate scores across `data/mycase.db` with non-linear interaction modifiers. | ✅ Live |
+| **Rolling Rank IC Calibration** | `mycase calibrate --index niftytotalmarket --method earlymb --step 21 --forward 10` | Runs out-of-sample rolling Spearman Rank IC and empirical parameter calibration across $T+10$ forward return horizons. | ✅ Live |
+| **Interaction Dampeners Unit Tests** | `go test -v ./pkg/stockpicker -run TestInteractionDampeners_HistoricalCases` | Regression test verifying historical cases (`CUPID`, `QUESS`, `ATLANTAELE`). | ✅ Live |
 | **Gate Churn Report** | `mycase pit analysis --churn` | Displays daily Stage-1 survivor pool turnover, entrants, exits, and stability oscillator. | ✅ Live |
 
 ---
@@ -503,6 +526,9 @@ When a stock exists in **both** `data/microsmall.csv` (live holding) and qualifi
 | Regime-Conditional Forward Returns | §6G | `analytics.go:1356-1407` | ✅ Live in Production |
 | Live/Staged Overlap Audit | §7D | `sentry.go:292-360`, `analytics.go:1450-1523` | ✅ Live in Production |
 | Uncap Lookback Window (fix `LIMIT 10`) | §6 | `analytics.go:300-340`, `cmd/pit.go:120-140` | ✅ Live in Production |
+| Non-Linear Interaction Modifiers ($D_{\text{vcp}}, M_{\text{deliv}}, D_{\text{ext}}$) | §3B | `scoring.go`, `metrics_earlymb.go` | ✅ Live in Production |
+| Pillar 3 Delivery Quality Dampener | §3B | `metrics_earlymb.go:5-14`, `scoring.go` | ✅ Live in Production |
+| PIT Historical Score Recomputation | §8 | `db.go:588-674`, `cmd/pit.go:195-201` | ✅ Live in Production |
 
 ---
 
@@ -530,3 +556,59 @@ gantt
     section Phase 5: Web UI Integration
     Interactive PIT & Sentry Dashboard in serve :p5a, after p4b, 4d
 ```
+
+---
+
+## 11. Post-Deployment Model Attribution Analysis & Structural Refinements (v3.7)
+
+Following the initial deployment of the EarlyMB quantitative radar, model attribution analysis across Section 9A and longitudinal historical runs identified five structural flaws that have now been resolved in **v3.7 Live Production**:
+
+---
+
+### 1. Decouple Trend Continuation from Pre-Breakout Tightness & Pivot Extension (Pillar 2 & $D_{\text{ext}}$)
+
+* **The Pathology**: Extended momentum spikes (such as `CUPID` gaining $+8.21\%$ and $+8.88\%$ on consecutive sessions) expanded daily high-low candle ranges, driving Pillar 2 to zero while overextending price away from underlying support.
+* **The Live Resolution (v3.7)**:
+  - Implemented the **Pivot Extension Dampener ($D_{\text{ext}}$)** in `pkg/stockpicker/scoring.go`:
+    $$\text{dist}_{\text{ATR}} = \frac{\text{Close} - \text{SMA}_{20}}{\text{ATR}_{10}}$$
+    Penalizes setups trading $> 2.0\times \text{ATR}_{10}$ above the 20-day SMA down to a $0.60\times$ floor, preventing overextended breakouts from dominating the top survivor ranks.
+
+---
+
+### 2. Guard Against the Intraday Volume Churn Trap (`SUNTV`)
+
+* **The Pathology**: `NSE:SUNTV` gained $+9.35\%$ on heavy volume ($\text{RVOL Z} = +1.75\sigma$), but its delivery delta cratered by $-26.7\%$. Naive volume scoring rewarded day-trading churn and distribution outflows.
+* **The Live Resolution (v3.7)**:
+  - Implemented **`ApplyDeliveryQualityToPillar3`** in `pkg/yfinance/metrics_earlymb.go`:
+    $$\text{churnPenalty} = \min\left(0.50, \, |\Delta\text{Delivery} + 0.05| \times 2.5\right)$$
+    Automatically shaves up to **50% of Pillar 3 volume footprint points** when delivery outflows dip below $-5.0\%$.
+
+---
+
+### 3. Replace Equal Additive Sum with Non-Linear Structural Modifiers
+
+* **The Pathology**: Flat additive scoring ($P_1 + P_2 + P_3 + P_4$) caused metric cannibalization (momentum widening ranges vs tight bases) and compressed survivor scores into an undifferentiated 21–26 point range.
+* **The Live Resolution (v3.7)**:
+  - Transformed Stage 2 into a **non-linear structural matrix**:
+    $$\text{TotalModifier} = D_{\text{vcp}} \times M_{\text{deliv}} \times D_{\text{ext}}$$
+    $$\text{Final Raw Score} = \text{Clamp}\left(\frac{\text{Round}(\sum P_i \times \text{TotalModifier} \times 10.0)}{10.0}, \, 0.0, \, 100.0\right)$$
+  - Loose bases ($\text{VCP} > 0.85$) are dampened down to $0.50\times$, institutional absorption ($\Delta\text{Delivery} \in [-0.20, +0.10]$) scales score by $[0.60\times, 1.20\times]$, and extended spikes are penalized down to $0.60\times$.
+
+---
+
+### 4. Adjust for Pre-Breakout Lead Time & Horizon Disconnect
+
+* **The Pathology**: Single-day price pop evaluations created a horizon disconnect with the 1-to-3 week pre-breakout factor lead time.
+* **The Live Resolution (v3.7)**:
+  - Calibrated rolling Spearman Rank IC across **$T+10$ forward return horizons** (`mycase calibrate --step 21 --forward 10`).
+  - Out-of-sample evaluation demonstrated **Mean IC = $+0.0910$** with a statistically significant $t$-statistic of **$+1.96$** ($p \le 0.05$).
+  - Section 7 Pre-Breakout Launchpad realigned: high-conviction coiling accumulation bases (`QUESS` at `STEALTH-HIGH`, High conviction) rise to the top while retail momentum pops are filtered.
+
+---
+
+### 5. Point-in-Time Database Recalibration & Historical Score Synchronization
+
+* **The Operational Gap**: Modifying scoring logic previously left historical Point-in-Time candidate score tables (`pit_candidate_scores`) desynchronized.
+* **The Live Resolution (v3.7)**:
+  - Built `pithistory.DB.RecomputeHistoricalScores` executing vectorized DuckDB window functions to update trailing SMA20, ATR10, and non-linear modifiers across all historical records.
+  - Automatically triggered via `mycase pit update --index niftytotalmarket --method earlymb --force`, successfully synchronizing **18,745 historical candidate records**.

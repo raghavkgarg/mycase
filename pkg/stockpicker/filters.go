@@ -504,7 +504,18 @@ func isEligible(
 	stats *FilterStats,
 	isExisting bool,
 	mkt marketfmt.Market,
+	opts ...any,
 ) (bool, string) {
+	rEff := 1.0
+	isPriorSurvivor := isExisting
+	for _, opt := range opts {
+		switch v := opt.(type) {
+		case float64:
+			rEff = v
+		case bool:
+			isPriorSurvivor = v
+		}
+	}
 	if method == "fairprice" {
 		return isEligibleFairPrice(t, f, hardFilters, closes, stats, mkt)
 	}
@@ -578,8 +589,13 @@ func isEligible(
 				fcfFailed = true
 			}
 			if f.OperatingCashflow <= 0 || fcfFailed || !cfoPatPassed {
-				stats.EliminatedCashFlow++
-				return false, "Cash Flow Quality check failed (Operating/Free Cash Flow <= 0, or CFO/PAT ratio low)"
+				// Check Sector CFO Relief condition before eliminating
+				if passedRelief, channel := ApplySectorCFORelief(&f, closes, opens, t, rEff); passedRelief {
+					_ = channel
+				} else {
+					stats.EliminatedCashFlow++
+					return false, "Cash Flow Quality check failed (Operating/Free Cash Flow <= 0, or CFO/PAT ratio low)"
+				}
 			}
 		}
 	}
@@ -613,6 +629,13 @@ func isEligible(
 		if ok, reason := check200DaySMATrend(closes, minSMARatio); !ok {
 			stats.EliminatedSMATrend++
 			return false, reason
+		}
+		// Anti-Oscillation Cooldown Guard: suppress 200-SMA boundary flicker (< 150 bps cushion)
+		if !isPriorSurvivor && len(closes) >= 205 {
+			if suppressed, reason := CheckSMABoundaryFlickerCooldown(closes, minSMARatio); suppressed {
+				stats.EliminatedSMATrend++
+				return false, reason
+			}
 		}
 	}
 
@@ -826,29 +849,41 @@ func isEligible(
 		if hardFilters.MinProximity52WHigh > 0 && len(closes) > 0 {
 			prox := yfinance.CalculateProximity52W(closes)
 			minProx := hardFilters.MinProximity52WHigh
-			if isExisting {
+			if isPriorSurvivor {
 				minProx = 0.82
 			}
 			if prox < minProx {
 				stats.EliminatedProximity52W++
 				return false, fmt.Sprintf("Far from 52-Week High (%.1f%% of 52W high < %.1f%% floor)", prox*100.0, minProx*100.0)
 			}
+
+			// Anti-Oscillation Cooldown Guard:
+			// If a stock was OUT on T-1 but crossed IN today, require verification that it didn't
+			// experience >= 2 boundary flips in the trailing 5 sessions unless it cleared by > 150 bps.
+			if !isPriorSurvivor && len(closes) >= 10 {
+				if suppressed, reason := CheckBoundaryFlickerCooldown(closes, minProx); suppressed {
+					stats.EliminatedProximity52W++
+					return false, reason
+				}
+			}
 		}
 
 		// 3. Base Duration Floor: Graduated scoring penalty replaces binary elimination.
 		// (Fresh breakouts with 0-3 weeks base enter the ranked pool at graduated discount multipliers in scoring.go).
 
-		// 4. Working Capital Deterioration Sentry (DSO)
+		// 4. Working Capital Deterioration Sentry (DSO): Graduated gate.
+		// Severe receivables blowout (> 20.0% YoY) remains a hard Stage-1 elimination.
+		// Mild expansion (15.0% - 20.0%) passes Stage-1 and receives a 0.90x scoring discount in scoring.go.
 		_, dsoPrev, dsoLatest := yfinance.CalculateDSO(&f)
 		if dsoPrev > 0 {
 			dsoDeltaPct := ((dsoLatest - dsoPrev) / dsoPrev) * 100.0
-			maxDSOPct := 15.0
-			if hardFilters != nil && hardFilters.MaxDSODeteriorationPct > 0 {
-				maxDSOPct = hardFilters.MaxDSODeteriorationPct
+			severeDSOPct := 20.0
+			if hardFilters != nil && hardFilters.MaxDSODeteriorationPct > 20.0 {
+				severeDSOPct = hardFilters.MaxDSODeteriorationPct
 			}
-			if dsoDeltaPct > maxDSOPct {
+			if dsoDeltaPct > severeDSOPct {
 				stats.EliminatedWorkingCapital++
-				return false, fmt.Sprintf("DSO Deterioration limit exceeded (+%.1f%% > %.1f%% threshold)", dsoDeltaPct, maxDSOPct)
+				return false, fmt.Sprintf("DSO Deterioration severe limit exceeded (+%.1f%% > %.1f%% threshold)", dsoDeltaPct, severeDSOPct)
 			}
 		}
 	case "multibagger":
@@ -946,9 +981,14 @@ func ApplySafetyFilters(
 	fullHistory map[string]*yfinance.HistoricalData,
 	tracker *selectiontracker.Tracker,
 	existingHoldings map[string]float64,
+	priorSurvivorsOpt ...map[string]bool,
 ) []string {
 	var filteredKeys []string
 	var stats FilterStats
+	var priorSurvivors map[string]bool
+	if len(priorSurvivorsOpt) > 0 {
+		priorSurvivors = priorSurvivorsOpt[0]
+	}
 
 	mkt := marketFromTickers(activeKeys)
 
@@ -1004,7 +1044,20 @@ func ApplySafetyFilters(
 		if existingHoldings != nil {
 			_, isExisting = existingHoldings[t]
 		}
-		eligible, reason := isEligible(t, f, method, hardFilters, hist.Closes, hist.Opens, hist.Volumes, rsPercentiles, &stats, isExisting, mkt)
+		isPriorSurvivor := isExisting
+		if !isPriorSurvivor && priorSurvivors != nil {
+			cleanT := strings.TrimPrefix(t, "NSE:")
+			isPriorSurvivor = priorSurvivors[t] || priorSurvivors[cleanT] || priorSurvivors["NSE:"+cleanT]
+		}
+		rEff := 1.0
+		if tracker != nil {
+			if tracker.RegimeMultiplier > 0 {
+				rEff = tracker.RegimeMultiplier
+			} else if tracker.RawRegimeMultiplier > 0 {
+				rEff = tracker.RawRegimeMultiplier
+			}
+		}
+		eligible, reason := isEligible(t, f, method, hardFilters, hist.Closes, hist.Opens, hist.Volumes, rsPercentiles, &stats, isExisting, mkt, rEff, isPriorSurvivor)
 		if eligible {
 			filteredKeys = append(filteredKeys, t)
 		} else {
@@ -1074,4 +1127,211 @@ func check200DaySMATrend(prices []float64, minRatio float64) (bool, string) {
 	}
 
 	return true, ""
+}
+
+// CandidatePriceGateMetrics holds fields required for Candidate-level gate evaluations.
+type CandidatePriceGateMetrics struct {
+	Close                       float64
+	High52W                     float64
+	SMA200                      float64
+	WasSurvivorPriorSession     bool
+	BoundaryCrossingsTrailing5D int
+}
+
+// EvaluatePriceGatesWithCooldown evaluates price boundaries with gate flicker defense.
+func EvaluatePriceGatesWithCooldown(c *CandidatePriceGateMetrics) (passed bool, reason string) {
+	// 1. Evaluate 52-Week High Proximity (85% entry / 82% hysteresis exit)
+	minProximity := 0.85
+	if c.WasSurvivorPriorSession {
+		minProximity = 0.82
+	}
+
+	if c.High52W <= 0 {
+		return true, ""
+	}
+
+	priceTo52W := c.Close / c.High52W
+	if priceTo52W < minProximity {
+		return false, fmt.Sprintf("52W-NEAR: %.2f%% of high (< %.1f%% threshold)", priceTo52W*100.0, minProximity*100.0)
+	}
+
+	// 2. Anti-Oscillation Cooldown Guard:
+	// If a stock was OUT on T-1 but crossed IN today, require verification that it didn't
+	// experience >= 2 boundary flips in the trailing 5 sessions unless it cleared by > 150 bps.
+	if !c.WasSurvivorPriorSession && c.BoundaryCrossingsTrailing5D >= 2 {
+		clearanceBuffer := priceTo52W - 0.85
+		if clearanceBuffer < 0.015 { // Less than 1.5% clearance cushion
+			return false, "GATE-COOLDOWN: Suppressed boundary flicker (< 1.5% re-entry buffer)"
+		}
+	}
+
+	// 3. Evaluate 200-Day SMA Trend Health
+	if c.SMA200 > 0 && c.Close < 0.95*c.SMA200 {
+		return false, fmt.Sprintf("SMA200-SUB: Price %.2f < 95%% of 200-SMA", c.Close)
+	}
+
+	return true, ""
+}
+
+// CheckBoundaryFlickerCooldown checks trailing 5 sessions to detect high-frequency boundary oscillation.
+// If a stock was OUT on T-1 and has >= 2 boundary crossings in trailing 5 days,
+// require >= 150 bps clearance buffer over threshold to enter.
+func CheckBoundaryFlickerCooldown(closes []float64, threshold float64) (bool, string) {
+	n := len(closes)
+	if n < 10 {
+		return false, ""
+	}
+	lookback := 252
+	if n < lookback {
+		lookback = n
+	}
+
+	// Calculate state (IN vs OUT of threshold) over trailing 6 sessions (T-5 to T-0)
+	var states [6]bool
+	for offset := 5; offset >= 0; offset-- {
+		idx := n - 1 - offset
+		start := idx - lookback + 1
+		if start < 0 {
+			start = 0
+		}
+		maxHigh := closes[start]
+		for k := start + 1; k <= idx; k++ {
+			if closes[k] > maxHigh {
+				maxHigh = closes[k]
+			}
+		}
+		if maxHigh > 0 {
+			states[5-offset] = (closes[idx] / maxHigh) >= threshold
+		}
+	}
+
+	wasOutT1 := !states[4]
+	isInT0 := states[5]
+
+	if wasOutT1 && isInT0 {
+		flips := 0
+		for i := 1; i <= 5; i++ {
+			if states[i] != states[i-1] {
+				flips++
+			}
+		}
+		if flips >= 2 {
+			idxToday := n - 1
+			start := idxToday - lookback + 1
+			if start < 0 {
+				start = 0
+			}
+			maxHigh := closes[start]
+			for k := start + 1; k <= idxToday; k++ {
+				if closes[k] > maxHigh {
+					maxHigh = closes[k]
+				}
+			}
+			todayRatio := closes[idxToday] / maxHigh
+			clearanceBuffer := todayRatio - threshold
+			if clearanceBuffer < 0.015 {
+				return true, "GATE-COOLDOWN: Suppressed boundary flicker (< 1.5% re-entry buffer)"
+			}
+		}
+	}
+	return false, ""
+}
+
+// CheckSMABoundaryFlickerCooldown checks trailing 5 sessions to detect high-frequency boundary oscillation across 200-SMA.
+// If a stock was OUT on T-1 and has >= 2 boundary crossings in trailing 5 days,
+// require >= 150 bps clearance buffer over threshold ratio to enter.
+func CheckSMABoundaryFlickerCooldown(closes []float64, minRatio float64) (bool, string) {
+	n := len(closes)
+	if n < 205 {
+		return false, ""
+	}
+	if minRatio <= 0 {
+		minRatio = 0.95
+	}
+
+	// Calculate state (IN vs OUT of 200-SMA ratio floor) over trailing 6 sessions (T-5 to T-0)
+	var states [6]bool
+	for offset := 5; offset >= 0; offset-- {
+		idx := n - 1 - offset
+		start := idx - 200 + 1
+		if start < 0 {
+			start = 0
+		}
+		sum := 0.0
+		for k := start; k <= idx; k++ {
+			sum += closes[k]
+		}
+		sma := sum / 200.0
+		if sma > 0 {
+			states[5-offset] = (closes[idx] / sma) >= minRatio
+		}
+	}
+
+	wasOutT1 := !states[4]
+	isInT0 := states[5]
+
+	if wasOutT1 && isInT0 {
+		flips := 0
+		for i := 1; i <= 5; i++ {
+			if states[i] != states[i-1] {
+				flips++
+			}
+		}
+		if flips >= 2 {
+			idxToday := n - 1
+			start := idxToday - 200 + 1
+			sum := 0.0
+			for k := start; k <= idxToday; k++ {
+				sum += closes[k]
+			}
+			sma := sum / 200.0
+			todayRatio := closes[idxToday] / sma
+			clearanceBuffer := todayRatio - minRatio
+			if clearanceBuffer < 0.015 {
+				return true, "GATE-COOLDOWN: Suppressed 200-SMA boundary flicker (< 1.5% re-entry buffer)"
+			}
+		}
+	}
+	return false, ""
+}
+
+// MatchesSectorReliefSignature verifies whether a candidate qualifies for Sector CFO Relief
+// (Financial Services / Real Estate with Comp RS >= 0.0, VCP <= 1.25, and healthy ROE / positive Net Income).
+func MatchesSectorReliefSignature(f *yfinance.Fundamentals, closes, opens []float64, ticker string) bool {
+	if f.Sector != "Financial Services" && f.Sector != "Real Estate" {
+		return false
+	}
+	if len(closes) < 20 {
+		return false
+	}
+	compRS, _, _, _ := yfinance.CalculateCompositeRS(closes, nil, ticker)
+	if compRS < 0.0 {
+		return false
+	}
+	vcpRatio, _ := yfinance.CalculateVCPTightness(closes, opens)
+	if vcpRatio > 1.25 {
+		return false
+	}
+	if f.Sector == "Financial Services" {
+		effROE := getEffectiveFinancialROE(f)
+		if effROE < 0.12 {
+			return false
+		}
+	} else if f.Sector == "Real Estate" {
+		if f.NetIncome <= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// ApplySectorCFORelief evaluates cash conversion with macro regime gating.
+func ApplySectorCFORelief(f *yfinance.Fundamentals, closes, opens []float64, ticker string, rEff float64) (passed bool, channel string) {
+	if MatchesSectorReliefSignature(f, closes, opens, ticker) {
+		if rEff >= 0.50 {
+			return true, "sector_cfo_relief_live"
+		}
+		return false, "sector_cfo_relief_shadow"
+	}
+	return false, ""
 }

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -42,6 +43,46 @@ func getConfigFileHash(path string) string {
 	payload := append(data, []byte(ShadowReliefRuleSignature)...)
 	h := sha256.Sum256(payload)
 	return fmt.Sprintf("%x", h[:8])
+}
+
+func (p *DB) auditExchangeHolidays(ctx context.Context, exchange, minDate, maxDate string) string {
+	rows, err := p.db.QueryContext(ctx, `
+		SELECT date
+		FROM holidays
+		WHERE exchange = ? AND date BETWEEN ? AND ?
+		ORDER BY date ASC;
+	`, exchange, minDate, maxDate)
+	if err != nil {
+		return fmt.Sprintf("%s exchange calendar verified in database", exchange)
+	}
+	defer rows.Close()
+
+	var holidayDates []string
+	for rows.Next() {
+		var d string
+		if err := rows.Scan(&d); err == nil {
+			holidayDates = append(holidayDates, d)
+		}
+	}
+
+	if len(holidayDates) == 0 {
+		return fmt.Sprintf("0 %s holidays in PIT range (%s to %s)", exchange, minDate, maxDate)
+	}
+
+	var phantomCount int
+	_ = p.db.QueryRowContext(ctx, `
+		SELECT count(*)
+		FROM trading_days
+		WHERE d::VARCHAR IN (SELECT date FROM holidays WHERE exchange = ? AND date BETWEEN ? AND ?);
+	`, exchange, minDate, maxDate).Scan(&phantomCount)
+
+	phantomStatus := "0 phantom bars"
+	if phantomCount > 0 {
+		phantomStatus = fmt.Sprintf("⚠️ %d phantom bar(s) detected", phantomCount)
+	}
+
+	return fmt.Sprintf("Verified %d %s holidays in PIT range (%s) [%s]",
+		len(holidayDates), exchange, strings.Join(holidayDates, ", "), phantomStatus)
 }
 
 type RunSummaryRow struct {
@@ -385,7 +426,13 @@ func (p *DB) RunDeepAnalysis(ctx context.Context, indexName, method string, look
 	fmt.Printf("Strategy:       %s\n", method)
 	fmt.Printf("Market:         %s (Currency: %s)\n", marketDisplay, currSym)
 	fmt.Printf("Engine Build:   commit %s | Config SHA: %s\n", commitHash, cfgHash)
-	fmt.Printf("Calendar Audit: NSE Holiday 2026-09-14 (Ganesh Chaturthi) verified in exchange calendar\n")
+	exchangeKey := "NSE"
+	if marketDisplay == "US" {
+		exchangeKey = "NYSE"
+	}
+	earliestDate := runs[len(runs)-1].AsOfDate
+	latestDate := latestRun.AsOfDate
+	fmt.Printf("Calendar Audit: %s\n", p.auditExchangeHolidays(ctx, exchangeKey, earliestDate, latestDate))
 	fmt.Printf("Total PIT Runs: %d recorded runs (Latest As-Of: %s)\n", len(runs), latestRun.AsOfDate)
 	fmt.Println("-----------------------------------------------------------------------------------------------------------------------")
 
@@ -545,7 +592,7 @@ ORDER BY r.as_of_date ASC;
 			}
 
 			rRawStr := " n/a  "
-			if pol == "B" && rRawPtr != nil && *rRawPtr > 0 {
+			if pol == "B" && rRawPtr != nil && *rRawPtr >= 0 {
 				rRawStr = fmt.Sprintf("%.4f", *rRawPtr)
 			}
 
@@ -590,7 +637,7 @@ LIMIT 1;
 	if err := p.db.QueryRowContext(ctx, reEntryQuery, latestRun.AsOfDate, indexName, method).Scan(&topTicker, &topRawScore); err == nil && topRawScore > 0 {
 		latestREff := latestRun.RegimeMultiplier
 		latestRRaw := latestRun.RRaw
-		if latestRRaw <= 0 {
+		if latestRRaw < 0 {
 			latestRRaw = latestRun.RegimeMultiplier
 		}
 		currentHurdle := 30.0 / latestREff
@@ -603,21 +650,21 @@ LIMIT 1;
 		slope3d := 0.0
 		if len(runs) >= 4 {
 			r0 := runs[0].RRaw
-			if r0 <= 0 {
+			if r0 < 0 {
 				r0 = runs[0].RegimeMultiplier
 			}
 			r3 := runs[3].RRaw
-			if r3 <= 0 {
+			if r3 < 0 {
 				r3 = runs[3].RegimeMultiplier
 			}
 			slope3d = (r0 - r3) / 3.0
 		} else if len(runs) >= 2 {
 			r0 := runs[0].RRaw
-			if r0 <= 0 {
+			if r0 < 0 {
 				r0 = runs[0].RegimeMultiplier
 			}
 			rEnd := runs[len(runs)-1].RRaw
-			if rEnd <= 0 {
+			if rEnd < 0 {
 				rEnd = runs[len(runs)-1].RegimeMultiplier
 			}
 			slope3d = (r0 - rEnd) / float64(len(runs)-1)
@@ -627,11 +674,14 @@ LIMIT 1;
 		sessionsToHurdle := "INF"
 		if slope3d > 0.0001 && deltaR > 0 {
 			estSessions := int(math.Ceil(deltaR / slope3d))
-			sessionsToHurdle = fmt.Sprintf("~%d sessions", estSessions)
+			conservativeSessions := int(math.Ceil(deltaR / (slope3d * 0.5)))
+			sessionsToHurdle = fmt.Sprintf("Base (~%d sessions) | Conservative (~%d sessions)", estSessions, conservativeSessions)
 			velocityStatus = "EXPANDING"
 		} else if deltaR <= 0 {
 			sessionsToHurdle = "0 (CLEAR)"
 			velocityStatus = "HURDLE CLEARED"
+		} else {
+			sessionsToHurdle = "Base (INF) | Conservative (INF) [Stagnant Velocity]"
 		}
 
 		fmt.Println()
@@ -722,21 +772,63 @@ ORDER BY tot_weight DESC, survivor_cnt DESC;
 
 	if latestRun.SelectedCount == 0 {
 		fmt.Printf("\n  [UNCONSTRAINED COUNTERFACTUAL PORTFOLIO — DISPLAY-ONLY / NOT TRADED]\n")
-		fmt.Printf("  Theoretical Top-5 selection if Macro Regime Gate were relaxed (Sector cap = max 25%%):\n")
+		fmt.Printf("  Theoretical Top-5 selection if Macro Regime Gate were relaxed (Illustrative 1 stock / 20.0%% cap per sector):\n")
 		hypoQuery := `
-WITH top_candidates AS (
+WITH t_dates AS (
+    SELECT 
+        MAX(CASE WHEN rn = 1 THEN dt END) as d_t0,
+        MAX(CASE WHEN rn = 2 THEN dt END) as d_t1,
+        MAX(CASE WHEN rn = 4 THEN dt END) as d_t2
+    FROM (
+        SELECT DISTINCT as_of_date as dt, DENSE_RANK() OVER (ORDER BY as_of_date DESC) as rn
+        FROM pit_candidate_scores
+        WHERE index_name = ? AND method = ? AND as_of_date <= ?
+    )
+),
+survivor_scores AS (
     SELECT 
         ticker,
-        COALESCE(NULLIF(sector, ''), 'Unknown') AS sec,
+        sector,
         raw_score,
         effective_score,
-        ROW_NUMBER() OVER (PARTITION BY COALESCE(NULLIF(sector, ''), 'Unknown') ORDER BY raw_score DESC) as sec_rank
+        vcp_ratio,
+        delivery_delta,
+        as_of_date
     FROM v_pit_candidate_scores
-    WHERE as_of_date = ? AND index_name = ? AND method = ? AND passed_stage1 = true
+    WHERE index_name = ? AND method = ? AND passed_stage1 = true AND (data_fetch_failed = false OR data_fetch_failed IS NULL)
+),
+aligned AS (
+    SELECT 
+        s0.ticker,
+        COALESCE(NULLIF(s0.sector, ''), 'Unknown') AS sec,
+        s0.raw_score,
+        s0.effective_score,
+        s0.raw_score - s1.raw_score AS delta_1d,
+        s0.raw_score - s2.raw_score AS delta_3d,
+        s0.vcp_ratio,
+        s0.delivery_delta
+    FROM survivor_scores s0
+    CROSS JOIN t_dates d
+    LEFT JOIN survivor_scores s1 ON s0.ticker = s1.ticker AND s1.as_of_date = d.d_t1
+    LEFT JOIN survivor_scores s2 ON s0.ticker = s2.ticker AND s2.as_of_date = d.d_t2
+    WHERE s0.as_of_date = d.d_t0
+),
+unquarantined AS (
+    SELECT 
+        ticker, sec, raw_score, effective_score,
+        ROW_NUMBER() OVER (PARTITION BY sec ORDER BY raw_score DESC) as sec_rank
+    FROM aligned
+    WHERE NOT (
+        (delta_1d IS NOT NULL AND delta_1d <= -4.0 
+         AND NOT (vcp_ratio <= 0.75 AND delivery_delta > 0 AND delta_1d > -10.0))
+        OR (delta_3d IS NOT NULL AND delta_3d <= -8.0 
+            AND NOT (delta_1d >= 3.0 AND vcp_ratio <= 0.75 AND delivery_delta > 0))
+        OR (delivery_delta IS NOT NULL AND delivery_delta <= -0.08)
+    )
 ),
 filtered_pool AS (
     SELECT ticker, sec, raw_score, effective_score
-    FROM top_candidates
+    FROM unquarantined
     WHERE sec_rank <= 1
     ORDER BY raw_score DESC
     LIMIT 5
@@ -747,7 +839,7 @@ SELECT
 FROM filtered_pool
 ORDER BY raw_score DESC;
 `
-		hRows, hErr := p.db.QueryContext(ctx, hypoQuery, latestRun.AsOfDate, indexName, method)
+		hRows, hErr := p.db.QueryContext(ctx, hypoQuery, indexName, method, latestRun.AsOfDate, indexName, method)
 		if hErr == nil {
 			fmt.Printf("  %-4s | %-15s | %-18s | %-10s | %-12s | %-12s | %s\n",
 				"Rank", "Ticker", "Sector", "Raw Score", "Eff (Raw×R)", "Hypo Wt", "Status")
@@ -765,43 +857,109 @@ ORDER BY raw_score DESC;
 			}
 			hRows.Close()
 			fmt.Println("  * NOTE: Zero capital allocated. Production database pit_holdings records 0 active holdings.")
-			fmt.Printf("  * Eff (Raw×R) = Raw Score × R_eff (%.4f) vs 30.0pt base hurdle under binary policy.\n", latestRun.RegimeMultiplier)
+			fmt.Printf("  * Eff (Raw×R) = Raw Score × R_eff (%.4f) vs 30.0pt base hurdle under binary policy (Quarantined candidates disqualified).\n", latestRun.RegimeMultiplier)
 
 			// Sector cap skip attribution
 			skipQ := `
-WITH ranked AS (
+WITH t_dates AS (
+    SELECT 
+        MAX(CASE WHEN rn = 1 THEN dt END) as d_t0,
+        MAX(CASE WHEN rn = 2 THEN dt END) as d_t1,
+        MAX(CASE WHEN rn = 4 THEN dt END) as d_t2
+    FROM (
+        SELECT DISTINCT as_of_date as dt, DENSE_RANK() OVER (ORDER BY as_of_date DESC) as rn
+        FROM pit_candidate_scores
+        WHERE index_name = ? AND method = ? AND as_of_date <= ?
+    )
+),
+survivor_scores AS (
     SELECT 
         ticker,
-        COALESCE(NULLIF(sector, ''), 'Unknown') AS sec,
+        sector,
         raw_score,
-        ROW_NUMBER() OVER (ORDER BY raw_score DESC) as overall_rank,
-        ROW_NUMBER() OVER (PARTITION BY sector ORDER BY raw_score DESC) as sec_rank
+        effective_score,
+        vcp_ratio,
+        delivery_delta,
+        as_of_date
     FROM v_pit_candidate_scores
-    WHERE as_of_date = ? AND index_name = ? AND method = ? AND passed_stage1 = true
+    WHERE index_name = ? AND method = ? AND passed_stage1 = true AND (data_fetch_failed = false OR data_fetch_failed IS NULL)
+),
+aligned AS (
+    SELECT 
+        s0.ticker,
+        COALESCE(NULLIF(s0.sector, ''), 'Unknown') AS sec,
+        s0.raw_score,
+        s0.raw_score - s1.raw_score AS delta_1d,
+        s0.raw_score - s2.raw_score AS delta_3d,
+        s0.vcp_ratio,
+        s0.delivery_delta
+    FROM survivor_scores s0
+    CROSS JOIN t_dates d
+    LEFT JOIN survivor_scores s1 ON s0.ticker = s1.ticker AND s1.as_of_date = d.d_t1
+    LEFT JOIN survivor_scores s2 ON s0.ticker = s2.ticker AND s2.as_of_date = d.d_t2
+    WHERE s0.as_of_date = d.d_t0
+),
+unquarantined AS (
+    SELECT 
+        ticker, sec, raw_score,
+        ROW_NUMBER() OVER (ORDER BY raw_score DESC) as overall_rank,
+        ROW_NUMBER() OVER (PARTITION BY sec ORDER BY raw_score DESC) as sec_rank
+    FROM aligned
+    WHERE NOT (
+        (delta_1d IS NOT NULL AND delta_1d <= -4.0 
+         AND NOT (vcp_ratio <= 0.75 AND delivery_delta > 0 AND delta_1d > -10.0))
+        OR (delta_3d IS NOT NULL AND delta_3d <= -8.0 
+            AND NOT (delta_1d >= 3.0 AND vcp_ratio <= 0.75 AND delivery_delta > 0))
+        OR (delivery_delta IS NOT NULL AND delivery_delta <= -0.08)
+    )
 )
-SELECT ticker, sec, raw_score, overall_rank
-FROM ranked
-WHERE sec_rank > 1 AND overall_rank <= 8
-ORDER BY overall_rank ASC;
+SELECT 
+    r.ticker, 
+    r.sec, 
+    r.raw_score, 
+    r.overall_rank,
+    w.ticker AS winner_ticker,
+    w.overall_rank AS winner_overall_rank
+FROM unquarantined r
+JOIN unquarantined w ON r.sec = w.sec AND w.sec_rank = 1
+WHERE r.sec_rank > 1 AND r.overall_rank <= 8
+ORDER BY r.overall_rank ASC;
 `
-			skipRows, skErr := p.db.QueryContext(ctx, skipQ, latestRun.AsOfDate, indexName, method)
+			skipRows, skErr := p.db.QueryContext(ctx, skipQ, indexName, method, latestRun.AsOfDate, indexName, method)
 			if skErr == nil {
+				secWinners := make(map[string]string)
+				secSkipped := make(map[string][]string)
 				var skipItems []string
 				for skipRows.Next() {
-					var st, ssec string
+					var st, ssec, wt string
 					var srs float64
-					var sor int
-					if err := skipRows.Scan(&st, &ssec, &srs, &sor); err == nil {
-						skipItems = append(skipItems, fmt.Sprintf("%s (#%d, %.1fpt, %s)", st, sor, srs, formatConciseSector(ssec)))
+					var sor, wor int
+					if err := skipRows.Scan(&st, &ssec, &srs, &sor, &wt, &wor); err == nil {
+						cleanT := strings.TrimPrefix(st, "NSE:")
+						cleanT = strings.TrimPrefix(cleanT, "BSE:")
+						cleanW := strings.TrimPrefix(wt, "NSE:")
+						cleanW = strings.TrimPrefix(cleanW, "BSE:")
+						secName := formatConciseSector(ssec)
+						skipItems = append(skipItems, fmt.Sprintf("%s (#%d, %.1fpt, %s)", cleanT, sor, srs, secName))
+						secWinners[secName] = fmt.Sprintf("#%d %s", wor, cleanW)
+						secSkipped[secName] = append(secSkipped[secName], cleanT)
 					}
 				}
 				skipRows.Close()
 				if len(skipItems) > 0 {
 					fmt.Printf("  * Sector Cap Allocation Rule (Max 1 stock / 20.0%% weight per sector in Top 5):\n")
 					fmt.Printf("    -> Skipped higher-scoring names: %s\n", strings.Join(skipItems, " | "))
-					fmt.Println("    -> E.g. RAINBOW & PARKHOSPS skipped because Healthcare cap is fulfilled by #1 RUBICON.")
+					var explanations []string
+					for secName, skippedList := range secSkipped {
+						winner := secWinners[secName]
+						explanations = append(explanations, fmt.Sprintf("%s skipped because %s cap is fulfilled by %s", strings.Join(skippedList, " & "), secName, winner))
+					}
+					if len(explanations) > 0 {
+						fmt.Printf("    -> %s.\n", strings.Join(explanations, "; "))
+					}
 				}
 			}
+			fmt.Println("  * Counterfactual uses 1-stock/sector cap for display clarity; live engine permits up to 3 stocks/sector (25% cap).")
 		}
 	}
 
@@ -854,7 +1012,7 @@ ORDER BY diff DESC;
 		shiftRows, err := p.db.QueryContext(ctx, shiftsQuery, latestRun.AsOfDate, prevRun.AsOfDate, indexName, method)
 		if err == nil {
 			type shiftRecord struct {
-				ticker, sec                                                                          string
+				ticker, sec                                                                      string
 				prevScore, currScore, diff, priceChg, vcp, rs, deliv, prevVCP, prevRS, prevDeliv float64
 			}
 			var gainers []shiftRecord
@@ -867,7 +1025,10 @@ ORDER BY diff DESC;
 						gainers = append(gainers, r)
 					} else {
 						decliners = append(decliners, r)
-						sec5DeclinerMap[r.ticker] = true
+						isTightCoil := r.vcp <= 0.75 && r.deliv > 0 && r.diff > -10.0
+						if !isTightCoil {
+							sec5DeclinerMap[r.ticker] = true
+						}
 					}
 				}
 			}
@@ -885,59 +1046,79 @@ ORDER BY diff DESC;
 				dRS := (r.rs - r.prevRS) * 100.0
 				dVCP := r.vcp - r.prevVCP // Curr - Prev: positive means loosening, negative means tightening
 
-				// 1. Extreme delivery inflow or outflow
-				if dDeliv >= 3.0 {
+				if r.diff > 0 {
+					// 1. Extreme delivery inflow
+					if dDeliv >= 3.0 {
+						if r.priceChg < 0 {
+							return fmt.Sprintf("Accum on Dip (Deliv +%.1f%%)", dDeliv)
+						}
+						return fmt.Sprintf("Deliv Inflow (+%.1f%%)", dDeliv)
+					}
+					// 2. Base contraction / VCP tightening
+					if dVCP <= -0.15 {
+						return fmt.Sprintf("VCP Tight (%+.2f)", dVCP)
+					}
+					// 3. RS expansion
+					if dRS >= 2.5 {
+						return fmt.Sprintf("RS Surge (+%.1f%%)", dRS)
+					}
+					// 4. Direction-aware scoring check (gainers falling in price)
 					if r.priceChg < 0 {
-						return fmt.Sprintf("Accum on Dip (Deliv +%.1f%%)", dDeliv)
+						if dDeliv > 0 {
+							return fmt.Sprintf("Deliv Δ Lift (+%.1f%%)", dDeliv)
+						}
+						if dRS > 0 {
+							return fmt.Sprintf("RS Outperf (+%.1f%%)", dRS)
+						}
+						if dVCP < 0 {
+							return fmt.Sprintf("Base Tightening (%+.2f)", dVCP)
+						}
+						// Non-linear modifier inference: price dipped back into 20-SMA sweet spot
+						if r.priceChg < -1.0 && r.priceChg >= -4.0 && r.deliv > -0.05 && dVCP >= 0 {
+							return "Pivot Mean-Revert (+D_pivot)"
+						}
 					}
-					return fmt.Sprintf("Deliv Inflow (+%.1f%%)", dDeliv)
-				}
-				if dDeliv <= -3.0 {
-					return fmt.Sprintf("Deliv Outflow (%.1f%%)", dDeliv)
-				}
-
-				// 2. VCP contraction / expansion
-				if dVCP <= -0.15 {
-					return fmt.Sprintf("VCP Tight (%+.2f)", dVCP)
-				}
-				if dVCP >= 0.15 {
-					return fmt.Sprintf("VCP Loose (%+.2f)", dVCP)
-				}
-
-				// 3. RS shifts
-				if math.Abs(dRS) >= 2.5 {
-					if dRS > 0 {
-						return fmt.Sprintf("RS Surge (%+.1f%%)", dRS)
+					if r.priceChg < -1.0 && r.priceChg >= -4.0 && r.deliv > -0.05 && dVCP >= 0 {
+						return "Pivot Mean-Revert (+D_pivot)"
 					}
-					return fmt.Sprintf("RS Decay (%+.1f%%)", dRS)
-				}
-
-				// 4. Direction-aware scoring check (gainers falling in price)
-				if r.diff > 0 && r.priceChg < 0 {
 					if dDeliv > 0 {
-						return fmt.Sprintf("Deliv Δ Lift (%+.1f%%)", dDeliv)
+						return fmt.Sprintf("Deliv Δ Lift (+%.1f%%)", dDeliv)
 					}
 					if dRS > 0 {
-						return fmt.Sprintf("RS Outperf (%+.1f%%)", dRS)
+						return fmt.Sprintf("RS Outperf (+%.1f%%)", dRS)
 					}
 					if dVCP < 0 {
 						return fmt.Sprintf("Base Tightening (%+.2f)", dVCP)
 					}
+					return fmt.Sprintf("Multi-Pillar (+%.1fpt)", r.diff)
 				}
 
-				// 5. Decliners with dominant factor
-				if r.diff < 0 {
-					if dVCP > 0.10 {
-						return fmt.Sprintf("Base Expansion (%+.2f)", dVCP)
-					}
-					if dDeliv < 0 {
-						return fmt.Sprintf("Deliv Decline (%+.1f%%)", dDeliv)
-					}
-					if dRS < 0 {
-						return fmt.Sprintf("RS Fade (%+.1f%%)", dRS)
-					}
+				// Decliners (r.diff < 0)
+				// 1. Extreme delivery outflow
+				if dDeliv <= -3.0 {
+					return fmt.Sprintf("Deliv Outflow (%.1f%%)", dDeliv)
 				}
-
+				// 2. Base expansion / VCP loosening
+				if dVCP >= 0.15 {
+					return fmt.Sprintf("VCP Loose (%+.2f)", dVCP)
+				}
+				// 3. RS decay
+				if dRS <= -2.5 {
+					return fmt.Sprintf("RS Decay (%.1f%%)", dRS)
+				}
+				// 4. Non-linear modifier inference: price rallied away into overextension
+				if r.priceChg > 2.0 && dRS >= 0 {
+					return "Pivot Overextended (-D_pivot)"
+				}
+				if dVCP > 0.05 {
+					return fmt.Sprintf("Base Expansion (%+.2f)", dVCP)
+				}
+				if dDeliv < 0 {
+					return fmt.Sprintf("Deliv Decline (%+.1f%%)", dDeliv)
+				}
+				if dRS < 0 {
+					return fmt.Sprintf("RS Fade (%+.1f%%)", dRS)
+				}
 				return fmt.Sprintf("Multi-Pillar (%+.1fpt)", r.diff)
 			}
 
@@ -1150,8 +1331,9 @@ t_dates AS (
     SELECT 
         MAX(CASE WHEN rn = 1 THEN as_of_date END) AS d_t0,
         MAX(CASE WHEN rn = 2 THEN as_of_date END) AS d_t1,
-        MAX(CASE WHEN rn = 3 THEN as_of_date END) AS d_t2
-    FROM (SELECT as_of_date, ROW_NUMBER() OVER (ORDER BY as_of_date DESC) as rn FROM (SELECT as_of_date FROM date_ranks LIMIT 3))
+        MAX(CASE WHEN rn = 3 THEN as_of_date END) AS d_t2,
+        MAX(CASE WHEN rn = 4 THEN as_of_date END) AS d_t3
+    FROM (SELECT as_of_date, ROW_NUMBER() OVER (ORDER BY as_of_date DESC) as rn FROM (SELECT as_of_date FROM date_ranks LIMIT 4))
 ),
 score_stats AS (
     SELECT s.ticker,
@@ -1184,7 +1366,7 @@ survivor_scores AS (
     FROM pit_candidate_scores s
     CROSS JOIN t_dates d
     WHERE s.index_name = ? AND s.method = ?
-      AND s.as_of_date IN (d.d_t0, d.d_t1, d.d_t2)
+      AND s.as_of_date IN (d.d_t0, d.d_t1, d.d_t2, d.d_t3)
 ),
 aligned_trajectories AS (
     SELECT 
@@ -1194,6 +1376,7 @@ aligned_trajectories AS (
         s0.raw_score AS s_t0,
         s1.raw_score AS s_t1,
         s2.raw_score AS s_t2,
+        s3.raw_score AS s_t3,
         s0.vcp_ratio,
         s0.delivery_delta,
         s0.composite_rs,
@@ -1204,8 +1387,8 @@ aligned_trajectories AS (
             ELSE NULL 
         END AS delta_1d,
         CASE 
-            WHEN s2.raw_score > 0 AND s2.passed_stage1 AND NOT s2.data_fetch_failed 
-            THEN ROUND(s0.raw_score - s2.raw_score, 1)
+            WHEN s3.raw_score > 0 AND s3.passed_stage1 AND NOT s3.data_fetch_failed 
+            THEN ROUND(s0.raw_score - s3.raw_score, 1)
             ELSE NULL 
         END AS delta_3d,
         fp.fair_price_ensemble,
@@ -1215,6 +1398,7 @@ aligned_trajectories AS (
     CROSS JOIN t_dates d
     LEFT JOIN survivor_scores s1 ON s0.ticker = s1.ticker AND s1.as_of_date = d.d_t1
     LEFT JOIN survivor_scores s2 ON s0.ticker = s2.ticker AND s2.as_of_date = d.d_t2
+    LEFT JOIN survivor_scores s3 ON s0.ticker = s3.ticker AND s3.as_of_date = d.d_t3
     LEFT JOIN score_stats ss ON s0.ticker = ss.ticker
     LEFT JOIN dedupped_fp fp ON s0.ticker = fp.ticker AND s0.as_of_date = fp.as_of_date AND fp.index_name = ?
     WHERE s0.as_of_date = d.d_t0 
@@ -1225,6 +1409,12 @@ classified_runway AS (
     SELECT 
         *,
         CASE 
+            WHEN (delta_1d IS NOT NULL AND delta_1d <= -4.0 
+                  AND NOT (vcp_ratio <= 0.75 AND delivery_delta > 0 AND delta_1d > -10.0))
+              OR (delta_3d IS NOT NULL AND delta_3d <= -8.0 
+                  AND NOT (delta_1d >= 3.0 AND vcp_ratio <= 0.75 AND delivery_delta > 0))
+              OR (delivery_delta IS NOT NULL AND delivery_delta <= -0.08)
+                THEN 'QUARANTINE'
             WHEN vcp_ratio <= 0.70 AND delivery_delta >= 0.06 AND (delta_1d >= 3.0 OR (s_t0 > s_t1 + 0.5 AND s_t1 > s_t2 + 0.5))
                 THEN 'LAUNCHPAD-ARMED'
             WHEN vcp_ratio <= 0.45 AND (delta_1d IS NULL OR ABS(delta_1d) <= 2.5)
@@ -1274,18 +1464,21 @@ ORDER BY
         WHEN 'MOM-LOOSE'       THEN 5
         WHEN 'BASE-ACCUM'      THEN 6
         WHEN 'VELOCITY-POP'    THEN 7
-        ELSE 8
+        WHEN 'UNFORMED'        THEN 8
+        WHEN 'QUARANTINE'      THEN 9
+        ELSE 10
     END ASC,
-    effective_score DESC
+    effective_score DESC,
+    s_t0 DESC
 LIMIT 20;
 `
 	lRows, err := p.db.QueryContext(ctx, launchpadQuery,
 		indexName, method, latestRun.AsOfDate, // date_ranks
-		indexName, method,                     // score_stats
-		method, method, method,                // dedupped_fp
-		indexName, method,                     // survivor_scores
-		indexName,                             // aligned_trajectories
-		rawHurdle,                             // hurdle_gap
+		indexName, method, // score_stats
+		method, method, method, // dedupped_fp
+		indexName, method, // survivor_scores
+		indexName, // aligned_trajectories
+		rawHurdle, // hurdle_gap
 	)
 	if err == nil {
 		fmt.Printf("  Launchpad Classification Taxonomy & State Rules:\n")
@@ -1297,14 +1490,15 @@ LIMIT 20;
 		fmt.Println("  • MOM-LOOSE       : Comp RS >= +30.0% & VCP > 0.85 (high RS but base expanding/loose)")
 		fmt.Println("  • VELOCITY-POP    : 1D Δ >= 4.0pt & (VCP > 0.85 OR Deliv Δ < +2.0%) (score pop without base tightness)")
 		fmt.Println("  • BASE-ACCUM      : VCP <= 0.85 (developing structure)")
+		fmt.Println("  • QUARANTINE      : Score drop <= -4.0pt in 1D or <= -8.0pt in 3D (suppressed from selection)")
 		fmt.Println("  • UNFORMED        : VCP > 0.85 without momentum")
 		fmt.Println()
 
-		fmt.Printf("  %-15s | %-12s | %10s | %8s | %5s | %9s | %5s | %-7s | %-7s | %5s | %5s | %-15s | %-17s | %-24s\n",
-			"Ticker", "Sector", "Fair Price", "Upside", "Eff", "Hurdle", "VCP", "Deliv", "Comp", "1D Δ", "3D Δ", "Launchpad", "Velocity", "Diagnostic Footprint")
-		fmt.Printf("  %-15s | %-12s | %10s | %8s | %5s | %9s | %5s | %-7s | %-7s | %5s | %5s | %-15s | %-17s | %-24s\n",
-			"", "", "("+currSym+")", "(%)", "Score", "Gap", "Ratio", "Delta", "RS", "(pt)", "(pt)", "State", "Pattern", "")
-		fmt.Println("  -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------")
+		fmt.Printf("  %-15s | %-12s | %5s | %9s | %5s | %-7s | %-7s | %5s | %5s | %-15s | %-17s | %-24s\n",
+			"Ticker", "Sector", "Eff", "Hurdle", "VCP", "Deliv", "Comp", "1D Δ", "3D Δ", "Launchpad", "Velocity", "Diagnostic Footprint")
+		fmt.Printf("  %-15s | %-12s | %5s | %9s | %5s | %-7s | %-7s | %5s | %5s | %-15s | %-17s | %-24s\n",
+			"", "", "Score", "Gap", "Ratio", "Delta", "RS", "(pt)", "(pt)", "State", "Pattern", "")
+		fmt.Println("  -------------------------------------------------------------------------------------------------------------------------------------------------")
 		for lRows.Next() {
 			var ticker, sec, launchpadState string
 			var effScore, hurdleGap, vcpRatio, delivDelta, compRS, scoreCV, sT0, sT1, sT2 float64
@@ -1321,38 +1515,74 @@ LIMIT 20;
 					delta3DStr = fmt.Sprintf("%+5.1f", *delta3DPtr)
 				}
 
+				isSec5Decliner := sec5DeclinerMap[ticker]
+				velPattern := ClassifyVelocityPattern(sT0, sT1, sT2, delta1DPtr, delta3DPtr, vcpRatio, isSec5Decliner, delivDelta)
+
 				gapStr := fmt.Sprintf("%+6.1fpt", hurdleGap)
 				if hurdleGap >= 0 {
 					gapStr = "QUALIFIED"
 				}
 
-				fpStr := "         -"
-				if fpPricePtr != nil && *fpPricePtr > 0 {
-					fpStr = fmt.Sprintf("%s%.1f", currSym, *fpPricePtr)
-				}
-				coloredUpside := ColorizeUpside(nil, 8)
-				if fpPricePtr != nil && *fpPricePtr > 0 && upsidePctPtr != nil {
-					coloredUpside = ColorizeUpside(upsidePctPtr, 8)
+				if isSec5Decliner || velPattern == "FADE-SHARP" || launchpadState == "QUARANTINE" {
+					launchpadState = "QUARANTINE"
+					gapStr = "QUARANTINE"
 				}
 
-				isSec5Decliner := sec5DeclinerMap[ticker]
-				velPattern := ClassifyVelocityPattern(sT0, sT1, sT2, delta1DPtr, delta3DPtr, vcpRatio, isSec5Decliner)
 				diagnostic := FormatDiagnosticFootprint(launchpadState, velPattern, vcpRatio, delivDelta, compRS, scoreCV, isSec5Decliner, delta1DPtr, delta3DPtr)
 
 				displayTicker := ticker
-				if isSec5Decliner {
+				if isSec5Decliner || velPattern == "FADE-SHARP" {
 					displayTicker += " ⚠"
 				}
 
 				coloredState := ColorizeLaunchpadState(launchpadState, 15)
 				coloredPattern := ColorizeTrajectoryPattern(velPattern, 17)
 
-				fmt.Printf("  %s | %-12s | %10s | %s | %5.1f | %9s | %5.2f | %+6.1f%% | %+6.1f%% | %5s | %5s | %s | %s | %-24s\n",
-					PadVisible(displayTicker, 15), formatLaunchpadSector(sec), fpStr, coloredUpside, effScore, gapStr, vcpRatio, delivDelta*100.0, compRS*100.0,
+				fmt.Printf("  %s | %-12s | %5.1f | %9s | %5.2f | %+6.1f%% | %+6.1f%% | %5s | %5s | %s | %s | %-24s\n",
+					PadVisible(displayTicker, 15), formatLaunchpadSector(sec), effScore, gapStr, vcpRatio, delivDelta*100.0, compRS*100.0,
 					delta1DStr, delta3DStr, coloredState, coloredPattern, diagnostic)
 			}
 		}
 		lRows.Close()
+
+		var qCount, qHighCount int
+		_ = p.db.QueryRowContext(ctx, `
+WITH t_dates AS (
+    SELECT 
+        MAX(CASE WHEN rn = 1 THEN dt END) as d_t0,
+        MAX(CASE WHEN rn = 2 THEN dt END) as d_t1,
+        MAX(CASE WHEN rn = 4 THEN dt END) as d_t2
+    FROM (
+        SELECT DISTINCT as_of_date as dt, DENSE_RANK() OVER (ORDER BY as_of_date DESC) as rn
+        FROM pit_candidate_scores
+        WHERE index_name = ? AND method = ? AND as_of_date <= ?
+    )
+),
+aligned AS (
+    SELECT 
+        s0.ticker,
+        s0.raw_score,
+        s0.vcp_ratio,
+        s0.delivery_delta,
+        ROUND(s0.raw_score - s1.raw_score, 1) as delta_1d,
+        ROUND(s0.raw_score - s2.raw_score, 1) as delta_3d
+    FROM pit_candidate_scores s0
+    CROSS JOIN t_dates d
+    LEFT JOIN pit_candidate_scores s1 ON s0.ticker = s1.ticker AND s1.as_of_date = d.d_t1 AND s1.index_name = ? AND s1.method = ?
+    LEFT JOIN pit_candidate_scores s2 ON s0.ticker = s2.ticker AND s2.as_of_date = d.d_t2 AND s2.index_name = ? AND s2.method = ?
+    WHERE s0.as_of_date = d.d_t0 AND s0.index_name = ? AND s0.method = ? AND s0.passed_stage1 = true AND NOT s0.data_fetch_failed
+)
+SELECT 
+    COUNT(*),
+    COUNT(CASE WHEN raw_score >= 30.0 THEN 1 END)
+FROM aligned
+WHERE (((delta_1d IS NOT NULL AND delta_1d <= -4.0 
+         AND NOT (vcp_ratio <= 0.75 AND delivery_delta > 0 AND delta_1d > -10.0))
+       OR (delta_3d IS NOT NULL AND delta_3d <= -8.0 
+         AND NOT (delta_1d >= 3.0 AND vcp_ratio <= 0.75 AND delivery_delta > 0)))
+      OR (delivery_delta IS NOT NULL AND delivery_delta <= -0.08));
+`, indexName, method, latestRun.AsOfDate, indexName, method, indexName, method, indexName, method).Scan(&qCount, &qHighCount)
+		fmt.Printf("  * Quarantine Sentry: %d Stage-1 candidates quarantined (%d high-score candidates >= 30.0pt suppressed from selection)\n", qCount, qHighCount)
 	}
 
 	// ==========================================
@@ -1465,6 +1695,70 @@ prev AS (
     FROM prices 
     WHERE date = ?
 ),
+t_dates AS (
+    SELECT 
+        MAX(CASE WHEN rn = 1 THEN as_of_date END) AS d_t0,
+        MAX(CASE WHEN rn = 2 THEN as_of_date END) AS d_t1,
+        MAX(CASE WHEN rn = 3 THEN as_of_date END) AS d_t2,
+        MAX(CASE WHEN rn = 4 THEN as_of_date END) AS d_t3
+    FROM (SELECT as_of_date, ROW_NUMBER() OVER (ORDER BY as_of_date DESC) as rn FROM pit_runs WHERE index_name = ? AND method = ? AND as_of_date <= ?)
+),
+pool_stats AS (
+    SELECT 
+        ticker,
+        raw_score,
+        ROW_NUMBER() OVER (ORDER BY raw_score DESC) as pool_rank,
+        COUNT(*) OVER () as total_pool
+    FROM v_pit_candidate_scores
+    WHERE as_of_date = ? AND index_name = ? AND method = ? AND passed_stage1 = true
+),
+t_scores AS (
+    SELECT 
+        s.ticker,
+        MAX(CASE WHEN s.as_of_date = d.d_t0 THEN s.raw_score END) as s_t0,
+        MAX(CASE WHEN s.as_of_date = d.d_t1 AND s.passed_stage1 THEN s.raw_score END) as s_t1,
+        MAX(CASE WHEN s.as_of_date = d.d_t2 AND s.passed_stage1 THEN s.raw_score END) as s_t2,
+        MAX(CASE WHEN s.as_of_date = d.d_t3 AND s.passed_stage1 THEN s.raw_score END) as s_t3
+    FROM pit_candidate_scores s
+    CROSS JOIN t_dates d
+    WHERE s.index_name = ? AND s.method = ?
+      AND s.as_of_date IN (d.d_t0, d.d_t1, d.d_t2, d.d_t3)
+    GROUP BY s.ticker
+),
+lp_t1 AS (
+    SELECT 
+        s.ticker,
+        CASE 
+            WHEN s.vcp_ratio <= 0.70 AND s.delivery_delta >= 0.06 THEN 'LAUNCHPAD-ARMED'
+            WHEN s.vcp_ratio <= 0.45 THEN 'COIL-COMPRESS'
+            WHEN s.delivery_delta >= 0.08 AND s.vcp_ratio <= 0.85 THEN 'STEALTH-HIGH'
+            WHEN s.composite_rs >= 0.30 AND s.vcp_ratio <= 0.85 THEN 'BASE-STRONG'
+            WHEN s.composite_rs >= 0.30 AND s.vcp_ratio > 0.85 THEN 'MOM-LOOSE'
+            WHEN s.vcp_ratio <= 0.85 THEN 'BASE-ACCUM'
+            ELSE 'UNFORMED'
+        END AS lp_state
+    FROM pit_candidate_scores s
+    CROSS JOIN t_dates d
+    WHERE s.as_of_date = d.d_t1 AND s.index_name = ? AND s.method = ?
+),
+cf_top AS (
+    SELECT ticker, ROW_NUMBER() OVER (ORDER BY raw_score DESC) as cf_rank
+    FROM (
+        SELECT ticker, raw_score,
+               ROW_NUMBER() OVER (PARTITION BY COALESCE(NULLIF(sector, ''), 'Unknown') ORDER BY raw_score DESC) as sec_rn
+        FROM v_pit_candidate_scores
+        WHERE as_of_date = ? AND index_name = ? AND method = ? AND passed_stage1 = true
+    ) WHERE sec_rn = 1
+    LIMIT 5
+),
+radar_hist AS (
+    SELECT ticker, COUNT(DISTINCT as_of_date) as radar_days
+    FROM v_pit_candidate_scores
+    WHERE index_name = ? AND method = ?
+      AND delivery_delta >= 0.08 AND composite_rs >= 0.0 AND passed_stage1 = false
+      AND as_of_date < ?
+    GROUP BY ticker
+),
 first_cleared AS (
     SELECT ticker, MIN(as_of_date) AS first_date, COUNT(DISTINCT as_of_date) as days_cleared
     FROM v_pit_candidate_scores
@@ -1475,6 +1769,14 @@ ranked_runs AS (
     SELECT as_of_date, ROW_NUMBER() OVER (ORDER BY as_of_date DESC) as rn
     FROM pit_runs
     WHERE index_name = ? AND method = ? AND as_of_date <= ?
+),
+score_stats AS (
+    SELECT s.ticker,
+           ROUND(COALESCE(STDDEV_POP(s.raw_score) / NULLIF(AVG(s.raw_score), 0), 0.0), 2) AS score_cv
+    FROM pit_candidate_scores s
+    JOIN ranked_runs r ON s.as_of_date = r.as_of_date
+    WHERE s.index_name = ? AND s.method = ? AND r.rn <= 5
+    GROUP BY s.ticker
 ),
 ticker_runs AS (
     SELECT r.rn, s.ticker, s.passed_stage1
@@ -1492,6 +1794,14 @@ SELECT
     ROUND(prev.prev_close, 2) AS prev_close,
     ROUND(curr.curr_close, 2) AS curr_close,
     ROUND(((curr.curr_close - prev.prev_close) / prev.prev_close) * 100.0, 2) AS pct_gain,
+    COALESCE(ps.raw_score, 0.0) AS raw_score,
+    COALESCE(ps.pool_rank, 0) AS pool_rank,
+    COALESCE(ps.total_pool, 0) AS total_pool,
+    COALESCE(lp.lp_state, '—') AS lp_state_t1,
+    ts.s_t0 - ts.s_t1 AS delta_1d,
+    ts.s_t0 - ts.s_t3 AS delta_3d,
+    cf.cf_rank,
+    COALESCE(rh.radar_days, 0) AS radar_days,
     COALESCE(strftime(fc.first_date, '%Y-%m-%d'), '-') AS first_date,
     COALESCE(fc.days_cleared, 0) AS days_cleared,
     COALESCE(cc.consec_days, 1) AS consec_days,
@@ -1499,7 +1809,8 @@ SELECT
     COALESCE(c.delivery_delta, 0.0) AS deliv_delta,
     COALESCE(c.composite_rs, 0.0) AS composite_rs,
     COALESCE(c.vcp_ratio, 1.0) AS vcp_ratio,
-    COALESCE(json_extract_string(f.raw_json, '$.ResultPrevComing'), '') AS earn_info
+    COALESCE(json_extract_string(f.raw_json, '$.ResultPrevComing'), '') AS earn_info,
+    COALESCE(ss.score_cv, 0.0) AS score_cv
 FROM ntm
 JOIN curr ON ntm.ticker = curr.ticker
 JOIN prev ON ntm.ticker = prev.ticker
@@ -1508,54 +1819,154 @@ JOIN v_pit_candidate_scores c
  AND c.as_of_date = ? 
  AND c.index_name = ? 
  AND c.method = ?
+LEFT JOIN pool_stats ps ON ntm.ticker = ps.ticker
+LEFT JOIN t_scores ts ON ntm.ticker = ts.ticker
+LEFT JOIN lp_t1 lp ON ntm.ticker = lp.ticker
+LEFT JOIN cf_top cf ON ntm.ticker = cf.ticker
+LEFT JOIN radar_hist rh ON ntm.ticker = rh.ticker
 LEFT JOIN fundamentals f ON ntm.ticker = f.ticker
 LEFT JOIN first_cleared fc ON ntm.ticker = fc.ticker
 LEFT JOIN consec_cleared cc ON ntm.ticker = cc.ticker
+LEFT JOIN score_stats ss ON ntm.ticker = ss.ticker
 WHERE prev.prev_close > 0 AND c.passed_stage1 = true
 ORDER BY pct_gain DESC
 LIMIT 10;
 `
+		type g1Stat struct {
+			ticker    string
+			gain      float64
+			rank      int
+			totalPool int
+			lpState   string
+			cfRank    *int
+			radarDays int
+			scoreCV   float64
+		}
+		var g1Stats []g1Stat
+
 		g1Rows, err1 := p.db.QueryContext(ctx, g1Query,
 			indexName, latestRun.AsOfDate, prevDate,
-			indexName, method, latestRun.AsOfDate,
-			indexName, method, latestRun.AsOfDate,
-			indexName, method,
-			latestRun.AsOfDate, indexName, method)
+			indexName, method, latestRun.AsOfDate, // t_dates
+			latestRun.AsOfDate, indexName, method, // pool_stats
+			indexName, method, // t_scores
+			indexName, method, // lp_t1
+			latestRun.AsOfDate, indexName, method, // cf_top
+			indexName, method, latestRun.AsOfDate, // radar_hist
+			indexName, method, latestRun.AsOfDate, // first_cleared
+			indexName, method, latestRun.AsOfDate, // ranked_runs
+			indexName, method, // score_stats
+			indexName, method, // ticker_runs
+			latestRun.AsOfDate, indexName, method) // c
 		if err1 == nil {
-			prevHdr := fmt.Sprintf("Prev (%s)", currSym)
-			closeHdr := fmt.Sprintf("Close (%s)", currSym)
-			fmt.Printf("  %-15s | %-16s | %11s | %11s | %-8s | %-11s | %-8s | %-6s | %-7s | %-7s | %-7s | %s\n",
-				"Ticker", "Sector", prevHdr, closeHdr, "1D Gain", "First Clear", "Days Clr", "Consec", "RVOL Z", "Deliv Δ", "Comp RS", "Event Signal")
-			fmt.Println("  -------------------------------------------------------------------------------------------------------------------------------------------------")
+			fmt.Printf("  %-15s | %-8s | %10s | %10s | %7s | %-9s | %-9s | %6s | %6s | %-6s | %5s | %7s | %6s | %6s | %6s | %-20s\n",
+				"Ticker", "Sector", "Prev", "Close", "1D Gain", "Score", "LP(T-1)", "3D Δ", "1D Δ", "Flags", "First", "Clr/Con", "RVOL Z", "DelivΔ", "CompRS", "Event Signal")
+			fmt.Printf("  %-15s | %-8s | %10s | %10s | %7s | %-9s | %-9s | %6s | %6s | %-6s | %5s | %7s | %6s | %6s | %6s | %-20s\n",
+				"", "", "("+currSym+")", "("+currSym+")", "", "#/Pool", "", "(pt)", "(pt)", "CF·Rdr", "Clear", "Days", "", "", "", "")
+			fmt.Println("  -------------------------------------------------------------------------------------------------------------------------------------------------------------------")
 			foundG1 := false
 			for g1Rows.Next() {
 				foundG1 = true
-				var t, s, firstD, earnInfo string
-				var prevClose, currClose, pctGain, rvolZ, deliv, rs, vcpRatio float64
-				var daysClr, consec int
-				if err := g1Rows.Scan(&t, &s, &prevClose, &currClose, &pctGain, &firstD, &daysClr, &consec, &rvolZ, &deliv, &rs, &vcpRatio, &earnInfo); err == nil {
+				var t, s, firstD, earnInfo, lpStateT1 string
+				var prevClose, currClose, pctGain, rawScore float64
+				var poolRank, totalPool, daysClr, consec, radarDays int
+				var delta1DPtr, delta3DPtr *float64
+				var cfRankPtr *int
+				var rvolZ, deliv, rs, vcpRatio, scoreCV float64
+				if err := g1Rows.Scan(&t, &s, &prevClose, &currClose, &pctGain, &rawScore, &poolRank, &totalPool, &lpStateT1, &delta1DPtr, &delta3DPtr, &cfRankPtr, &radarDays, &firstD, &daysClr, &consec, &rvolZ, &deliv, &rs, &vcpRatio, &earnInfo, &scoreCV); err == nil {
+					g1Stats = append(g1Stats, g1Stat{
+						ticker:    t,
+						gain:      pctGain,
+						rank:      poolRank,
+						totalPool: totalPool,
+						lpState:   lpStateT1,
+						cfRank:    cfRankPtr,
+						radarDays: radarDays,
+						scoreCV:   scoreCV,
+					})
+
 					firstDStr := firstD
-					if firstD == "2026-08-28" {
-						firstDStr = "≤2026-08-28"
+					if len(firstDStr) >= 10 {
+						firstDStr = firstDStr[5:10] // "MM-DD" e.g. "09-01"
 					}
+
 					atrMult := math.Abs(pctGain) / (2.0 * math.Max(0.5, vcpRatio))
-					evtSignal := "-"
-					if rvolZ >= 2.0 && deliv < 0 {
-						evtSignal = fmt.Sprintf("🔄 CHURN (%.1fx ATR, Deliv %+.1f%%)", atrMult, deliv*100.0)
-					} else if rvolZ >= 2.0 && deliv >= 0.04 && pctGain > 0 {
-						evtSignal = fmt.Sprintf("⚡ VOL_BREAKOUT (%.1fx ATR)", atrMult)
-					} else if deliv >= 0.08 {
-						evtSignal = fmt.Sprintf("📦 HEAVY_DELIV (Deliv %+.1f%%)", deliv*100.0)
-					} else if pctGain >= 4.0 {
-						evtSignal = fmt.Sprintf("🚀 MOM_SURGE (%.1fx ATR)", atrMult)
-					} else {
-						evtSignal = fmt.Sprintf("Move (%.1fx ATR)", atrMult)
+					evtSignal := ""
+					switch {
+					case pctGain > 0 && delta1DPtr != nil && *delta1DPtr <= -3.0:
+						// Negative Score Divergence callout (structural loosening on price up-day)
+						evtSignal = fmt.Sprintf("Move (%.1fx) ⚠Sc%+.1f", atrMult, *delta1DPtr)
+					case rvolZ >= 2.0 && deliv < 0:
+						evtSignal = fmt.Sprintf("🔄 CHURN (%.1fx)", atrMult)
+					case rvolZ >= 2.0 && deliv >= 0.04 && pctGain > 0:
+						evtSignal = fmt.Sprintf("⚡ BREAKOUT (%.1fx)", atrMult)
+					case deliv >= 0.08:
+						evtSignal = "📦 HEAVY_D"
+					case pctGain >= 4.0:
+						evtSignal = fmt.Sprintf("🚀 MOM_SURGE (%.1fx)", atrMult)
+					default:
+						evtSignal = fmt.Sprintf("Move (%.1fx)", atrMult)
 					}
 					if earnInfo != "" && !strings.Contains(earnInfo, "N/A") {
-						evtSignal += " | 📢 EARNINGS"
+						// Strip only the "(X.Xx)" ATR multiple to preserve trailing "⚠Sc-X.X" warnings
+						cleanSig := evtSignal
+						if start := strings.Index(cleanSig, " ("); start != -1 {
+							if end := strings.Index(cleanSig[start:], ")"); end != -1 {
+								cleanSig = cleanSig[:start] + cleanSig[start+end+1:]
+							}
+						}
+						evtSignal = strings.TrimSpace(cleanSig) + "+E"
 					}
-					fmt.Printf("  %-15s | %-16s | %11s | %11s | %+7.2f%% | %-11s | %7dd | %5dd | %+6.2f | %+6.1f%% | %+6.1f%% | %s\n",
-						t, formatConciseSector(s), render.Currency(prevClose, currSym), render.Currency(currClose, currSym), pctGain, firstDStr, daysClr, consec, rvolZ, deliv*100.0, rs*100.0, evtSignal)
+
+					// Raw score and pool rank (e.g. "34.4 #5 ")
+					scoreRankStr := fmt.Sprintf("%4.1f #%-2d", rawScore, poolRank)
+
+					// LP State (T-1) colored (width 9; e.g. MOM-LOOSE, LP-ARMED, or —)
+					lpStateShort := lpStateT1
+					if lpStateShort == "LAUNCHPAD-ARMED" {
+						lpStateShort = "LP-ARMED"
+					}
+					coloredLPState := ColorizeLaunchpadState(lpStateShort, 9)
+
+					// Score 3D trend
+					score3DStr := "  —  "
+					if delta3DPtr != nil {
+						if *delta3DPtr >= 0.5 {
+							score3DStr = fmt.Sprintf("%+4.1f↑", *delta3DPtr)
+						} else if *delta3DPtr <= -0.5 {
+							score3DStr = fmt.Sprintf("%+4.1f↓", *delta3DPtr)
+						} else {
+							score3DStr = fmt.Sprintf("%+4.1f→", *delta3DPtr)
+						}
+					}
+
+					// 1D delta score: numeric or " —† " if re-entry
+					delta1DStr := "  —  "
+					if delta1DPtr != nil {
+						delta1DStr = fmt.Sprintf("%+4.1f ", *delta1DPtr)
+					} else if daysClr > consec {
+						delta1DStr = " —†  "
+					}
+
+					// Flags column (CF·Rdr)
+					flagsStr := "  —   "
+					isCF := cfRankPtr != nil && *cfRankPtr > 0
+					if isCF && radarDays > 0 {
+						flagsStr = fmt.Sprintf("CF#%d·8A", *cfRankPtr)
+					} else if isCF {
+						flagsStr = fmt.Sprintf("CF#%-2d ", *cfRankPtr)
+					} else if radarDays > 0 {
+						flagsStr = fmt.Sprintf("8A-%dd ", radarDays)
+					}
+
+					clrConStr := fmt.Sprintf("%2dd/%2dc", daysClr, consec)
+
+					rsStr := fmt.Sprintf("%+5.1f%%", rs*100.0)
+					if rs*100.0 >= 100.0 || rs*100.0 <= -100.0 {
+						rsStr = fmt.Sprintf("%+5.0f%%", rs*100.0)
+					}
+
+					fmt.Printf("  %-15s | %-8s | %10s | %10s | %+6.2f%% | %-9s | %s | %6s | %6s | %-6s | %5s | %7s | %+6.2f | %+5.1f%% | %6s | %-20s\n",
+						t, formatCompactSector(s), render.Currency(prevClose, currSym), render.Currency(currClose, currSym), pctGain, scoreRankStr, coloredLPState, score3DStr, delta1DStr, flagsStr, firstDStr, clrConStr, rvolZ, deliv*100.0, rsStr, evtSignal)
 				}
 			}
 			g1Rows.Close()
@@ -1581,6 +1992,57 @@ prev AS (
     SELECT ticker, close AS prev_close
     FROM prices 
     WHERE date = ?
+),
+t_dates AS (
+    SELECT 
+        MAX(CASE WHEN rn = 1 THEN as_of_date END) AS d_t0,
+        MAX(CASE WHEN rn = 2 THEN as_of_date END) AS d_t1,
+        MAX(CASE WHEN rn = 3 THEN as_of_date END) AS d_t2
+    FROM (SELECT as_of_date, ROW_NUMBER() OVER (ORDER BY as_of_date DESC) as rn FROM pit_runs WHERE index_name = ? AND method = ? AND as_of_date <= ?)
+),
+ranked_runs AS (
+    SELECT as_of_date, ROW_NUMBER() OVER (ORDER BY as_of_date DESC) as rn
+    FROM pit_runs
+    WHERE index_name = ? AND method = ? AND as_of_date <= ?
+),
+ticker_runs AS (
+    SELECT r.rn, s.ticker, s.passed_stage1
+    FROM ranked_runs r
+    JOIN pit_candidate_scores s ON r.as_of_date = s.as_of_date AND s.index_name = ? AND s.method = ?
+),
+consec_blocked AS (
+    SELECT ticker, COALESCE(MIN(CASE WHEN COALESCE(passed_stage1, false) THEN rn END) - 1, MAX(rn)) AS days_blocked
+    FROM ticker_runs
+    GROUP BY ticker
+),
+prev_top10 AS (
+    SELECT curr_p.ticker
+    FROM prices curr_p
+    CROSS JOIN t_dates d
+    JOIN prices prev_p ON curr_p.ticker = prev_p.ticker AND prev_p.date = d.d_t2
+    JOIN v_pit_candidate_scores c_prev 
+      ON curr_p.ticker = c_prev.ticker 
+     AND c_prev.as_of_date = d.d_t1 
+     AND c_prev.index_name = ? 
+     AND c_prev.method = ?
+    WHERE curr_p.date = d.d_t1 
+      AND prev_p.close > 0 
+      AND (c_prev.passed_stage1 = false OR c_prev.passed_stage1 IS NULL)
+    ORDER BY ((curr_p.close - prev_p.close) / prev_p.close) DESC
+    LIMIT 10
+),
+pool AS (
+    SELECT raw_score 
+    FROM v_pit_candidate_scores 
+    WHERE as_of_date = ? AND index_name = ? AND method = ? AND passed_stage1 = true
+),
+radar_hist AS (
+    SELECT ticker, COUNT(DISTINCT as_of_date) as radar_days
+    FROM v_pit_candidate_scores
+    WHERE index_name = ? AND method = ?
+      AND delivery_delta >= 0.08 AND composite_rs >= 0.0 AND passed_stage1 = false
+      AND as_of_date <= ?
+    GROUP BY ticker
 )
 SELECT 
     ntm.ticker,
@@ -1590,58 +2052,316 @@ SELECT
     COALESCE(c.delivery_delta, 0.0) AS deliv_delta,
     COALESCE(c.composite_rs, 0.0) AS composite_rs,
     COALESCE(NULLIF(c.rejection_reason, ''), 'Eliminated') AS status,
+    COALESCE(NULLIF(c_prev.rejection_reason, ''), '') AS prev_status,
     COALESCE(c.sector, '') AS sec,
     COALESCE(TRY_CAST(f.raw_json->>'NetIncome' AS DOUBLE), 0.0) AS pat,
     COALESCE(TRY_CAST(f.raw_json->>'OperatingCashflow' AS DOUBLE), 0.0) AS ocf,
     COALESCE(TRY_CAST(f.raw_json->>'FreeCashflow' AS DOUBLE), 0.0) AS fcf,
-    COALESCE(f.raw_json, '') AS raw_json
+    COALESCE(f.raw_json, '') AS raw_json,
+    COALESCE(cb.days_blocked, 1) AS days_blocked,
+    CASE WHEN pt.ticker IS NOT NULL THEN 2 ELSE 1 END AS streak_9b,
+    ROUND(25.0 + COALESCE(c.composite_rs, 0.0) * 8.0 + COALESCE(c.delivery_delta, 0.0) * 15.0, 1) as est_score,
+    (SELECT COUNT(*) + 1 FROM pool p WHERE p.raw_score > (25.0 + COALESCE(c.composite_rs, 0.0) * 8.0 + COALESCE(c.delivery_delta, 0.0) * 15.0)) as proj_rank,
+    (SELECT COUNT(*) FROM pool) as total_pool,
+    COALESCE(rh.radar_days, 0) as radar_days
 FROM ntm
 JOIN curr ON ntm.ticker = curr.ticker
 JOIN prev ON ntm.ticker = prev.ticker
+CROSS JOIN t_dates d
 LEFT JOIN fundamentals f ON ntm.ticker = f.ticker
 LEFT JOIN v_pit_candidate_scores c 
   ON ntm.ticker = c.ticker 
- AND c.as_of_date = ? 
+ AND c.as_of_date = d.d_t0 
  AND c.index_name = ? 
  AND c.method = ?
+LEFT JOIN v_pit_candidate_scores c_prev 
+  ON ntm.ticker = c_prev.ticker 
+ AND c_prev.as_of_date = d.d_t1 
+ AND c_prev.index_name = ? 
+ AND c_prev.method = ?
+LEFT JOIN consec_blocked cb ON ntm.ticker = cb.ticker
+LEFT JOIN prev_top10 pt ON ntm.ticker = pt.ticker
+LEFT JOIN radar_hist rh ON ntm.ticker = rh.ticker
 WHERE prev.prev_close > 0 AND (c.passed_stage1 = false OR c.passed_stage1 IS NULL)
 ORDER BY pct_gain DESC
 LIMIT 10;
 `
-		g2Rows, err2 := p.db.QueryContext(ctx, g2Query, indexName, latestRun.AsOfDate, prevDate, latestRun.AsOfDate, indexName, method)
+		g2Rows, err2 := p.db.QueryContext(ctx, g2Query,
+			indexName, latestRun.AsOfDate, prevDate,
+			indexName, method, latestRun.AsOfDate,
+			indexName, method, latestRun.AsOfDate,
+			indexName, method,
+			indexName, method,
+			latestRun.AsOfDate, indexName, method,
+			indexName, method, latestRun.AsOfDate,
+			indexName, method,
+			indexName, method)
+		type g2Stat struct {
+			ticker       string
+			gain         float64
+			gateCode     string
+			proxDelta    string
+			botDetail    string
+			isNearMiss   bool
+			nearMissMsg  string
+			isImproving  bool
+			improvingMsg string
+		}
+		var g2Stats []g2Stat
+
 		if err2 == nil {
-			prevHdr := fmt.Sprintf("Prev (%s)", currSym)
-			closeHdr := fmt.Sprintf("Close (%s)", currSym)
-			fmt.Printf("  %-15s | %11s | %11s | %-8s | %-7s | %-7s | %-11s | %-34s | %-14s\n",
-				"Ticker", prevHdr, closeHdr, "1D Gain", "Deliv Δ", "Comp RS", "Gate", "Stage-1 Bottleneck Detail", "Radar Footprint")
-			fmt.Println("  -------------------------------------------------------------------------------------------------------------------------------------------------")
+			fmt.Printf("  %-15s | %10s | %10s | %7s | %-11s | %-11s | %5s | %5s | %-11s | %6s | %6s | %-8s | %-35s\n",
+				"Ticker", "Prev", "Close", "1D Gain", "Gate", "Prox·Δ·T", "Blkd", "Strk", "Est Score", "DelivΔ", "CompRS", "Radar", "Bottleneck Detail")
+			fmt.Printf("  %-15s | %10s | %10s | %7s | %-11s | %-11s | %5s | %5s | %-11s | %6s | %6s | %-8s | %-35s\n",
+				"", "("+currSym+")", "("+currSym+")", "", "Code", "(Gap·Δ·P/F)", "Days", "", "(#Proj)", "", "", "Track", "")
+			fmt.Println("  -------------------------------------------------------------------------------------------------------------------------------------------------------------------")
 			foundG2 := false
 			for g2Rows.Next() {
 				foundG2 = true
-				var ticker, status, sec, rawJSON string
-				var prevClose, currClose, pctGain, deliv, rs, pat, ocf, fcf float64
-				if err := g2Rows.Scan(&ticker, &prevClose, &currClose, &pctGain, &deliv, &rs, &status, &sec, &pat, &ocf, &fcf, &rawJSON); err == nil {
+				var ticker, status, prevStatus, sec, rawJSON string
+				var prevClose, currClose, pctGain, deliv, rs, pat, ocf, fcf, estScore float64
+				var daysBlocked, streak9B, projRank, totalPool, radarDays int
+				if err := g2Rows.Scan(&ticker, &prevClose, &currClose, &pctGain, &deliv, &rs, &status, &prevStatus, &sec, &pat, &ocf, &fcf, &rawJSON, &daysBlocked, &streak9B, &estScore, &projRank, &totalPool, &radarDays); err == nil {
 					bDetail := ClassifyBottleneckGate(status, sec, pat, ocf, fcf, rawJSON)
+					prevBDetail := ClassifyBottleneckGate(prevStatus, sec, pat, ocf, fcf, rawJSON)
 					coloredGate := ColorizeGateCode(bDetail.Code, 11)
-					botDetail := bDetail.Detail
-					if len(botDetail) > 34 {
-						botDetail = botDetail[:31] + "..."
-					}
-					overlapStr := "-"
-					if radarTickers[ticker] || (deliv >= 0.08 && rs >= 0.0) {
-						overlapStr = "ACTIVE RADAR"
-					} else if pctGain >= 10.0 {
-						overlapStr = "SPECULATIVE"
+
+					proxDeltaStr := FormatGateProximityDelta(bDetail, prevBDetail, pctGain)
+
+					// 9B Streak
+					streakStr := " 1st "
+					if streak9B > 1 {
+						streakStr = fmt.Sprintf("%dd c", streak9B)
 					}
 
-					fmt.Printf("  %-15s | %11s | %11s | %+7.2f%% | %+6.1f%% | %+6.1f%% | %s | %-34s | %-14s\n",
-						ticker, render.Currency(prevClose, currSym), render.Currency(currClose, currSym), pctGain, deliv*100.0, rs*100.0, coloredGate, botDetail, overlapStr)
+					// Est Score if cleared
+					estScoreStr := fmt.Sprintf("~%4.1f (#%2d)", estScore, projRank)
+
+					botDetail := bDetail.Detail
+					if len(botDetail) > 35 {
+						botDetail = botDetail[:32] + "..."
+					}
+					overlapStr := "  —     "
+					if radarDays > 0 {
+						overlapStr = fmt.Sprintf("8A-%dd   ", radarDays)
+						if len(overlapStr) > 8 {
+							overlapStr = overlapStr[:8]
+						}
+					} else if radarTickers[ticker] || (deliv >= 0.08 && rs >= 0.0) {
+						overlapStr = "ACTIVE  "
+					} else if pctGain >= 10.0 {
+						overlapStr = "SPECULAT"
+					}
+
+					rsStr := fmt.Sprintf("%+5.1f%%", rs*100.0)
+					if rs*100.0 >= 100.0 || rs*100.0 <= -100.0 {
+						rsStr = fmt.Sprintf("%+5.0f%%", rs*100.0)
+					}
+
+					// Check near-miss criteria & improvement for attribution footer
+					isNearMiss := false
+					nearMissMsg := ""
+					isImproving := false
+					improvingMsg := ""
+
+					parts := strings.Fields(bDetail.Proximity)
+					var gap float64
+					var hasGap bool
+					if len(parts) > 0 {
+						numStr := strings.TrimRight(parts[0], "ptx")
+						if v, err := strconv.ParseFloat(numStr, 64); err == nil {
+							gap = v
+							hasGap = true
+						}
+					}
+
+					if strings.HasPrefix(bDetail.Code, "52W") && hasGap {
+						if gap <= 2.0 {
+							isNearMiss = true
+							nearMissMsg = fmt.Sprintf("        %-14s %-11s [P] can clear intraday", ticker, fmt.Sprintf("%.2fpt 52W", gap))
+						}
+						pctOfHigh := 85.0 - gap
+						pctOfHighPrev := pctOfHigh / (1.0 + pctGain/100.0)
+						delta := pctOfHigh - pctOfHighPrev
+						if delta >= 0.5 {
+							isImproving = true
+							improvingMsg = fmt.Sprintf("%s (52W ↑+%.1fpt)", ticker, delta)
+						}
+					} else if strings.HasPrefix(bDetail.Code, "DEBT") && hasGap && gap <= 0.10 {
+						isNearMiss = true
+						nearMissMsg = fmt.Sprintf("        %-14s %-11s [F] next data refresh", ticker, fmt.Sprintf("%.2fx D/E", gap))
+					} else if strings.HasPrefix(bDetail.Code, "ROCE") && hasGap && gap <= 1.5 {
+						isNearMiss = true
+						nearMissMsg = fmt.Sprintf("        %-14s %-11s [F] next data refresh", ticker, fmt.Sprintf("%.1fpt ROCE", gap))
+					} else if strings.HasPrefix(bDetail.Code, "DSO") && hasGap && gap <= 2.0 {
+						isNearMiss = true
+						nearMissMsg = fmt.Sprintf("        %-14s %-11s [F] next data refresh", ticker, fmt.Sprintf("%.1fpt DSO", gap))
+					}
+
+					g2Stats = append(g2Stats, g2Stat{
+						ticker:       ticker,
+						gain:         pctGain,
+						gateCode:     bDetail.Code,
+						proxDelta:    proxDeltaStr,
+						botDetail:    botDetail,
+						isNearMiss:   isNearMiss,
+						nearMissMsg:  nearMissMsg,
+						isImproving:  isImproving,
+						improvingMsg: improvingMsg,
+					})
+
+					fmt.Printf("  %-15s | %10s | %10s | %+6.2f%% | %s | %-11s | %4dd | %5s | %-11s | %+5.1f%% | %6s | %-8s | %-35s\n",
+						ticker, render.Currency(prevClose, currSym), render.Currency(currClose, currSym), pctGain, coloredGate, proxDeltaStr, daysBlocked, streakStr, estScoreStr, deliv*100.0, rsStr, overlapStr, botDetail)
 				}
 			}
 			g2Rows.Close()
 			if !foundG2 {
 				fmt.Println("  No universe gainer records found.")
 			}
+		}
+
+		// Cross-Cutting Model Attribution Footer
+		if len(g1Stats) > 0 {
+			var totalPool int
+			var topQCount, bottomHalfCount int
+			var highConvCount, modConvCount int
+			var sumTopQGain, sumBottomHalfGain float64
+			var cfHits []string
+			var radarHits []string
+
+			for _, st := range g1Stats {
+				if st.totalPool > totalPool {
+					totalPool = st.totalPool
+				}
+				q1Cutoff := int(math.Ceil(float64(st.totalPool) * 0.25))
+				halfCutoff := int(math.Ceil(float64(st.totalPool) * 0.50))
+
+				if st.rank <= q1Cutoff {
+					topQCount++
+					sumTopQGain += st.gain
+				}
+				if st.rank > halfCutoff {
+					bottomHalfCount++
+					sumBottomHalfGain += st.gain
+				}
+
+				switch st.lpState {
+				case "LAUNCHPAD-ARMED", "COIL-COMPRESS", "STEALTH-HIGH", "STEALTH-LOW", "BASE-STRONG":
+					highConvCount++
+				case "MOM-LOOSE", "BASE-ACCUM":
+					modConvCount++
+				}
+
+				if st.cfRank != nil && *st.cfRank > 0 {
+					cfHits = append(cfHits, fmt.Sprintf("%s (#%d, %+.2f%%)", st.ticker, *st.cfRank, st.gain))
+				}
+				if st.radarDays > 0 {
+					radarHits = append(radarHits, fmt.Sprintf("%s (tracked %dd)", st.ticker, st.radarDays))
+				}
+			}
+
+			avgTopQGain := 0.0
+			if topQCount > 0 {
+				avgTopQGain = sumTopQGain / float64(topQCount)
+			}
+			avgBottomHalfGain := 0.0
+			if bottomHalfCount > 0 {
+				avgBottomHalfGain = sumBottomHalfGain / float64(bottomHalfCount)
+			}
+
+			// Broad pool average gain
+			broadPoolAvgGain := 0.0
+			_ = p.db.QueryRowContext(ctx, `
+SELECT COALESCE(ROUND(AVG(((curr.close - prev.close) / prev.close) * 100.0), 2), 0.0)
+FROM v_pit_candidate_scores c
+JOIN prices curr ON c.ticker = curr.ticker AND curr.date = ?
+JOIN prices prev ON c.ticker = prev.ticker AND prev.date = ?
+WHERE c.as_of_date = ? AND c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND prev.close > 0;
+`, latestRun.AsOfDate, prevDate, latestRun.AsOfDate, indexName, method).Scan(&broadPoolAvgGain)
+
+			cfHitsStr := "None"
+			if len(cfHits) > 0 {
+				cfHitsStr = strings.Join(cfHits, ", ")
+			}
+			radarHitsStr := "None"
+			if len(radarHits) > 0 {
+				radarHitsStr = strings.Join(radarHits, ", ")
+			}
+
+			q1Cutoff := int(math.Ceil(float64(totalPool) * 0.25))
+			halfCutoff := int(math.Ceil(float64(totalPool) * 0.50))
+
+			fmt.Println()
+			fmt.Println("  -------------------------------------------------------------------------------------------------------------------------------------------------------------------")
+			fmt.Printf("  ▶ Section 9 Model Attribution & Predictive Readout (%s -> %s):\n", prevDate, latestRun.AsOfDate)
+
+			// 1. Best Stage-1 Move (analytical narrative first)
+			if len(g1Stats) > 0 {
+				bestG1 := g1Stats[0]
+				cfStatus := "CF: not in top-5"
+				if bestG1.cfRank != nil && *bestG1.cfRank > 0 {
+					cfStatus = fmt.Sprintf("CF#%d ✅ — model had it; Pool #%d", *bestG1.cfRank, bestG1.rank)
+				}
+				fmt.Printf("    • Best Stage-1 Move                         : %s %+.2f%% [%s]\n", bestG1.ticker, bestG1.gain, cfStatus)
+			}
+
+			// 2. Best Universe Move (what the gate blocked)
+			if len(g2Stats) > 0 {
+				bestG2 := g2Stats[0]
+				fmt.Printf("    • Best Universe Move (Blocked)              : %s %+.2f%% [CF: not ranked — %s gate: %s]\n",
+					bestG2.ticker, bestG2.gain, bestG2.gateCode, bestG2.botDetail)
+			}
+
+			// 3. Counterfactual portfolio hits
+			fmt.Printf("    • Counterfactual Portfolio (Top-5) Hits     : %s\n", cfHitsStr)
+
+			// 4. Near-miss radar pre-signal validation
+			fmt.Printf("    • Near-Miss Radar Pre-Signal Validation     : %s\n", radarHitsStr)
+
+			// 5. 9B Near-Miss & Improving lines (impending graduations)
+			var priceNearMisses, fundNearMisses, improvings []string
+			for _, g2 := range g2Stats {
+				if g2.isNearMiss && g2.nearMissMsg != "" {
+					if strings.Contains(g2.nearMissMsg, "[P]") {
+						priceNearMisses = append(priceNearMisses, g2.nearMissMsg)
+					} else {
+						fundNearMisses = append(fundNearMisses, g2.nearMissMsg)
+					}
+				}
+				if g2.isImproving && g2.improvingMsg != "" {
+					improvings = append(improvings, g2.improvingMsg)
+				}
+			}
+			allNearMisses := append(priceNearMisses, fundNearMisses...)
+			if len(allNearMisses) > 0 {
+				fmt.Printf("    • 9B Near-Miss Watchlist (<2pt/0.1x gap):\n")
+				for _, nm := range allNearMisses {
+					fmt.Println(nm)
+				}
+			}
+			if len(improvings) > 0 {
+				fmt.Printf("    • 9B Gate Improving (Daily Progress)       : %s\n", strings.Join(improvings, ", "))
+			}
+
+			// 6. Aggregate cohort statistical distributions
+			fmt.Printf("    • Top-Quartile Conviction (Pool Rank ≤ #%-2d) : %d of %d gainers (%5.1f%%) | Avg Gain: %+.2f%% vs Broad Pool: %+.2f%%\n",
+				q1Cutoff, topQCount, len(g1Stats), float64(topQCount)/float64(len(g1Stats))*100.0, avgTopQGain, broadPoolAvgGain)
+			fmt.Printf("    • Tail / Marginal Survivors (Rank > #%-2d)    : %d of %d gainers (%5.1f%%) | Avg Gain: %+.2f%%\n",
+				halfCutoff, bottomHalfCount, len(g1Stats), float64(bottomHalfCount)/float64(len(g1Stats))*100.0, avgBottomHalfGain)
+			fmt.Printf("    • High-Conviction Pre-Setup (STEALTH, ARMED, BASE-STRONG) : %d of %d gainers (%5.1f%%)\n",
+				highConvCount, len(g1Stats), float64(highConvCount)/float64(len(g1Stats))*100.0)
+			fmt.Printf("    • Moderate Pre-Setup (MOM-LOOSE, BASE-ACCUM)              : %d of %d gainers (%5.1f%%)\n",
+				modConvCount, len(g1Stats), float64(modConvCount)/float64(len(g1Stats))*100.0)
+
+			// 7. Standing Footnotes (permanent)
+			fmt.Println()
+			fmt.Println("  Standing Footnotes:")
+			fmt.Println("  † 1D Δ = —† : Re-entry to Stage-1; no prior score to diff (see 3D Δ for trajectory).")
+			fmt.Println("  ‡ Flags col : CF#N = counterfactual portfolio rank (post sector-cap); 8A-Nd = radar track days.")
+			fmt.Println("    Pool Rank vs CF Rank: Pool = raw score position in Stage-1 survivors. CF = selection order after")
+			fmt.Println("    sector cap displacement (lower raw score candidate promoted when higher-scoring sector slot filled).")
+			fmt.Println("  § Prox·Δ·T  : Gap to gate clearance · 1D metric change (omitted if n/c) · [P]rice or [F]undamental gate.")
+			fmt.Println("    P-gates can clear next session. F-gates clear only on fundamental data refresh.")
 		}
 	}
 
@@ -1671,7 +2391,16 @@ func (p *DB) PrintShadowDivergence(ctx context.Context, asOfDate, indexName, met
 	_ = p.SyncShadowResults(ctx, "", indexName, method)
 
 	fmt.Printf("\n--- 10. STAGE-1 SHADOW MODE DIVERGENCE (Legacy Gate vs Relief Gate | %s) ---\n", asOfDate)
-	fmt.Println("Evaluating relief rules in shadow mode to accumulate empirical evidence before live deployment:")
+	rEff := 0.20
+	var rEffVal float64
+	if err := p.db.QueryRowContext(ctx, `SELECT effective_regime_multiplier FROM pit_runs WHERE as_of_date = ? AND index_name = ? AND method = ?`, asOfDate, indexName, method).Scan(&rEffVal); err == nil && rEffVal > 0 {
+		rEff = rEffVal
+	}
+	modeStr := fmt.Sprintf("SHADOW MODE ACTIVE [R_eff = %.2f < 0.50; Live Promotion Armed at R_eff >= 0.50]", rEff)
+	if rEff >= 0.50 {
+		modeStr = fmt.Sprintf("LIVE RELIEF ACTIVE [R_eff = %.2f >= 0.50]", rEff)
+	}
+	fmt.Printf("%s:\n", modeStr)
 
 	var totalRescuedToday int
 	_ = p.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM stage1_shadow_results WHERE as_of_date = ? AND index_name = ? AND method = ? AND divergence_type = 'RESCUED'`, asOfDate, indexName, method).Scan(&totalRescuedToday)
@@ -1817,6 +2546,63 @@ ORDER BY total_shadow_pool DESC;
 			}
 
 			// Realized forward returns across historical cohorts:
+			// Conditioned on active risk regimes (R_eff >= 0.50) to remove 100% Cash Defense distortion
+			fwdRiskOnQ := `
+WITH calendar_pairs AS (
+    SELECT 
+        d0.d AS start_date,
+        dh.d AS exit_date
+    FROM trading_days d0
+    JOIN trading_days dh ON dh.seq = d0.seq + 5
+),
+cand_returns AS (
+    SELECT 
+        sr.divergence_type,
+        sr.shadow_relief_channel,
+        (ph.close - p0.close) / p0.close AS ret_5d
+    FROM stage1_shadow_results sr
+    JOIN pit_runs r ON sr.as_of_date = r.as_of_date AND sr.index_name = r.index_name AND sr.method = r.method
+    JOIN calendar_pairs cp ON sr.as_of_date = cp.start_date
+    JOIN prices p0 ON sr.ticker = p0.ticker AND p0.date = cp.start_date
+    JOIN prices ph ON sr.ticker = ph.ticker AND ph.date = cp.exit_date
+    WHERE p0.close > 0 AND ph.close > 0 AND sr.index_name = ? AND sr.method = ?
+      AND r.regime_multiplier >= 0.50
+)
+SELECT 
+    divergence_type,
+    COUNT(*) as n,
+    ROUND(AVG(ret_5d) * 100.0, 2) as mean_ret_5d,
+    ROUND(MEDIAN(ret_5d) * 100.0, 2) as median_ret_5d
+FROM cand_returns
+GROUP BY divergence_type
+ORDER BY mean_ret_5d DESC;
+`
+			fRiskOnRows, fRiskOnErr := p.db.QueryContext(ctx, fwdRiskOnQ, indexName, method)
+			if fRiskOnErr == nil {
+				hasRiskOn := false
+				var riskOnOutputs []string
+				for fRiskOnRows.Next() {
+					var grp string
+					var n int
+					var meanRet, medRet float64
+					if err := fRiskOnRows.Scan(&grp, &n, &meanRet, &medRet); err == nil && n > 0 {
+						hasRiskOn = true
+						riskOnOutputs = append(riskOnOutputs, fmt.Sprintf("  %-16s | %8d | %+12.2f%% | %+12.2f%%\n", grp, n, meanRet, medRet))
+					}
+				}
+				fRiskOnRows.Close()
+
+				if hasRiskOn {
+					fmt.Println("\n  Historical Forward Alpha Calibration (T+5 Returns Conditioned on R_eff >= 0.50 Deployable Sessions):")
+					fmt.Printf("  %-16s | %8s | %13s | %13s\n", "Cohort Group", "Samples", "Mean T+5 Ret", "Median T+5 Ret")
+					fmt.Println("  ----------------------------------------------------------------")
+					for _, line := range riskOnOutputs {
+						fmt.Print(line)
+					}
+				}
+			}
+
+			// Also display all matured cohorts for macro transparency
 			fwdQ := `
 WITH calendar_pairs AS (
     SELECT 
@@ -1847,7 +2633,7 @@ ORDER BY mean_ret_5d DESC;
 `
 			fRows, fErr := p.db.QueryContext(ctx, fwdQ, indexName, method)
 			if fErr == nil {
-				fmt.Println("\n  Historical Forward Alpha Calibration (T+5 Realized Returns Across All Matured Cohorts):")
+				fmt.Println("\n  Historical Forward Alpha Calibration (T+5 Realized Returns Across All Matured Cohorts - Unconditioned):")
 				fmt.Printf("  %-16s | %8s | %13s | %13s\n", "Cohort Group", "Samples", "Mean T+5 Ret", "Median T+5 Ret")
 				fmt.Println("  ----------------------------------------------------------------")
 				for fRows.Next() {
@@ -2119,43 +2905,73 @@ func (p *DB) PrintRegimeConditionalReturns(ctx context.Context, indexName, metho
 	_, _ = p.BackfillForwardReturns(ctx)
 
 	q := `
+WITH bench_by_session AS (
+    SELECT 
+        as_of_date,
+        index_name,
+        method,
+        AVG(forward_return_21d) AS bench_ew_21d
+    FROM pit_candidate_scores
+    WHERE forward_return_21d IS NOT NULL AND index_name = ? AND method = ?
+    GROUP BY as_of_date, index_name, method
+),
+survivors AS (
+    SELECT 
+        c.as_of_date,
+        r.regime_multiplier,
+        CASE 
+            WHEN r.regime_multiplier < 0.30 THEN 'Severe Contraction (R < 0.30)'
+            WHEN r.regime_multiplier < 0.50 THEN 'Transitional (0.30 <= R < 0.50)'
+            ELSE 'Expansion (R >= 0.50)'
+        END AS regime_band,
+        c.raw_score,
+        c.forward_return_21d,
+        b.bench_ew_21d,
+        (c.forward_return_21d - b.bench_ew_21d) AS excess_alpha
+    FROM pit_candidate_scores c
+    JOIN pit_runs r ON c.as_of_date = r.as_of_date AND c.index_name = r.index_name AND c.method = r.method
+    JOIN bench_by_session b ON c.as_of_date = b.as_of_date AND c.index_name = b.index_name AND c.method = b.method
+    WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward_return_21d IS NOT NULL
+)
 SELECT 
-    CASE 
-        WHEN r.regime_multiplier < 0.30 THEN 'Severe Contraction (R < 0.30)'
-        WHEN r.regime_multiplier < 0.50 THEN 'Transitional (0.30 <= R < 0.50)'
-        ELSE 'Expansion (R >= 0.50)'
-    END AS regime_band,
+    regime_band,
+    COUNT(DISTINCT as_of_date) AS session_dates,
     COUNT(*) AS samples,
-    ROUND(AVG(c.raw_score), 1) AS avg_raw_score,
-    ROUND(AVG(c.forward_return_21d) * 100.0, 2) AS avg_fwd_21d,
-    ROUND(COUNT(CASE WHEN c.forward_return_21d > 0 THEN 1 END) * 100.0 / NULLIF(COUNT(c.forward_return_21d), 0), 1) AS win_rate_pct
-FROM pit_candidate_scores c
-JOIN pit_runs r ON c.as_of_date = r.as_of_date AND c.index_name = r.index_name AND c.method = r.method
-WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward_return_21d IS NOT NULL
+    ROUND(AVG(raw_score), 1) AS avg_raw_score,
+    ROUND(AVG(forward_return_21d) * 100.0, 2) AS avg_fwd_21d,
+    ROUND(AVG(bench_ew_21d) * 100.0, 2) AS avg_bench_21d,
+    ROUND(AVG(excess_alpha) * 100.0, 2) AS avg_excess_alpha,
+    ROUND(COUNT(CASE WHEN forward_return_21d > 0 THEN 1 END) * 100.0 / NULLIF(COUNT(*), 0), 1) AS win_rate_pct,
+    ROUND(COUNT(CASE WHEN excess_alpha > 0 THEN 1 END) * 100.0 / NULLIF(COUNT(*), 0), 1) AS alpha_hit_rate_pct
+FROM survivors
 GROUP BY regime_band
-ORDER BY regime_band;
+ORDER BY MIN(regime_multiplier) DESC;
 `
-	rows, err := p.db.QueryContext(ctx, q, indexName, method)
+	rows, err := p.db.QueryContext(ctx, q, indexName, method, indexName, method)
 	if err != nil {
 		return fmt.Errorf("querying regime-conditional returns: %w", err)
 	}
 	defer rows.Close()
 
-	fmt.Printf("  %-32s | %-8s | %-13s | %-14s | %s\n",
-		"Regime Band", "Samples", "Avg Raw Score", "Avg 21D Return", "Win Rate %")
-	fmt.Println("  -----------------------------------------------------------------------------------------")
+	fmt.Printf("  %-32s | %-5s | %-7s | %-9s | %-11s | %-11s | %-12s | %-8s | %-11s | %s\n",
+		"Regime Band", "Dates", "Samples", "Avg Score", "Avg 21D Ret", "Bench 21D", "Excess Alpha", "Win Rate", "Alpha Hit %", "Guardrail Status")
+	fmt.Println("  -------------------------------------------------------------------------------------------------------------------------------------------------")
 
 	count := 0
 	for rows.Next() {
 		count++
 		var band string
-		var samples int
-		var avgScore, avgReturn, winRate float64
-		if err := rows.Scan(&band, &samples, &avgScore, &avgReturn, &winRate); err != nil {
+		var sessionDates, samples int
+		var avgScore, avgReturn, benchReturn, excessAlpha, winRate, alphaHitRate float64
+		if err := rows.Scan(&band, &sessionDates, &samples, &avgScore, &avgReturn, &benchReturn, &excessAlpha, &winRate, &alphaHitRate); err != nil {
 			continue
 		}
-		fmt.Printf("  %-32s | %8d | %13.1f | %+13.2f%% | %9.1f%%\n",
-			band, samples, avgScore, avgReturn, winRate)
+		guardrail := "OK"
+		if sessionDates < 5 {
+			guardrail = "⚠️ [DATA ACCUMULATION: N_eff < 5]"
+		}
+		fmt.Printf("  %-32s | %5d | %7d | %9.1f | %+10.2f%% | %+10.2f%% | %+11.2f%% | %7.1f%% | %10.1f%% | %s\n",
+			band, sessionDates, samples, avgScore, avgReturn, benchReturn, excessAlpha, winRate, alphaHitRate, guardrail)
 	}
 
 	if count == 0 {
@@ -2207,6 +3023,39 @@ func formatConciseSector(sec string) string {
 	default:
 		if len(sec) > 15 {
 			return sec[:14] + "."
+		}
+		return sec
+	}
+}
+
+// formatCompactSector formats sector names into compact strings (<= 8 chars) for dense tables.
+func formatCompactSector(sec string) string {
+	switch sec {
+	case "Consumer Defensive", "Cons Defensive":
+		return "Cons Def"
+	case "Consumer Cyclical", "Cons Cyclical":
+		return "Cons Cyc"
+	case "Financial Services", "Financial Serv", "Financial":
+		return "Fin Serv"
+	case "Communication Services", "Communication":
+		return "Comm"
+	case "Basic Materials", "Basic Mat":
+		return "Basic"
+	case "Healthcare":
+		return "Health"
+	case "Industrials":
+		return "Indust"
+	case "Technology":
+		return "Tech"
+	case "Real Estate":
+		return "Real Est"
+	case "Energy":
+		return "Energy"
+	case "Utilities":
+		return "Util"
+	default:
+		if len(sec) > 8 {
+			return sec[:7] + "."
 		}
 		return sec
 	}

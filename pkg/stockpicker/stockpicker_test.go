@@ -1727,3 +1727,40 @@ func TestApplyHysteresisSelectionSmart_CooldownWhenPoolUnderTopN(t *testing.T) {
 		t.Errorf("expected CD_NEW to be recorded in tracker.CooldownDrops")
 	}
 }
+
+func TestSelectTopNEarlyMultibagger_QuarantineSuppression(t *testing.T) {
+	activeKeys := []string{"STOCK_CLEAN", "STOCK_FADE"}
+	scores := map[string]float64{
+		"STOCK_CLEAN": 85.0,
+		"STOCK_FADE":  80.0,
+	}
+	fundamentals := map[string]yfinance.Fundamentals{
+		"STOCK_CLEAN": {Sector: "Technology"},
+		"STOCK_FADE":  {Sector: "Technology"},
+	}
+	tracker := selectiontracker.New()
+	hardFilters := &config.HardFilters{
+		RegimeMinConfidenceFloor:   1.0, // force R_regime = 1.0
+		MinEffectiveScoreThreshold: 20.0,
+	}
+
+	smartHysteresis := SmartHysteresisConfig{
+		QuarantinedTickers: map[string]string{
+			"STOCK_FADE": "FADE-SHARP score collapse (1D: -9.1pt)",
+		},
+	}
+
+	selected := SelectTopNEarlyMultibaggerWithCooldown(
+		activeKeys, scores, fundamentals, nil, hardFilters, 5, nil, 0, tracker, nil, 0, 0, smartHysteresis,
+	)
+
+	if len(selected) != 1 || selected[0] != "STOCK_CLEAN" {
+		t.Fatalf("expected [STOCK_CLEAN], got %v", selected)
+	}
+
+	if reason, ok := tracker.CooldownDrops["STOCK_FADE"]; !ok {
+		t.Errorf("expected STOCK_FADE to be dropped under CooldownDrops")
+	} else if !strings.Contains(reason, "Quarantined: FADE-SHARP score collapse") {
+		t.Errorf("unexpected cooldown drop reason: %s", reason)
+	}
+}

@@ -367,9 +367,17 @@ func RunEarlyMBCalibration(
 			p2 := 25.0 * clamp((0.75-vcpRatio)/(0.75-0.25), 0.0, 1.0)
 			p3a := 12.5 * clamp((rvolZ-0.0)/(3.0-0.0), 0.0, 1.0)
 			p3b := 12.5 * clamp((decayedPP-0.0)/(12.0-0.0), 0.0, 1.0)
-			p3 := p3a + p3b
+			p3 := yfinance.ApplyDeliveryQualityToPillar3(p3a+p3b, delivDelta)
 			p4 := 25.0 * clamp((delivDelta-(-0.10))/(0.15-(-0.10)), 0.0, 1.0)
-			raw := p1 + p2 + p3 + p4
+			pillarsSum := p1 + p2 + p3 + p4
+			closePx, sma20, atr10 := yfinance.CalculateSMA20AndATR10(closesSlice, opensSlice)
+			mod, _, _, _ := yfinance.CalculateInteractionModifiers(vcpRatio, delivDelta, closePx, sma20, atr10)
+			raw := math.Round(pillarsSum*mod*10.0) / 10.0
+			if raw > 100.0 {
+				raw = 100.0
+			} else if raw < 0.0 {
+				raw = 0.0
+			}
 			eff := raw * rRegime
 
 			survivors = append(survivors, survivorData{

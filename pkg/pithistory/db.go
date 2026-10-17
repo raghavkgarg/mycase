@@ -271,8 +271,17 @@ func (p *DB) SaveRunSnapshot(ctx context.Context, snap *stockpicker.PITRunSnapsh
 	}
 	defer tx.Rollback()
 
+	policy := snap.SelectionPolicy
+	if policy == "" {
+		if snap.AsOfDate >= "2026-09-24" {
+			policy = "BINARY_SENTRY_V1"
+		} else {
+			policy = "LEGACY_LADDER"
+		}
+	}
+
 	rRaw := snap.RRaw
-	if rRaw <= 0 {
+	if rRaw < 0 || (rRaw == 0 && policy == "LEGACY_LADDER") {
 		rRaw = snap.RegimeMultiplier
 	}
 	rEff := snap.REff
@@ -282,14 +291,6 @@ func (p *DB) SaveRunSnapshot(ctx context.Context, snap *stockpicker.PITRunSnapsh
 	hurdleRawPts := snap.HurdleRawPts
 	if hurdleRawPts <= 0 && rEff > 0 {
 		hurdleRawPts = math.Round((30.0/rEff)*10000) / 10000
-	}
-	policy := snap.SelectionPolicy
-	if policy == "" {
-		if snap.AsOfDate >= "2026-09-24" {
-			policy = "BINARY_SENTRY_V1"
-		} else {
-			policy = "LEGACY_LADDER"
-		}
 	}
 	engineCommit := snap.EngineCommit
 	if engineCommit == "" {
@@ -583,6 +584,200 @@ WHERE as_of_date = ? AND index_name = ? AND method = ? AND ticker = ?;
 `
 	_, err := p.db.ExecContext(ctx, query, fwdRet, asOfDate, indexName, method, ticker)
 	return err
+}
+
+// GetPriorStage1Survivors returns all tickers that passed Stage-1 screening in the most recent
+// PIT snapshot strictly prior to asOfDate.
+func (p *DB) GetPriorStage1Survivors(ctx context.Context, indexName, method, asOfDate string) (map[string]bool, error) {
+	cleanIndex := strings.NewReplacer(",", "_", " ", "_", "^", "").Replace(indexName)
+	targetDate := asOfDate
+	if targetDate == "" {
+		targetDate = "9999-12-31"
+	}
+	query := `
+WITH latest_prev_run AS (
+    SELECT DISTINCT strftime(as_of_date, '%Y-%m-%d') as dt
+    FROM pit_runs
+    WHERE (index_name = ? OR index_name = ?) AND method = ? AND strftime(as_of_date, '%Y-%m-%d') < ?
+    ORDER BY dt DESC
+    LIMIT 1
+)
+SELECT ticker
+FROM v_pit_candidate_scores
+WHERE (index_name = ? OR index_name = ?) AND method = ?
+  AND strftime(as_of_date, '%Y-%m-%d') = (SELECT dt FROM latest_prev_run)
+  AND passed_stage1 = true;
+`
+	rows, err := p.db.QueryContext(ctx, query, cleanIndex, indexName, method, targetDate, cleanIndex, indexName, method)
+	if err != nil {
+		return nil, fmt.Errorf("querying prior stage1 survivors: %w", err)
+	}
+	defer rows.Close()
+
+	survivors := make(map[string]bool)
+	for rows.Next() {
+		var ticker string
+		if err := rows.Scan(&ticker); err == nil {
+			survivors[ticker] = true
+			cleanT := strings.TrimPrefix(ticker, "NSE:")
+			survivors[cleanT] = true
+			survivors["NSE:"+cleanT] = true
+		}
+	}
+	return survivors, nil
+}
+
+// GetQuarantinedTickers returns candidates that have suffered severe momentum collapse (delta_1d <= -4.0pt or delta_3d <= -8.0pt)
+// in the most recent PIT snapshots prior to or on asOfDate.
+func (p *DB) GetQuarantinedTickers(ctx context.Context, indexName, method, asOfDate string) (map[string]string, error) {
+	cleanIndex := strings.NewReplacer(",", "_", " ", "_", "^", "").Replace(indexName)
+	targetDate := asOfDate
+	if targetDate == "" {
+		targetDate = "9999-12-31"
+	}
+	query := `
+WITH ranked_dates AS (
+    SELECT DISTINCT strftime(as_of_date, '%Y-%m-%d') as dt
+    FROM v_pit_candidate_scores
+    WHERE (index_name = ? OR index_name = ?) AND method = ? AND strftime(as_of_date, '%Y-%m-%d') <= ?
+    ORDER BY dt DESC
+    LIMIT 4
+),
+candidate_deltas AS (
+    SELECT 
+        c.ticker,
+        strftime(c.as_of_date, '%Y-%m-%d') as dt,
+        c.raw_score,
+        c.vcp_ratio,
+        c.delivery_delta,
+        c.raw_score - LAG(c.raw_score, 1) OVER (PARTITION BY c.ticker ORDER BY c.as_of_date) AS delta_1d,
+        c.raw_score - LAG(c.raw_score, 3) OVER (PARTITION BY c.ticker ORDER BY c.as_of_date) AS delta_3d
+    FROM v_pit_candidate_scores c
+    WHERE (c.index_name = ? OR c.index_name = ?) AND c.method = ?
+      AND strftime(c.as_of_date, '%Y-%m-%d') IN (SELECT dt FROM ranked_dates)
+)
+SELECT ticker, delta_1d, delta_3d, delivery_delta
+FROM candidate_deltas
+WHERE dt = (SELECT MAX(dt) FROM ranked_dates)
+  AND (((delta_1d IS NOT NULL AND delta_1d <= -4.0 
+         AND NOT (vcp_ratio <= 0.75 AND delivery_delta > 0 AND delta_1d > -10.0))
+        OR (delta_3d IS NOT NULL AND delta_3d <= -8.0 
+            AND NOT (delta_1d >= 3.0 AND vcp_ratio <= 0.75 AND delivery_delta > 0)))
+       OR (delivery_delta IS NOT NULL AND delivery_delta <= -0.08));
+`
+	rows, err := p.db.QueryContext(ctx, query, cleanIndex, indexName, method, targetDate, cleanIndex, indexName, method)
+	if err != nil {
+		return nil, fmt.Errorf("querying quarantined tickers: %w", err)
+	}
+	defer rows.Close()
+
+	quarantined := make(map[string]string)
+	for rows.Next() {
+		var ticker string
+		var d1Ptr, d3Ptr, delivPtr *float64
+		if err := rows.Scan(&ticker, &d1Ptr, &d3Ptr, &delivPtr); err == nil {
+			var reasons []string
+			if d1Ptr != nil && *d1Ptr <= -4.0 {
+				reasons = append(reasons, fmt.Sprintf("1D score drop %+.1fpt", *d1Ptr))
+			}
+			if d3Ptr != nil && *d3Ptr <= -8.0 {
+				reasons = append(reasons, fmt.Sprintf("3D score drop %+.1fpt", *d3Ptr))
+			}
+			if delivPtr != nil && *delivPtr <= -0.08 {
+				reasons = append(reasons, fmt.Sprintf("heavy delivery outflow %+.1f%%", *delivPtr*100.0))
+			}
+			quarantined[ticker] = fmt.Sprintf("QUARANTINE (%s)", strings.Join(reasons, ", "))
+		}
+	}
+	return quarantined, nil
+}
+
+// RecomputeHistoricalScores recomputes raw_score across historical candidate scores
+// in the Point-in-Time database using the interaction modifiers and delivery quality rules.
+func (p *DB) RecomputeHistoricalScores(ctx context.Context, indexName, method string) (int64, error) {
+	cleanIndex := strings.NewReplacer(",", "_", " ", "_", "^", "").Replace(indexName)
+	query := `
+WITH price_tr AS (
+    SELECT 
+        ticker,
+        date,
+        close,
+        open,
+        GREATEST(
+            ABS(close - COALESCE(open, close)),
+            GREATEST(
+                ABS(close - LAG(close, 1, close) OVER (PARTITION BY ticker ORDER BY date)),
+                ABS(COALESCE(open, close) - LAG(close, 1, close) OVER (PARTITION BY ticker ORDER BY date))
+            )
+        ) AS tr
+    FROM prices
+),
+price_features AS (
+    SELECT 
+        ticker,
+        date,
+        close,
+        AVG(close) OVER (
+            PARTITION BY ticker 
+            ORDER BY date 
+            ROWS BETWEEN 19 PRECEDING AND CURRENT ROW
+        ) AS sma20,
+        AVG(tr) OVER (
+            PARTITION BY ticker 
+            ORDER BY date 
+            ROWS BETWEEN 9 PRECEDING AND CURRENT ROW
+        ) AS atr10
+    FROM price_tr
+),
+recomputed AS (
+    SELECT 
+        s.as_of_date,
+        s.index_name,
+        s.method,
+        s.ticker,
+        40.0 * GREATEST(0.0, LEAST(1.0, (s.composite_rs - (-0.30)) / (0.70 - (-0.30)))) AS p1,
+        40.0 * GREATEST(0.0, LEAST(1.0, (0.75 - s.vcp_ratio) / (0.75 - 0.25))) AS p2,
+        CASE 
+            WHEN s.delivery_delta < -0.05 THEN
+                ((5.0 * GREATEST(0.0, LEAST(1.0, (s.rvol_z_score - 0.0) / (3.0 - 0.0)))) +
+                 (5.0 * GREATEST(0.0, LEAST(1.0, (s.decayed_pp - 0.0) / (12.0 - 0.0))))) *
+                (1.0 - LEAST(0.50, ABS(s.delivery_delta + 0.05) * 2.5))
+            ELSE
+                ((5.0 * GREATEST(0.0, LEAST(1.0, (s.rvol_z_score - 0.0) / (3.0 - 0.0)))) +
+                 (5.0 * GREATEST(0.0, LEAST(1.0, (s.decayed_pp - 0.0) / (12.0 - 0.0)))))
+        END AS p3,
+        10.0 * GREATEST(0.0, LEAST(1.0, (s.delivery_delta - (-0.10)) / (0.15 - (-0.10)))) AS p4,
+        CASE 
+            WHEN s.vcp_ratio > 0.85 THEN GREATEST(0.50, 1.0 - 0.50 * (s.vcp_ratio - 0.85))
+            ELSE 1.0
+        END AS vcp_damp,
+        1.0 + (2.0 * GREATEST(-0.20, LEAST(0.10, s.delivery_delta))) AS deliv_mult,
+        CASE 
+            WHEN pf.atr10 > 0.0 AND pf.sma20 > 0.0 AND ((pf.close - pf.sma20) / pf.atr10) > 2.0 THEN
+                GREATEST(0.60, 1.0 - 0.20 * (((pf.close - pf.sma20) / pf.atr10) - 2.0))
+            ELSE 1.0
+        END AS ext_damp
+    FROM pit_candidate_scores s
+    JOIN price_features pf ON s.ticker = pf.ticker AND s.as_of_date = pf.date
+    WHERE (s.index_name = ? OR s.index_name = ?) AND s.method = ?
+)
+UPDATE pit_candidate_scores
+SET raw_score = CASE 
+        WHEN passed_stage1 = false THEN 0.0
+        ELSE GREATEST(0.0, LEAST(100.0, ROUND((r.p1 + r.p2 + r.p3 + r.p4) * (r.vcp_damp * r.deliv_mult * r.ext_damp) * 10.0) / 10.0))
+    END
+FROM recomputed r
+WHERE pit_candidate_scores.as_of_date = r.as_of_date
+  AND pit_candidate_scores.index_name = r.index_name
+  AND pit_candidate_scores.method = r.method
+  AND pit_candidate_scores.ticker = r.ticker;
+`
+	res, err := p.db.ExecContext(ctx, query, cleanIndex, indexName, method)
+	if err != nil {
+		return 0, fmt.Errorf("recompute historical scores: %w", err)
+	}
+	rowsAffected, _ := res.RowsAffected()
+	return rowsAffected, nil
 }
 
 // HasRun returns whether a run snapshot exists for the given asOfDate, indexName, and method.

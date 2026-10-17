@@ -249,3 +249,34 @@ func TestCalculateCompositeRS_SanityCheck(t *testing.T) {
 	t.Logf("Computed Extreme Outlier Composite RS: %+.2f%% (1M: %+.2f%%, 3M: %+.2f%%, 12M: %+.2f%%)",
 		compRS*100.0, rs1m*100.0, rs3m*100.0, rs12m*100.0)
 }
+
+func TestApplyDeliveryQualityToPillar3(t *testing.T) {
+	// Case 1: Delivery outflow (e.g. SUNTV at delivDelta = -0.279)
+	rawScore := 20.0
+	penalized := ApplyDeliveryQualityToPillar3(rawScore, -0.279)
+	// churnPenalty = min(0.50, |-0.279 + 0.05| * 2.5) = min(0.50, 0.229 * 2.5) = min(0.50, 0.5725) = 0.50
+	expected := 10.0
+	if math.Abs(penalized-expected) > 1e-4 {
+		t.Errorf("expected 50%% shave on severe outflow, got %.2f, expected %.2f", penalized, expected)
+	}
+
+	// Case 2: Neutral / mild positive delivery (delivDelta = +0.02)
+	unpenalized := ApplyDeliveryQualityToPillar3(rawScore, 0.02)
+	if unpenalized != rawScore {
+		t.Errorf("expected unchanged score for positive delivery, got %.2f, expected %.2f", unpenalized, rawScore)
+	}
+
+	// Case 3: Borderline delivery (delivDelta = -0.05)
+	borderline := ApplyDeliveryQualityToPillar3(rawScore, -0.05)
+	if borderline != rawScore {
+		t.Errorf("expected unchanged score at delivDelta = -0.05, got %.2f, expected %.2f", borderline, rawScore)
+	}
+
+	// Case 4: Moderate outflow (delivDelta = -0.15)
+	// churnPenalty = min(0.50, |-0.15 + 0.05| * 2.5) = min(0.50, 0.10 * 2.5) = 0.25 (25% reduction)
+	moderate := ApplyDeliveryQualityToPillar3(rawScore, -0.15)
+	if math.Abs(moderate-15.0) > 1e-4 {
+		t.Errorf("expected 25%% shave on -0.15 delivDelta, got %.2f, expected 15.00", moderate)
+	}
+}
+

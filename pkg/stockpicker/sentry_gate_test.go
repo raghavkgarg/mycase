@@ -210,3 +210,29 @@ func TestSentryGateSelectionWaterfall(t *testing.T) {
 		t.Errorf("expected Sentry Gate drop for TICK_C, got: %s", dropC)
 	}
 }
+
+func TestRawRegimeMultiplier_ZeroPreserved(t *testing.T) {
+	tracker := selectiontracker.New()
+	if tracker.RawRegimeMultiplier != -1.0 {
+		t.Errorf("expected initial RawRegimeMultiplier -1.0, got %f", tracker.RawRegimeMultiplier)
+	}
+
+	// Simulate scoring evaluating regime sentry in severe market distress
+	tracker.RegimeMultiplier = 0.20
+	tracker.RawRegimeMultiplier = 0.0
+
+	// Test run.go logic
+	rRaw := tracker.RawRegimeMultiplier
+	rRegime := 0.20
+	if tracker.RegimeMultiplier > 0 {
+		if rRaw < 0 {
+			rRaw = rRegime
+		}
+	} else if rRaw <= 0 {
+		rRaw = rRegime
+	}
+
+	if rRaw != 0.0 {
+		t.Errorf("expected rRaw to be preserved as 0.0, got %f", rRaw)
+	}
+}

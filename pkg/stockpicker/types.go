@@ -69,6 +69,8 @@ type Options struct {
 	MinHoldingScore                     float64        // minimum score floor for incumbents (e.g. 35.0)
 	MaxStockWeightCap                   float64        // maximum single stock weight cap (e.g. 0.06 / 6%)
 	AllowCashReserve                    bool           // allow excess/unallocated weight to spill into CASH_RESERVE
+	QuarantinedTickers                  map[string]string // tickers quarantined due to momentum collapse, rapid fade, or distribution (ticker -> reason)
+	PriorStage1Survivors                map[string]bool   // tickers that passed Stage-1 in the prior session (grants 82.0% 52W high hysteresis floor)
 
 	// Clock is the market settlement/trading calendar used for the run's as-of /
 	// based-on date decisions. It is the single source of truth for "which

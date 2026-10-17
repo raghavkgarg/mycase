@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -142,7 +143,7 @@ func RetryFailedSnapshotCandidates(ctx context.Context, indexName, method, asOfD
 				ppScore, _ := yfinance.CalculateDecayedPocketPivot(hist.Closes, hist.Opens, hist.Volumes, 10, 0.25)
 				delivDelta, _, _, dErr := yfinance.GetDeliveryDelta(f.DeliveryHistory, settledDate, 0)
 
-				wIdioRS, wVCP, wVol, wDeliv := 25.0, 25.0, 25.0, 25.0
+				wIdioRS, wVCP, wVol, wDeliv := 35.0, 35.0, 20.0, 10.0
 				if cfg != nil && cfg.HardFilters != nil {
 					if cfg.HardFilters.ScoreWeightIdiosyncraticRS > 0 {
 						wIdioRS = cfg.HardFilters.ScoreWeightIdiosyncraticRS
@@ -162,8 +163,45 @@ func RetryFailedSnapshotCandidates(ctx context.Context, indexName, method, asOfD
 				p2 := NormScore(vcpRatio, VCPRatioBounds, wVCP, true)
 				p3a := NormScore(rvolZ, RVOLZBounds, wVol*0.5, false)
 				p3b := NormScore(ppScore, PocketPivotBounds, wVol*0.5, false)
+				p3 := ApplyDeliveryQualityToPillar3(p3a+p3b, delivDelta)
 				p4 := NormScore(delivDelta, DeliveryDeltaBounds, wDeliv, false)
-				rawScore := p1 + p2 + p3a + p3b + p4
+
+				var closePx, sma20, atr10 float64
+				ret1d := 0.0
+				if hist != nil && len(hist.Closes) > 0 {
+					closePx, sma20, atr10 = CalculateSMA20AndATR10(hist.Closes, hist.Opens)
+					if len(hist.Closes) >= 2 && hist.Closes[len(hist.Closes)-2] > 0 {
+						prevC := hist.Closes[len(hist.Closes)-2]
+						currC := hist.Closes[len(hist.Closes)-1]
+						ret1d = (currC - prevC) / prevC
+					}
+				}
+				pillarsSum := p1 + p2 + p3 + p4
+				mod, _, _, _ := CalculateInteractionModifiers(vcpRatio, delivDelta, closePx, sma20, atr10, ret1d)
+				rawScore := math.Round(pillarsSum*mod*10.0) / 10.0
+				if rawScore > 100.0 {
+					rawScore = 100.0
+				} else if rawScore < 0.0 {
+					rawScore = 0.0
+				}
+
+				baseMult := 1.0
+				if hist != nil && len(hist.Closes) >= 20 {
+					minProx := 0.85
+					if cfg != nil && cfg.HardFilters != nil && cfg.HardFilters.MinProximity52WHigh > 0 {
+						minProx = cfg.HardFilters.MinProximity52WHigh
+					}
+					weeks, _ := yfinance.CalculateBaseDurationWeeks(hist.Closes, minProx)
+					baseMult = BaseDurationMultiplier(weeks)
+				}
+				dsoMult := 1.0
+				if _, dsoPrev, dsoLatest := yfinance.CalculateDSO(&f); dsoPrev > 0 {
+					dsoDeltaPct := ((dsoLatest - dsoPrev) / dsoPrev) * 100.0
+					if dsoDeltaPct > 15.0 && dsoDeltaPct <= 20.0 {
+						dsoMult = 0.90
+					}
+				}
+				rawScore = rawScore * baseMult * dsoMult
 				effScore := rawScore * snap.RegimeMultiplier
 
 				snap.Candidates[t] = CandidateScoreDetail{

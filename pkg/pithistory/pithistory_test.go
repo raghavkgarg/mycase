@@ -614,3 +614,51 @@ WHERE curr.as_of_date = ? AND curr.index_name = 'niftytotalmarket' AND curr.meth
 		}
 	}
 }
+
+func TestDuckDB_ZeroRawRegimeMultiplierPreserved(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "zero_raw_test.db")
+
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("failed to open test pit db: %v", err)
+	}
+	defer db.Close()
+
+	snap := &stockpicker.PITRunSnapshot{
+		AsOfDate:          "2026-10-07",
+		IndexName:         "niftytotalmarket",
+		Method:            "earlymb",
+		SelectionPolicy:   "BINARY_SENTRY_V1",
+		RegimeMultiplier:  0.20,
+		RRaw:              0.0,
+		REff:              0.20,
+		HurdleRawPts:      150.0,
+		TotalConstituents: 1,
+		Stage1Count:       1,
+		SelectedCount:     0,
+		Candidates: map[string]stockpicker.CandidateScoreDetail{
+			"TEST1": {
+				Ticker:         "TEST1",
+				PassedStage1:   true,
+				RawScore:       46.4,
+				EffectiveScore: 46.4 * 0.20,
+				Selected:       false,
+			},
+		},
+	}
+
+	if err := db.SaveRunSnapshot(ctx, snap); err != nil {
+		t.Fatalf("failed to save snapshot: %v", err)
+	}
+
+	var rRaw float64
+	err = db.Conn().QueryRowContext(ctx, "SELECT r_raw FROM pit_runs WHERE as_of_date = '2026-10-07' AND method = 'earlymb';").Scan(&rRaw)
+	if err != nil {
+		t.Fatalf("failed to query r_raw: %v", err)
+	}
+	if rRaw != 0.0 {
+		t.Errorf("expected r_raw in pit_runs to be 0.0, got %f", rRaw)
+	}
+}

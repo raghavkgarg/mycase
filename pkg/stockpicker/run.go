@@ -181,7 +181,7 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 		// US-specific hard filters (market cap, ADV, positive FCF only)
 		activeKeys = ApplyUSHardFilters(ctx, activeKeys, cfg.HardFilters, fundamentals, tracker)
 	} else if cfg.HardFilters != nil {
-		activeKeys = ApplySafetyFilters(ctx, activeKeys, opts.Method, cfg.HardFilters, fundamentals, fullHistory, tracker, goldenWeights)
+		activeKeys = ApplySafetyFilters(ctx, activeKeys, opts.Method, cfg.HardFilters, fundamentals, fullHistory, tracker, goldenWeights, opts.PriorStage1Survivors)
 	} else {
 		tracker.InitialCount = len(activeKeys)
 	}
@@ -240,6 +240,7 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 		FullHistory:               fullHistory,
 		EnableSentryGate:          !opts.DisableSentryGate,
 		AsOfDate:                  opts.AsOfDate,
+		QuarantinedTickers:        opts.QuarantinedTickers,
 	}
 
 	if opts.Method == "fairprice" {
@@ -411,7 +412,11 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 	}
 
 	rRaw := tracker.RawRegimeMultiplier
-	if rRaw <= 0 {
+	if tracker.RegimeMultiplier > 0 {
+		if rRaw < 0 {
+			rRaw = rRegime
+		}
+	} else if rRaw <= 0 {
 		rRaw = rRegime
 	}
 	hurdleRawPts := 0.0

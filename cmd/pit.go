@@ -3,6 +3,10 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -22,6 +26,8 @@ var PitCommand = &cli.Command{
 		&cli.StringFlag{Name: "method", Aliases: []string{"m"}, Value: "earlymb", Usage: "Strategy method to analyze"},
 		&cli.StringFlag{Name: "market", Aliases: []string{"mkt"}, Usage: "Target market: 'india' or 'us' (defaults to config/defaults.json or auto-detected from --index)"},
 		&cli.BoolFlag{Name: "analysis", Aliases: []string{"a"}, Usage: "Run deep quantitative deduction analysis using DuckDB"},
+		&cli.StringFlag{Name: "report", Aliases: []string{"r"}, Usage: "Save analysis output to text file (path, or 'auto' for auto-timestamped report/EMB_MMDDYY_HHMMSS.txt)"},
+		&cli.StringFlag{Name: "out", Aliases: []string{"o"}, Usage: "Custom output path for analysis report"},
 	},
 	Action: func(ctx context.Context, c *cli.Command) error {
 		if c.Bool("analysis") {
@@ -114,6 +120,16 @@ var PitCommand = &cli.Command{
 			Action: runPitRetry,
 		},
 		{
+			Name:    "sync-delivery",
+			Aliases: []string{"sync-deliv", "retry-deliv", "heal-delivery"},
+			Usage:   "Detect and batch-sync stale NSE delivery records for a PIT snapshot",
+			Flags: []cli.Flag{
+				&cli.StringFlag{Name: "index", Aliases: []string{"i"}, Value: "niftytotalmarket", Usage: "Index name to sync"},
+				&cli.StringFlag{Name: "date", Aliases: []string{"d"}, Usage: "As-of date (YYYY-MM-DD), defaults to latest available"},
+			},
+			Action: runPitSyncDelivery,
+		},
+		{
 			Name:    "consensus",
 			Aliases: []string{"synergy", "dual-leaders"},
 			Usage:   "Display cross-strategy consensus leaderboard combining Multibagger and Early Multibagger",
@@ -165,6 +181,7 @@ func runPitUpdate(ctx context.Context, c *cli.Command) error {
 		RebalanceTolerance: 0.10,
 		AsOfDate:           targetDateStr,
 		Clock:              clk,
+		Force:              isForce,
 	}
 
 	if err := runPickWithOpts(ctx, opts); err != nil {
@@ -184,6 +201,11 @@ func runPitUpdate(ctx context.Context, c *cli.Command) error {
 			} else {
 				fmt.Printf("   ✓ Data Integrity Verified: %d / %d candidates clean (0 unverified).\n",
 					integrity.TotalCandidates-integrity.FailedCandidates, integrity.TotalCandidates)
+			}
+		}
+		if isForce {
+			if count, rErr := pitDB.RecomputeHistoricalScores(ctx, indexVal, methodVal); rErr == nil && count > 0 {
+				fmt.Printf("   ✓ Re-computed %d historical scores across Point-in-Time database.\n", count)
 			}
 		}
 		pitDB.Close()
@@ -301,6 +323,20 @@ func runPitStats(ctx context.Context, c *cli.Command) error {
 	return nil
 }
 
+var ansiRegex = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+
+type ansiStrippingWriter struct {
+	w io.Writer
+}
+
+func (a *ansiStrippingWriter) Write(p []byte) (n int, err error) {
+	clean := ansiRegex.ReplaceAll(p, nil)
+	if _, err := a.w.Write(clean); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
 func runPitAnalysis(ctx context.Context, c *cli.Command) error {
 	indexVal := strings.NewReplacer(",", "_", " ", "_", "^", "").Replace(c.String("index"))
 	methodVal := c.String("method")
@@ -314,7 +350,11 @@ func runPitAnalysis(ctx context.Context, c *cli.Command) error {
 		defer db.Close()
 		return db.PrintGateChurnReport(ctx, indexVal, methodVal, days)
 	}
-	return RunPitAnalysisWithOptions(ctx, indexVal, methodVal, days, marketVal)
+	reportPath := c.String("report")
+	if reportPath == "" {
+		reportPath = c.String("out")
+	}
+	return RunPitAnalysisWithReport(ctx, indexVal, methodVal, days, reportPath, marketVal)
 }
 
 // RunPitAnalysisDirect executes the DuckDB deep analysis engine directly without CLI context overhead.
@@ -324,12 +364,80 @@ func RunPitAnalysisDirect(ctx context.Context, indexName, method string, marketO
 
 // RunPitAnalysisWithOptions executes the DuckDB deep analysis engine with custom lookback days.
 func RunPitAnalysisWithOptions(ctx context.Context, indexName, method string, days int, marketOverride ...string) error {
+	return RunPitAnalysisWithReport(ctx, indexName, method, days, "", marketOverride...)
+}
+
+// RunPitAnalysisWithReport executes the DuckDB deep analysis engine with custom lookback days and optional report file saving.
+func RunPitAnalysisWithReport(ctx context.Context, indexName, method string, days int, reportFile string, marketOverride ...string) error {
 	indexVal := strings.NewReplacer(",", "_", " ", "_", "^", "").Replace(indexName)
 	if indexVal == "" {
 		indexVal = "niftytotalmarket"
 	}
 	if method == "" {
 		method = "earlymb"
+	}
+	if days <= 0 {
+		days = 60
+	}
+
+	reportFile = strings.TrimSpace(reportFile)
+	if reportFile != "" {
+		if strings.EqualFold(reportFile, "auto") || strings.EqualFold(reportFile, "true") {
+			prefix := "EMB"
+			if strings.EqualFold(method, "multibagger") {
+				prefix = "MB"
+			}
+			reportFile = fmt.Sprintf("report/%s_%s.txt", prefix, time.Now().Format("010206_150405"))
+		} else if strings.HasSuffix(reportFile, "/") || strings.HasSuffix(reportFile, "\\") {
+			prefix := "EMB"
+			if strings.EqualFold(method, "multibagger") {
+				prefix = "MB"
+			}
+			reportFile = filepath.Join(reportFile, fmt.Sprintf("%s_%s.txt", prefix, time.Now().Format("010206_150405")))
+		}
+
+		if err := os.MkdirAll(filepath.Dir(reportFile), 0755); err != nil {
+			return fmt.Errorf("failed to create report directory: %w", err)
+		}
+		f, err := os.Create(reportFile)
+		if err != nil {
+			return fmt.Errorf("failed to create report file %s: %w", reportFile, err)
+		}
+		defer f.Close()
+
+		oldStdout := os.Stdout
+		r, w, err := os.Pipe()
+		if err != nil {
+			return fmt.Errorf("failed to create stdout pipe: %w", err)
+		}
+		os.Stdout = w
+
+		done := make(chan struct{})
+		go func() {
+			mw := io.MultiWriter(oldStdout, &ansiStrippingWriter{w: f})
+			_, _ = io.Copy(mw, r)
+			close(done)
+		}()
+
+		db, err := pithistory.Open("")
+		if err != nil {
+			_ = w.Close()
+			<-done
+			os.Stdout = oldStdout
+			return fmt.Errorf("failed to open pit database: %w", err)
+		}
+		defer db.Close()
+
+		analysisErr := db.RunDeepAnalysis(ctx, indexVal, method, days, marketOverride...)
+
+		_ = w.Close()
+		<-done
+		os.Stdout = oldStdout
+
+		if analysisErr == nil {
+			fmt.Printf("\n✓ Analysis report successfully saved to: %s\n", reportFile)
+		}
+		return analysisErr
 	}
 
 	db, err := pithistory.Open("")
@@ -385,6 +493,26 @@ func runPitRetry(ctx context.Context, c *cli.Command) error {
 		}
 	}
 
+	return nil
+}
+
+func runPitSyncDelivery(ctx context.Context, c *cli.Command) error {
+	indexVal := c.String("index")
+	dateVal := c.String("date")
+
+	db, err := pithistory.Open("")
+	if err != nil {
+		return fmt.Errorf("failed to open pit database: %w", err)
+	}
+	defer db.Close()
+
+	count, err := db.SyncStaleDeliveryData(ctx, dateVal, indexVal)
+	if err != nil {
+		return fmt.Errorf("sync stale delivery data failed: %w", err)
+	}
+	if count > 0 {
+		fmt.Printf("Sync complete. Re-run 'pit --analysis' to view refreshed freshness sentry.\n")
+	}
 	return nil
 }
 

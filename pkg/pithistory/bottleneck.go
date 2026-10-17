@@ -27,8 +27,9 @@ import (
 // BottleneckDetail is the unified output type for every gate classifier.
 // Code is fixed-width and terminal-friendly; Detail carries the real figures.
 type BottleneckDetail struct {
-	Code   string // e.g. "CF-LOSS", "DSO-SEVERE", "52W-NEAR", "ROCE-WEAK", "SMA-BORDER"
-	Detail string // human-readable, numbers-first, no filler words
+	Code      string // e.g. "CF-LOSS", "DSO-SEVERE", "52W-NEAR", "ROCE-WEAK", "SMA-BORDER"
+	Detail    string // human-readable, numbers-first, no filler words
+	Proximity string // concise gap to clearing, e.g. "0.20pt gap", "0.05x D/E gap", "1.3pt DSO gap"
 }
 
 var (
@@ -54,27 +55,34 @@ func classifyCashFlow(pat, ocf, fcf float64, sector string) BottleneckDetail {
 	switch {
 	case pat < 0:
 		return BottleneckDetail{
-			Code:   "CF-LOSS",
-			Detail: fmt.Sprintf("NI -₹%.1fCr, CFO %+.1fCr", math.Abs(pat)/1e7, ocf/1e7),
+			Code:      "CF-LOSS",
+			Detail:    fmt.Sprintf("NI -₹%.1fCr, CFO %+.1fCr", math.Abs(pat)/1e7, ocf/1e7),
+			Proximity: fmt.Sprintf("₹%.0fCr PAT gap", math.Abs(pat)/1e7),
 		}
 	case ocf == 0:
 		return BottleneckDetail{
-			Code:   "CF-NODATA",
-			Detail: fmt.Sprintf("CFO unreported (%s)", conciseSec),
+			Code:      "CF-NODATA",
+			Detail:    fmt.Sprintf("CFO unreported (%s)", conciseSec),
+			Proximity: "No CFO",
 		}
 	case isLenderOrDeveloper(sector):
 		return BottleneckDetail{
-			Code:   "CF-SECTOR",
-			Detail: fmt.Sprintf("PAT ₹%.1fCr, CFO %+.1fCr (%s-norm: blocked by non-financial CFO gate)", pat/1e7, ocf/1e7, conciseSec),
+			Code:      "CF-SECTOR",
+			Detail:    fmt.Sprintf("PAT ₹%.1fCr, CFO %+.1fCr (%s-norm: blocked by non-financial CFO gate)", pat/1e7, ocf/1e7, conciseSec),
+			Proximity: "Sector Norm",
 		}
 	default:
 		ratioStr := "0.00x"
+		gap := 0.25
 		if pat > 0 {
-			ratioStr = fmt.Sprintf("%.2fx", ocf/pat)
+			ratio := ocf / pat
+			ratioStr = fmt.Sprintf("%.2fx", ratio)
+			gap = 0.25 - ratio
 		}
 		return BottleneckDetail{
-			Code:   "CF-LAG",
-			Detail: fmt.Sprintf("PAT ₹%.1fCr, CFO %+.1fCr (CFO/PAT: %s, min 0.25x)", pat/1e7, ocf/1e7, ratioStr),
+			Code:      "CF-LAG",
+			Detail:    fmt.Sprintf("PAT ₹%.1fCr, CFO %+.1fCr (CFO/PAT: %s, min 0.25x)", pat/1e7, ocf/1e7, ratioStr),
+			Proximity: fmt.Sprintf("%.2fx CFO gap", gap),
 		}
 	}
 }
@@ -95,21 +103,26 @@ func isLenderOrDeveloper(sector string) bool {
 // 2. DSO DETERIORATION
 // ----------------------------------------------------------------------------
 func classifyDSO(pctChangeYoY float64) BottleneckDetail {
+	gap := pctChangeYoY - 15.0
+	prox := fmt.Sprintf("%.1fpt DSO gap", gap)
 	switch {
 	case pctChangeYoY < 20.0:
 		return BottleneckDetail{
-			Code:   "DSO-MILD",
-			Detail: fmt.Sprintf("DSO +%.1f%% YoY (threshold 15.0%%)", pctChangeYoY),
+			Code:      "DSO-MILD",
+			Detail:    fmt.Sprintf("DSO +%.1f%% YoY (threshold 15.0%%)", pctChangeYoY),
+			Proximity: prox,
 		}
 	case pctChangeYoY < 35.0:
 		return BottleneckDetail{
-			Code:   "DSO-SEVERE",
-			Detail: fmt.Sprintf("DSO +%.1f%% YoY (receivables high)", pctChangeYoY),
+			Code:      "DSO-SEVERE",
+			Detail:    fmt.Sprintf("DSO +%.1f%% YoY (receivables high)", pctChangeYoY),
+			Proximity: prox,
 		}
 	default:
 		return BottleneckDetail{
-			Code:   "DSO-CRIT",
-			Detail: fmt.Sprintf("DSO +%.1f%% YoY (extreme lockup)", pctChangeYoY),
+			Code:      "DSO-CRIT",
+			Detail:    fmt.Sprintf("DSO +%.1f%% YoY (extreme lockup)", pctChangeYoY),
+			Proximity: prox,
 		}
 	}
 }
@@ -119,21 +132,26 @@ func classifyDSO(pctChangeYoY float64) BottleneckDetail {
 // ----------------------------------------------------------------------------
 func classify52WHigh(pctOfHigh float64) BottleneckDetail {
 	const floor = 85.0
+	gap := floor - pctOfHigh
+	prox := fmt.Sprintf("%.2fpt gap", gap)
 	switch {
 	case pctOfHigh >= 80.0:
 		return BottleneckDetail{
-			Code:   "52W-NEAR",
-			Detail: fmt.Sprintf("%.2f%% of high (%.2fpt from clearing)", pctOfHigh, floor-pctOfHigh),
+			Code:      "52W-NEAR",
+			Detail:    fmt.Sprintf("%.2f%% of high (%.2fpt from clearing)", pctOfHigh, gap),
+			Proximity: prox,
 		}
 	case pctOfHigh >= 65.0:
 		return BottleneckDetail{
-			Code:   "52W-BASE",
-			Detail: fmt.Sprintf("%.1f%% of high (consolidating)", pctOfHigh),
+			Code:      "52W-BASE",
+			Detail:    fmt.Sprintf("%.1f%% of high (consolidating)", pctOfHigh),
+			Proximity: prox,
 		}
 	default:
 		return BottleneckDetail{
-			Code:   "52W-DEEP",
-			Detail: fmt.Sprintf("%.1f%% of high (deep drawdown)", pctOfHigh),
+			Code:      "52W-DEEP",
+			Detail:    fmt.Sprintf("%.1f%% of high (deep drawdown)", pctOfHigh),
+			Proximity: prox,
 		}
 	}
 }
@@ -143,26 +161,32 @@ func classify52WHigh(pctOfHigh float64) BottleneckDetail {
 // ----------------------------------------------------------------------------
 func classifyROCE(rocePct float64) BottleneckDetail {
 	const floor = 12.0
+	gap := floor - rocePct
+	prox := fmt.Sprintf("%.1fpt ROCE gap", gap)
 	switch {
 	case rocePct >= 10.0:
 		return BottleneckDetail{
-			Code:   "ROCE-BORDER",
-			Detail: fmt.Sprintf("ROCE %.1f%% (%.1fpt from %.1f%%)", rocePct, floor-rocePct, floor),
+			Code:      "ROCE-BORDER",
+			Detail:    fmt.Sprintf("ROCE %.1f%% (%.1fpt from %.1f%%)", rocePct, gap, floor),
+			Proximity: prox,
 		}
 	case rocePct >= 5.0:
 		return BottleneckDetail{
-			Code:   "ROCE-WEAK",
-			Detail: fmt.Sprintf("ROCE %.1f%% (vs %.1f%% floor)", rocePct, floor),
+			Code:      "ROCE-WEAK",
+			Detail:    fmt.Sprintf("ROCE %.1f%% (vs %.1f%% floor)", rocePct, floor),
+			Proximity: prox,
 		}
 	case rocePct >= 0.0:
 		return BottleneckDetail{
-			Code:   "ROCE-POOR",
-			Detail: fmt.Sprintf("ROCE %.1f%% (sub-par return)", rocePct),
+			Code:      "ROCE-POOR",
+			Detail:    fmt.Sprintf("ROCE %.1f%% (sub-par return)", rocePct),
+			Proximity: prox,
 		}
 	default:
 		return BottleneckDetail{
-			Code:   "ROCE-NEG",
-			Detail: fmt.Sprintf("ROCE %.1f%% (capital destruction)", rocePct),
+			Code:      "ROCE-NEG",
+			Detail:    fmt.Sprintf("ROCE %.1f%% (capital destruction)", rocePct),
+			Proximity: prox,
 		}
 	}
 }
@@ -172,42 +196,51 @@ func classifyROCE(rocePct float64) BottleneckDetail {
 // ----------------------------------------------------------------------------
 func classifySMA(ratio, smaSlopePct float64, slopeDeclining bool) BottleneckDetail {
 	const floor = 0.95
+	gap := floor - ratio
+	prox := fmt.Sprintf("%.3f SMA gap", gap)
+	if gap < 0.005 && gap > 0 {
+		prox = fmt.Sprintf("%.4f SMA gap", gap)
+	}
 	switch {
 	case ratio >= 0.93 && !slopeDeclining && smaSlopePct >= -0.5:
 		short := floor - ratio
-		// Precision defense: when within +/-0.003 of the boundary, bump to 4 decimals
-		// so borderline cases like 0.9496 never render as "0.000 from clearing".
 		if short <= 0.0001 && short >= -0.0001 {
 			return BottleneckDetail{
-				Code:   "SMA-BORDER",
-				Detail: "Ratio ~0.9497 (<0.0003 short)",
+				Code:      "SMA-BORDER",
+				Detail:    "Ratio ~0.9497 (<0.0003 short)",
+				Proximity: "<0.0003 SMA gap",
 			}
 		}
 		if short < 0.005 && short > 0 {
 			return BottleneckDetail{
-				Code:   "SMA-BORDER",
-				Detail: fmt.Sprintf("Ratio %.4f (%.4f short)", ratio, short),
+				Code:      "SMA-BORDER",
+				Detail:    fmt.Sprintf("Ratio %.4f (%.4f short)", ratio, short),
+				Proximity: prox,
 			}
 		}
 		return BottleneckDetail{
-			Code:   "SMA-BORDER",
-			Detail: fmt.Sprintf("Ratio %.3f (%.3f short)", ratio, short),
+			Code:      "SMA-BORDER",
+			Detail:    fmt.Sprintf("Ratio %.3f (%.3f short)", ratio, short),
+			Proximity: prox,
 		}
 	case ratio >= 0.90 || slopeDeclining:
 		if slopeDeclining {
 			return BottleneckDetail{
-				Code:   "SMA-DECLINE",
-				Detail: fmt.Sprintf("Ratio %.2f, 200-SMA slope falling", ratio),
+				Code:      "SMA-DECLINE",
+				Detail:    fmt.Sprintf("Ratio %.2f, 200-SMA slope falling", ratio),
+				Proximity: prox,
 			}
 		}
 		return BottleneckDetail{
-			Code:   "SMA-DECLINE",
-			Detail: fmt.Sprintf("Ratio %.2f, 200-SMA slope %.2f%%", ratio, smaSlopePct),
+			Code:      "SMA-DECLINE",
+			Detail:    fmt.Sprintf("Ratio %.2f, 200-SMA slope %.2f%%", ratio, smaSlopePct),
+			Proximity: prox,
 		}
 	default:
 		return BottleneckDetail{
-			Code:   "SMA-BREAK",
-			Detail: fmt.Sprintf("Ratio %.2f, deep trend break", ratio),
+			Code:      "SMA-BREAK",
+			Detail:    fmt.Sprintf("Ratio %.2f, deep trend break", ratio),
+			Proximity: prox,
 		}
 	}
 }
@@ -216,16 +249,20 @@ func classifySMA(ratio, smaSlopePct float64, slopeDeclining bool) BottleneckDeta
 // 6. HIGH DEBT TO EQUITY
 // ----------------------------------------------------------------------------
 func classifyDebt(de float64) BottleneckDetail {
+	gap := de - 1.50
+	prox := fmt.Sprintf("%.2fx D/E gap", gap)
 	switch {
 	case de >= 2.0:
 		return BottleneckDetail{
-			Code:   "DEBT-HIGH",
-			Detail: fmt.Sprintf("D/E %.2f (ceiling 1.50 cap)", de),
+			Code:      "DEBT-HIGH",
+			Detail:    fmt.Sprintf("D/E %.2f (ceiling 1.50 cap)", de),
+			Proximity: prox,
 		}
 	default:
 		return BottleneckDetail{
-			Code:   "DEBT-MILD",
-			Detail: fmt.Sprintf("D/E %.2f (ceiling 1.50 cap)", de),
+			Code:      "DEBT-MILD",
+			Detail:    fmt.Sprintf("D/E %.2f (ceiling 1.50 cap)", de),
+			Proximity: prox,
 		}
 	}
 }
@@ -235,21 +272,26 @@ func classifyDebt(de float64) BottleneckDetail {
 // ----------------------------------------------------------------------------
 func classifyROE(roe float64) BottleneckDetail {
 	const floor = 12.0
+	gap := floor - roe
+	prox := fmt.Sprintf("%.1fpt ROE gap", gap)
 	switch {
 	case roe >= 10.0:
 		return BottleneckDetail{
-			Code:   "ROE-BORDER",
-			Detail: fmt.Sprintf("ROE %.1f%% (%.1fpt from %.1f%% floor)", roe, floor-roe, floor),
+			Code:      "ROE-BORDER",
+			Detail:    fmt.Sprintf("ROE %.1f%% (%.1fpt from %.1f%% floor)", roe, gap, floor),
+			Proximity: prox,
 		}
 	case roe >= 5.0:
 		return BottleneckDetail{
-			Code:   "ROE-WEAK",
-			Detail: fmt.Sprintf("ROE %.1f%% (vs %.1f%% floor)", roe, floor),
+			Code:      "ROE-WEAK",
+			Detail:    fmt.Sprintf("ROE %.1f%% (vs %.1f%% floor)", roe, floor),
+			Proximity: prox,
 		}
 	default:
 		return BottleneckDetail{
-			Code:   "ROE-POOR",
-			Detail: fmt.Sprintf("ROE %.1f%% (< %.1f%% threshold)", roe, floor),
+			Code:      "ROE-POOR",
+			Detail:    fmt.Sprintf("ROE %.1f%% (< %.1f%% threshold)", roe, floor),
+			Proximity: prox,
 		}
 	}
 }
@@ -258,16 +300,20 @@ func classifyROE(roe float64) BottleneckDetail {
 // 8. INTEREST COVERAGE
 // ----------------------------------------------------------------------------
 func classifyInterestCoverage(ratio float64) BottleneckDetail {
+	gap := 3.0 - ratio
+	prox := fmt.Sprintf("%.1fx IntCov gap", gap)
 	switch {
 	case ratio >= 1.5:
 		return BottleneckDetail{
-			Code:   "INTCOV-WEAK",
-			Detail: fmt.Sprintf("Int Coverage %.1fx (< 3.0x min)", ratio),
+			Code:      "INTCOV-WEAK",
+			Detail:    fmt.Sprintf("Int Coverage %.1fx (< 3.0x min)", ratio),
+			Proximity: prox,
 		}
 	default:
 		return BottleneckDetail{
-			Code:   "INTCOV-CRIT",
-			Detail: fmt.Sprintf("Int Coverage %.1fx (< 3.0x min)", ratio),
+			Code:      "INTCOV-CRIT",
+			Detail:    fmt.Sprintf("Int Coverage %.1fx (< 3.0x min)", ratio),
+			Proximity: prox,
 		}
 	}
 }
@@ -276,21 +322,26 @@ func classifyInterestCoverage(ratio float64) BottleneckDetail {
 // 9. BASE DURATION
 // ----------------------------------------------------------------------------
 func classifyBaseDuration(weeks int) BottleneckDetail {
+	gap := 4 - weeks
+	prox := fmt.Sprintf("%dw Base gap", gap)
 	switch {
 	case weeks == 0:
 		return BottleneckDetail{
-			Code:   "BASE-0W",
-			Detail: "Base 0w < 4w (fresh breakout discount)",
+			Code:      "BASE-0W",
+			Detail:    "Base 0w < 4w (fresh breakout discount)",
+			Proximity: prox,
 		}
 	case weeks == 1:
 		return BottleneckDetail{
-			Code:   "BASE-1W",
-			Detail: "Base 1w < 4w (early breakout)",
+			Code:      "BASE-1W",
+			Detail:    "Base 1w < 4w (early breakout)",
+			Proximity: prox,
 		}
 	default:
 		return BottleneckDetail{
-			Code:   "BASE-2W",
-			Detail: fmt.Sprintf("Base %dw < 4w (forming)", weeks),
+			Code:      "BASE-2W",
+			Detail:    fmt.Sprintf("Base %dw < 4w (forming)", weeks),
+			Proximity: prox,
 		}
 	}
 }
@@ -301,7 +352,7 @@ func classifyBaseDuration(weeks int) BottleneckDetail {
 func ClassifyBottleneckGate(reason, sector string, pat, ocf, fcf float64, rawJSON string) BottleneckDetail {
 	r := strings.TrimSpace(reason)
 	if r == "" || strings.EqualFold(r, "Stage-1 Qualified") || strings.Contains(r, "Qualified") {
-		return BottleneckDetail{Code: "CLEARED", Detail: "Stage-1 Qualified"}
+		return BottleneckDetail{Code: "CLEARED", Detail: "Stage-1 Qualified", Proximity: "CLEARED"}
 	}
 
 	// 1. Cash Flow Quality
@@ -377,8 +428,9 @@ func ClassifyBottleneckGate(reason, sector string, pat, ocf, fcf float64, rawJSO
 	// 8. Market Cap
 	if strings.Contains(r, "Market Cap") {
 		return BottleneckDetail{
-			Code:   "MCAP-OOB",
-			Detail: "Market Cap unreported/out of bounds",
+			Code:      "MCAP-OOB",
+			Detail:    "Market Cap unreported/out of bounds",
+			Proximity: "MCAP OOB",
 		}
 	}
 
@@ -406,9 +458,120 @@ func ClassifyBottleneckGate(reason, sector string, pat, ocf, fcf float64, rawJSO
 
 	// Fallback
 	if len(r) > 40 {
-		return BottleneckDetail{Code: "OTHER", Detail: r[:37] + "..."}
+		return BottleneckDetail{Code: "OTHER", Detail: r[:37] + "...", Proximity: "—"}
 	}
-	return BottleneckDetail{Code: "OTHER", Detail: r}
+	return BottleneckDetail{Code: "OTHER", Detail: r, Proximity: "—"}
+}
+
+// ClassifyGateTrend compares bottleneck condition between T0 and T-1.
+func ClassifyGateTrend(bCurr, bPrev BottleneckDetail, pctGain float64) string {
+	if bPrev.Code == "" || bPrev.Code == "CLEARED" {
+		return "—"
+	}
+	// If gate code changed
+	if bCurr.Code != bPrev.Code {
+		if strings.HasSuffix(bCurr.Code, "NEAR") || strings.HasSuffix(bCurr.Code, "BORDER") || strings.HasSuffix(bCurr.Code, "MILD") {
+			return "↑ Improv"
+		}
+		if strings.HasSuffix(bPrev.Code, "NEAR") || strings.HasSuffix(bPrev.Code, "BORDER") || strings.HasSuffix(bPrev.Code, "MILD") {
+			return "↓ Detg"
+		}
+		return "→ Stable"
+	}
+
+	// For identical code:
+	// 52W or SMA: price gain brings stock closer to 52W high or SMA
+	if strings.HasPrefix(bCurr.Code, "52W") || strings.HasPrefix(bCurr.Code, "SMA") {
+		if pctGain > 1.0 {
+			return "↑ Improv"
+		} else if pctGain < -1.0 {
+			return "↓ Detg"
+		}
+		return "→ Stable"
+	}
+
+	// For financial/fundamental gates (D/E, DSO, ROCE): quarterly figures usually stable session-to-session
+	return "→ Stable"
+}
+
+// FormatGateProximityDelta combines proximity gap, 1-day metric delta, and gate type into a compact code (<= 11 chars).
+// E.g. "0.20↑5.1P", "25.7↓24F", "0.05xF", "1.3ptF".
+func FormatGateProximityDelta(bCurr, bPrev BottleneckDetail, pctGain float64) string {
+	prox := strings.TrimSpace(bCurr.Proximity)
+	if prox == "" || prox == "—" {
+		return PadVisible("—", 11)
+	}
+
+	parts := strings.Fields(prox)
+	var gap float64
+	var hasGap bool
+	if len(parts) > 0 {
+		numStr := strings.TrimRight(parts[0], "ptx")
+		if v, err := strconv.ParseFloat(numStr, 64); err == nil {
+			gap = v
+			hasGap = true
+		}
+	}
+
+	// 1. 52W High: daily price movement moves the needle directly [P]
+	if strings.HasPrefix(bCurr.Code, "52W") && hasGap {
+		pctOfHigh := 85.0 - gap
+		pctOfHighPrev := pctOfHigh / (1.0 + pctGain/100.0)
+		delta := pctOfHigh - pctOfHighPrev
+		if delta >= 0.05 {
+			return PadVisible(fmt.Sprintf("%.2f↑%.1fP", gap, delta), 11)
+		} else if delta <= -0.05 {
+			return PadVisible(fmt.Sprintf("%.2f↓%.1fP", gap, math.Abs(delta)), 11)
+		}
+		return PadVisible(fmt.Sprintf("%.2fptP", gap), 11)
+	}
+
+	// 2. 200-SMA: daily price gain moves ratio closer to 0.95 floor [P]
+	if strings.HasPrefix(bCurr.Code, "SMA") && hasGap {
+		ratio := 0.95 - gap
+		delta := ratio * (pctGain / 100.0) * 100.0
+		if delta >= 0.05 {
+			return PadVisible(fmt.Sprintf("%.2f↑%.1fP", gap, delta), 11)
+		} else if delta <= -0.05 {
+			return PadVisible(fmt.Sprintf("%.2f↓%.1fP", gap, math.Abs(delta)), 11)
+		}
+		return PadVisible(fmt.Sprintf("%.2fSMAP", gap), 11)
+	}
+
+	// 3. Financial & Fundamental gates (D/E, DSO, ROCE, CF): [F]
+	if strings.HasPrefix(bCurr.Code, "DEBT") && hasGap {
+		return PadVisible(fmt.Sprintf("%.2fxF", gap), 11)
+	}
+	if strings.HasPrefix(bCurr.Code, "DSO") && hasGap {
+		pParts := strings.Fields(bPrev.Proximity)
+		if len(pParts) > 0 {
+			if pv, pErr := strconv.ParseFloat(strings.TrimRight(pParts[0], "ptx"), 64); pErr == nil {
+				diff := gap - pv
+				if diff > 0.5 {
+					return PadVisible(fmt.Sprintf("%.1f↓%.0fF", gap, diff), 11)
+				} else if diff < -0.5 {
+					return PadVisible(fmt.Sprintf("%.1f↑%.0fF", gap, -diff), 11)
+				}
+			}
+		}
+		return PadVisible(fmt.Sprintf("%.1fptF", gap), 11)
+	}
+	if (strings.HasPrefix(bCurr.Code, "ROCE") || strings.HasPrefix(bCurr.Code, "ROE")) && hasGap {
+		return PadVisible(fmt.Sprintf("%.1fptF", gap), 11)
+	}
+	if strings.HasPrefix(bCurr.Code, "CF") && hasGap {
+		return PadVisible(fmt.Sprintf("%.2fxF", gap), 11)
+	}
+
+	// Default fallback
+	gateType := "F"
+	if strings.HasPrefix(bCurr.Code, "52W") || strings.HasPrefix(bCurr.Code, "SMA") {
+		gateType = "P"
+	}
+	if len(prox) > 8 {
+		prox = prox[:8]
+	}
+	return PadVisible(prox+gateType, 11)
 }
 
 // computeROCEFromJSON derives latest annual ROCE from raw JSON fundamentals
@@ -650,7 +813,7 @@ func PadVisible(s string, targetWidth int) string {
 
 // ClassifyVelocityPattern classifies the kinetic trajectory, explicitly distinguishing
 // healthy compression from real deterioration (fading/declining).
-func ClassifyVelocityPattern(sT0, sT1, sT2 float64, delta1D, delta3D *float64, vcpRatio float64, isSec5Decliner bool) string {
+func ClassifyVelocityPattern(sT0, sT1, sT2 float64, delta1D, delta3D *float64, vcpRatio float64, isSec5Decliner bool, delivDelta ...float64) string {
 	var d3 float64
 	hasD3 := false
 	if delta3D != nil {
@@ -658,19 +821,34 @@ func ClassifyVelocityPattern(sT0, sT1, sT2 float64, delta1D, delta3D *float64, v
 		hasD3 = true
 	}
 
-	// 1. Explicit Section 5 decliner, single-day drop (<= -5.0 pt), or severe multi-session bleed (3D <= -8.0 pt)
-	if isSec5Decliner || (delta1D != nil && *delta1D <= -5.0) || (hasD3 && d3 <= -8.0) {
+	var deliv float64
+	hasDeliv := false
+	if len(delivDelta) > 0 {
+		deliv = delivDelta[0]
+		hasDeliv = true
+	}
+
+	// 1. Rebound and Tight-Coil Guards (v4.1.2 Canonical):
+	// Rebound: 1D delta >= +3.0pt inside tight base (VCP <= 0.75) with positive delivery.
+	isRebound := delta1D != nil && *delta1D >= 3.0 && vcpRatio <= 0.75 && (!hasDeliv || deliv > 0)
+	// Tight-Coil: 1D score drop is moderate (delta_1d > -10.0pt) while base is tight (VCP <= 0.75) and institutional delivery is positive.
+	isTightCoil := delta1D != nil && *delta1D > -10.0 && vcpRatio <= 0.75 && hasDeliv && deliv > 0
+
+	// 2. Explicit Section 5 decliner, single-day drop (<= -4.0 pt), or severe multi-session bleed (3D <= -8.0 pt)
+	// Exempt if tight-coil holds (for 1D drop) or rebound holds (for 3D bleed).
+	isDeclining := isSec5Decliner || (delta1D != nil && *delta1D <= -4.0 && !isTightCoil) || (hasD3 && d3 <= -8.0 && !isRebound)
+	if isDeclining {
 		return "FADE-SHARP"
 	}
 
-	// 2. Initial entry with no prior run history
+	// 3. Initial entry with no prior run history
 	if delta1D == nil {
 		return "NEW-ENTRY"
 	}
 
 	d1 := *delta1D
 
-	// 3. Positive velocity breakouts & surges
+	// 4. Positive velocity breakouts & surges
 	if d1 >= 5.0 {
 		return "VELOCITY-BREAKOUT"
 	}
@@ -684,27 +862,27 @@ func ClassifyVelocityPattern(sT0, sT1, sT2 float64, delta1D, delta3D *float64, v
 		return "STEADY-ACCUM"
 	}
 
-	// 4. Extreme compression tolerance (VCP <= 0.45):
-	// Tight energy coils with score drift within [-2.5, +2.0] and non-severe 3D shift are genuine coiling
-	if vcpRatio <= 0.45 && math.Abs(d1) <= 2.5 && (!hasD3 || d3 >= -5.0) {
+	// 5. Extreme compression tolerance (VCP <= 0.45) or healthy tight coil holding support:
+	if isTightCoil || (vcpRatio <= 0.45 && math.Abs(d1) <= 2.5 && (!hasD3 || d3 >= -5.0)) {
 		return "COILING"
 	}
 
-	// 5. Mild fade: negative 3D drift or noticeable daily pullback
+	// 6. Mild fade: negative 3D drift or noticeable daily pullback
 	if (hasD3 && d3 < 0.0) || d1 <= -1.5 {
 		return "FADE-MILD"
 	}
 
-	// 6. Genuinely flat, low-volatility coiling
+	// 7. Genuinely flat, low-volatility coiling
 	return "COILING"
 }
 
 // ColorizeLaunchpadState formats the launchpad state code with ANSI colors
 func ColorizeLaunchpadState(state string, width int) string {
-	padded := PadVisible(state, width)
+	text := state
+	padded := PadVisible(text, width)
 	var color string
 	switch state {
-	case "LAUNCHPAD-ARMED":
+	case "LAUNCHPAD-ARMED", "LP-ARMED":
 		color = "\033[1;32m" // Bold Green (highest conviction)
 	case "COIL-COMPRESS":
 		color = "\033[1;36m" // Bold Cyan (extreme compression)
@@ -718,10 +896,12 @@ func ColorizeLaunchpadState(state string, width int) string {
 		color = "\033[0;37m" // Light Gray (normal basing)
 	case "MOM-LOOSE":
 		color = "\033[0;33m" // Yellow (loose base / high RS)
-	case "UNFORMED":
+	case "UNFORMED", "—":
 		color = "\033[0;90m" // Dark Gray (unformed structure)
 	case "VELOCITY-POP":
 		color = "\033[1;35m" // Bold Magenta (unconfirmed momentum / spike)
+	case "QUARANTINE", "QUARANTINED":
+		color = "\033[1;31m" // Bold Red (quarantined due to distribution/bleed)
 	default:
 		color = "\033[0m"
 	}
@@ -758,14 +938,14 @@ func ColorizeUpside(upsidePtr *float64, width int) string {
 
 // FormatDiagnosticFootprint derives a concise, plain-English qualitative take
 func FormatDiagnosticFootprint(state, pattern string, vcp, deliv, compRS, scoreCV float64, isDecliner bool, delta1D, delta3D *float64) string {
-	// 1. Confirmed score decliners / sharp breakdowns
+	// 1. Confirmed score decliners / sharp breakdowns (Quarantined)
 	if isDecliner || pattern == "FADE-SHARP" {
 		if delta1D != nil && *delta1D <= -4.0 {
-			return fmt.Sprintf("⚠ Confirmed drop (%+.1fpt)", *delta1D)
+			return fmt.Sprintf("🛑 QUARANTINE (%+.1fpt)", *delta1D)
 		} else if delta3D != nil && *delta3D <= -8.0 {
-			return fmt.Sprintf("⚠ Multi-day bleed (%+.1fpt)", *delta3D)
+			return fmt.Sprintf("🛑 QUARANTINE (3D %+.1fpt)", *delta3D)
 		}
-		return "⚠ Confirmed score drop"
+		return "🛑 QUARANTINE: Score drop"
 	}
 
 	// 2. Fading bases
@@ -816,6 +996,8 @@ func FormatDiagnosticFootprint(state, pattern string, vcp, deliv, compRS, scoreC
 			return "Mature RS leader base"
 		} else if pattern == "RECOVERY-ACCUM" || pattern == "CONSEC-SURGE" {
 			return "Post-breakout base holding"
+		} else if pattern == "COILING" {
+			return "Tight coil holding support"
 		}
 		return "High RS base consolidation"
 	}
@@ -828,7 +1010,18 @@ func FormatDiagnosticFootprint(state, pattern string, vcp, deliv, compRS, scoreC
 		return "Score surge; modest volume"
 	}
 
-	// 8. Loose momentum or unformed bases
+	// 8. Base Accum
+	if state == "BASE-ACCUM" {
+		if pattern == "COILING" {
+			if deliv >= 0.05 {
+				return "Tight coil + steady intake"
+			}
+			return "Tight coil holding support"
+		}
+		return "Basing; awaiting catalyst"
+	}
+
+	// 9. Loose momentum or unformed bases
 	if state == "MOM-LOOSE" {
 		return "Loose momentum; ATR expanding (VCP > 1.0)"
 	}

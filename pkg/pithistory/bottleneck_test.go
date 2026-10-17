@@ -253,6 +253,11 @@ func TestColorizeLaunchpadState(t *testing.T) {
 	if !strings.Contains(baseAccum, "\033[0;37m") {
 		t.Errorf("expected light gray ANSI code for BASE-ACCUM, got %q", baseAccum)
 	}
+
+	quarantine := ColorizeLaunchpadState("QUARANTINE", 15)
+	if !strings.Contains(quarantine, "\033[1;31m") {
+		t.Errorf("expected bold red ANSI code for QUARANTINE, got %q", quarantine)
+	}
 }
 
 func TestClassifyVelocityPattern(t *testing.T) {
@@ -295,6 +300,25 @@ func TestClassifyVelocityPattern(t *testing.T) {
 	if p5 != "COILING" {
 		t.Errorf("expected COILING for extreme VCP, got %s", p5)
 	}
+
+	// 6. Strong 1D Rebound inside tight base exempted from 3D bleed (ARVIND: 1D +16.4, 3D -12.6, VCP 0.67)
+	d1_pos16_4 := 16.4
+	d3_neg12_6 := -12.6
+	p6 := ClassifyVelocityPattern(43.2, 26.8, 55.8, &d1_pos16_4, &d3_neg12_6, 0.67, false)
+	if p6 == "FADE-SHARP" {
+		t.Errorf("expected rebound pattern for ARVIND, got %s", p6)
+	}
+	if p6 != "VELOCITY-BREAKOUT" {
+		t.Errorf("expected VELOCITY-BREAKOUT for ARVIND (1D >= +5.0), got %s", p6)
+	}
+
+	// 7. Tight-Coil Guard: 1D drop <= -4.0pt inside tight base (VCP <= 0.75) with positive delivery exempted from FADE-SHARP (PGIL)
+	d1_neg7_8 := -7.8
+	d3_neg7_8b := -7.8
+	p7 := ClassifyVelocityPattern(40.3, 48.1, 48.0, &d1_neg7_8, &d3_neg7_8b, 0.72, false, 0.018)
+	if p7 != "COILING" {
+		t.Errorf("expected COILING for PGIL tight coil guard, got %s", p7)
+	}
 }
 
 func TestFormatDiagnosticFootprint(t *testing.T) {
@@ -323,16 +347,16 @@ func TestFormatDiagnosticFootprint(t *testing.T) {
 	d1_neg5_6 := -5.6
 	d3_pos5_8 := 5.8
 	d4 := FormatDiagnosticFootprint("BASE-ACCUM", "FADE-SHARP", 0.66, 0.103, 0.069, 0.19, true, &d1_neg5_6, &d3_pos5_8)
-	if d4 != "⚠ Confirmed drop (-5.6pt)" {
-		t.Errorf("expected '⚠ Confirmed drop (-5.6pt)', got %q", d4)
+	if d4 != "🛑 QUARANTINE (-5.6pt)" {
+		t.Errorf("expected '🛑 QUARANTINE (-5.6pt)', got %q", d4)
 	}
 
 	// Multi-day bleed
 	d1_neg0_9 := -0.9
 	d3_neg12_8 := -12.8
 	d5 := FormatDiagnosticFootprint("BASE-STRONG", "FADE-SHARP", 0.71, 0.037, 0.301, 0.17, false, &d1_neg0_9, &d3_neg12_8)
-	if d5 != "⚠ Multi-day bleed (-12.8pt)" {
-		t.Errorf("expected '⚠ Multi-day bleed (-12.8pt)', got %q", d5)
+	if d5 != "🛑 QUARANTINE (3D -12.8pt)" {
+		t.Errorf("expected '🛑 QUARANTINE (3D -12.8pt)', got %q", d5)
 	}
 
 	// Score CV stealth high
@@ -349,5 +373,28 @@ func TestPadVisible(t *testing.T) {
 	padded := PadVisible(s, 15)
 	if len([]rune(padded)) != 15 {
 		t.Errorf("expected 15 runes, got %d (string %q)", len([]rune(padded)), padded)
+	}
+}
+
+func TestFormatGateProximityDelta_ROE(t *testing.T) {
+	// Case ROE-BORDER: gap = 0.4pt
+	bCurr := BottleneckDetail{
+		Code:      "ROE-BORDER",
+		Detail:    "ROE 11.6% (0.4pt from 12.0% floor)",
+		Proximity: "0.4pt ROE gap",
+	}
+	formatted := FormatGateProximityDelta(bCurr, BottleneckDetail{}, 2.5)
+	if !strings.Contains(formatted, "0.4ptF") {
+		t.Errorf("expected '0.4ptF', got %q", formatted)
+	}
+}
+
+func TestColorizeLaunchpadState_UNFORMED(t *testing.T) {
+	colored := ColorizeLaunchpadState("UNFORMED", 15)
+	if !strings.Contains(colored, "UNFORMED") {
+		t.Errorf("expected 'UNFORMED' in output, got %q", colored)
+	}
+	if strings.Contains(colored, "—") {
+		t.Errorf("did not expect em-dash '—' in output, got %q", colored)
 	}
 }

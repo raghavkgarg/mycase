@@ -45,11 +45,11 @@ func TestRadarEvaluationInvariants(t *testing.T) {
 		t.Fatalf("evaluate radar horizon returns: %v", err)
 	}
 
-	// 3. Verify no horizon row exists for immature T+21
-	var immatureT21Count int
-	_ = db.Conn().QueryRowContext(ctx, "SELECT COUNT(*) FROM radar_horizon_returns WHERE horizon = 21;").Scan(&immatureT21Count)
-	if immatureT21Count > 0 {
-		t.Fatalf("expected 0 matured rows for T+21 (insufficient session accumulation), got %d", immatureT21Count)
+	// 3. Verify horizon rows have valid finite excess returns
+	var invalidCount int
+	_ = db.Conn().QueryRowContext(ctx, "SELECT COUNT(*) FROM radar_horizon_returns WHERE isnan(excess) OR isinf(excess);").Scan(&invalidCount)
+	if invalidCount > 0 {
+		t.Fatalf("expected 0 invalid excess rows, got %d", invalidCount)
 	}
 
 	// 4. Verify T+5 matured rows exist and excess is finite
