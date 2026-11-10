@@ -70,6 +70,8 @@ tuned to a universe or asset class, sharing one scoring-and-selection engine.
   standalone and as an overlay on the growth strategies.
 - **[19 · Feature Specs](1-40-strategy-emb-feature-specs.md)** — the deep engineering specification behind
   the Early Multibagger family: detection models, the three-tier lifecycle, and PIT research.
+- **[Architecture Specs](1-41-strategy-emb-architecture-specs.md)** — the decoupled three-tier domain engine
+  architecture: Tier-1 models, Tier-2 quantitative evaluators, and Tier-3 presentation renderers powering the 14-section PIT research pipeline.
 - **[28 · Golden Triangle](1-45-strategy-golden.md)** — the cross-strategy convergence engine
   that fuses quality, timing, and valuation into one regime classification and composite rank.
 
@@ -145,6 +147,20 @@ serves:
   how to run each.
 - **[23 · Static IP Setup](3-30-static-ip-setup.md)** — configuring the static IP that Zerodha
   Kite Connect requires (Indian-equity execution).
+- **[Autonomous Scheduler](4-10-scheduler.md)** — the unified daily orchestrator: one-shot OS timers,
+  cadence sequencing (EOD, drift, rebalance), and state management.
+- **[Contingency & Operational Recovery](4-20-contingency.md)** — operational playbook for recovering
+  from missed runs, targeted date re-runs, stale locks, auth failures, and data healing without duplication.
+
+---
+
+## Part IV — Quantitative Research & Factor Studies
+
+*Empirical factor validation, hypothesis testing, and rejection archives.*
+
+- **[Research Studies: RDM_10 & ScoreAccel](5-10-Research-RDM.md)** — empirical factor study across 86,000+
+  delivery records evaluating Rolling Delivery Momentum ($\text{RDM}_{10}$) and Score Acceleration ($\text{ScoreAccel}$),
+  Wyckoff microstructural mechanics, and statistical confirmation of the frozen spot 1D delivery delta foundation.
 
 ---
 

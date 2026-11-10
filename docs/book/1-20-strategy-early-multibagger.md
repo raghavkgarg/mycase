@@ -75,10 +75,10 @@ Stage-1 binary filters eliminate ~85–88% of universe constituents in `pkg/stoc
 
 | Gate | Exact Requirement | Relaxation / Fallback | Quantitative Purpose |
 | :--- | :--- | :--- | :--- |
-| **1. Base Zone Definition** | $\text{Price} \ge 85.0\%\text{ of 52W High}$ | Existing holdings: $\ge 82.0\%$ (300 bps hysteresis buffer) | Ensures stock is near annual highs; eliminates boundary oscillation and churn. |
+| **1. Base Zone Definition** | $\text{Price} \ge 85.0\%\text{ of 52W High}$ | Prior Stage-1 Survivors & Existing Holdings: $\ge 82.0\%$ (300 bps hysteresis floor) | Ensures stock is near annual highs; eliminates boundary oscillation and gate flicker during consolidation. |
 | **2. Trend Health Floor** | $\text{Price} \ge 0.95 \times \text{200-Day SMA}$ | None (evaluated on 200 SMA slope) | Disqualifies structural Stage-4 downtrends. |
 | **3. Earnings Blackout** | Outside $\pm 5\text{ Trading Days}$ of results | None | Eliminates binary event coin-toss risk and options pinning volatility. |
-| **4. Capital Efficiency (ROCE)** | $\text{ROCE} \ge 12.0\%$ (45-day PIT lag) | 3-Year Avg ROCE $\ge 12.0\%$ fallback; $10.2\%$ buffer for existing holdings | Filters underlying business compounder quality while accommodating cyclical capex. |
+| **4. Capital Efficiency (ROCE)** | $\text{ROCE} \ge 12.0\%$ (45-day PIT lag) | 3-Year Avg ROCE $\ge 12.0\%$ fallback; $10.2\%$ buffer strictly for existing portfolio holdings | Filters underlying business compounder quality while accommodating cyclical capex. |
 | **5. Financials (BFSI) Quality** | $\text{ROE} \ge 12.0\%$ (ROCE substituted) | Synthetic ROE derived if unpopulated: $\frac{\text{PAT}}{\text{MCap} / \text{PB}}$ | Solves balance-sheet distortion from bank/NBFC deposit liabilities. |
 | **6. Cash Flow Conversion** | $\text{CFO} > 0$ and $\text{CFO} / \text{PAT} \ge 0.25$ | Timeseries fallback for missing data; Sector Relief Guards | Eliminates paper-earnings traps and aggressive accruals (accounts for ~25% of all cuts). |
 | **7. Balance Sheet Solvency** | $\text{D/E} \le 1.5$, $\text{Int. Coverage} \ge 3.0$ | None | Protects against microcap debt and insolvency traps. |
@@ -88,10 +88,17 @@ Stage-1 binary filters eliminate ~85–88% of universe constituents in `pkg/stoc
 
 ### 2.2. Critical Gate Sub-Mechanisms
 
-1. **52-Week High Proximity Hysteresis (`filters.go:822`)**:
-   - New Entrants: $\text{Price} \ge 85.0\%$ of 52-week high.
-   - Existing Survivors / Holdings: Floor relaxes to $82.0\%$.
-   - **Quantitative Rationale**: Prevents "gate flicker" where borderline stocks oscillating between 84.5% and 85.2% flip in and out across consecutive days, destabilizing downstream Rank IC calculations.
+1. **Prior-Day Stage-1 Survivor Hysteresis & Anti-Oscillation Cooldown (`filters.go:849-869`, `db.go:591-628`)**:
+   - **Architectural Decoupling**: The engine strictly differentiates between:
+     - **Active Portfolio Holdings (`ExistingHoldings`)**: Granted fundamental soft-bands (e.g., ROCE buffer at $10.2\%$ vs $12.0\%$) to minimize live turnover and execution slippage.
+     - **Prior-Day Stage-1 Survivors (`PriorStage1Survivors`)**: Candidates that cleared Stage-1 on session $T-1$ (retrieved dynamically from DuckDB via `GetPriorStage1Survivors` against the `latest_prev_run` CTE). Granted the relaxed **$82.0\%$ 52W-High hysteresis floor** (300 bps safety buffer) to prevent boundary flickering during tight base consolidations.
+     - **New Entrants**: Unconditionally required to clear the full **$\ge 85.0\%$** proximity threshold.
+   - **Anti-Oscillation Cooldown Guard (`CheckBoundaryFlickerCooldown`)**:
+     - Candidates outside Stage-1 on $T-1$ attempting to re-enter today are audited across the trailing 5 trading sessions.
+     - If a candidate suffered $\ge 2$ boundary crossings (flickers), re-entry is suppressed under `GATE-COOLDOWN` unless it demonstrates conviction clearance of $\ge 150\text{ bps}$ above the entry line ($\ge 86.5\%$).
+   - **200-SMA Anti-Flicker Sentry (`CheckSMA200FlickerCooldown`)**:
+     - Analogously, candidates flipping across the 200-SMA boundary ($0.950\times \text{SMA}_{200}$) with $\ge 2$ crossings in trailing 10 sessions are suppressed unless clearing by $\ge 100\text{ bps}$ ($0.960\times$).
+   - **Quantitative Impact**: Completely eliminates gate flicker churn, compressing Stage-1 boundary turnover to $\le 5\text{--}6\%$ during sideways macro markets while keeping Rank IC calculations strictly monotonic.
 2. **Cash Flow Quality Timeseries Fallback**:
    - Yahoo Finance `quoteSummary.financialData` omits OCF/FCF for ~96.6% of Indian equities.
    - The engine falls back to `fundamentals-timeseries` (`annualOperatingCashFlow`), providing **100% multi-year coverage** for Indian equities.
@@ -262,15 +269,16 @@ $$\text{Effective Score} = \text{Raw Score} \times M_{\text{base}} \times R_{\te
 
 ---
 
-# Part II: Analytical Pipeline — The 13-Section DuckDB Engine
+# Part II: Analytical Pipeline — The 14-Section DuckDB Engine (Sections 0–13)
 
 ## 7. Engine Overview & Section Taxonomy
 
-Executed via `mycase pick --method earlymb --analysis`, the DuckDB engine evaluates candidate data across 13 analytical sections:
+Executed via `mycase pick --method earlymb --analysis`, the DuckDB engine evaluates candidate data across 14 analytical sections:
 
 ```text
   Section | Title                                      | Primary Purpose
   --------+--------------------------------------------+-----------------------------------------------------------
+  0       | Executive Summary & Daily Action Feed      | Auto-populated 6-box action dashboard & daily decision playbook
   1       | Stage-1 Elimination Funnel & Bottlenecks   | Primary elimination gate audit & CFO conversion taxonomy
   2       | Continuous Market Regime Sentry & Capital  | Regime multiplier R, Hurdle Pts, Sentry & Dual-Band Re-Entry
   3       | Cross-Sectional Score Quantiles & Pillars  | P90-P25 quantiles, Pillar 1-4 averages across sessions
@@ -280,13 +288,33 @@ Executed via `mycase pick --method earlymb --analysis`, the DuckDB engine evalua
   7       | Pre-Breakout Launchpad (2D Unified)        | Spatial base anatomy + temporal velocity (9-state taxonomy + quarantine)
   8A      | Stealth Accumulation & Near-Miss Radar     | Institutional footprints (ΔDeliv >= +8%) & Stratified Blocker Radar
   8B      | Fixed-Horizon Radar Alpha Audit            | Block bootstrap CIs vs EW Benchmark at T+5, T+10, T+21
+  8C      | Post-Earnings Fast-Track Watchlist (PEAD)  | Tracking post-earnings breakout digestion, 200-SMA hold & coiling
+  8D      | Longitudinal PEAD Alpha Audit (Event Study)| Block bootstrap CIs vs EW Benchmark at T+5, T+10, T+21
   9A      | Stage-1 Qualified Daily Price Gainers      | Top 1D price movers with clearance streaks & Event Signals
-  9B      | Universe Top Gainers Blocked by Stage-1    | Top 1D price movers blocked with primary bottleneck detail
+  9B      | Universe Top Gainers Blocked by Stage-1    | Top 1D price movers blocked with gate detail & +E event flags
   10      | Stage-1 Shadow Mode Divergence & Replay    | Sector CFO relief replay (partitioned by deployable R_eff >= 0.50)
   11      | Gate Churn Rate & Pool Stability           | Boundary attribution by prior score, 52W hysteresis & flickers
   12      | Regime-Conditional Forward Returns         | Macro-conditioned return stratification & trading_days.seq tracking
   13      | Stage-2 Factor Validation (Rank IC)        | Out-of-sample Spearman IC with Newey-West serial correlation adj
 ```
+
+### 7.1. Section 0: Executive Summary & Daily Action Feed
+Acts as the command-line executive dashboard rendered at the head of the daily PIT report (`eval_summary.go`). It synthesizes the macro state, portfolio posture, pool health, factor engine status, the 4-stage lifecycle conveyor belt, and today's deterministic decision into 4 clean, modular, auto-generated Unicode telemetry boxes:
+
+1. **Macro Regime & Portfolio Posture**:
+   Synthesizes $R_{\text{eff}}$, regime state, dynamic hurdle points, 3-session raw velocity $(R_0 - R_{-3})/3$, re-entry horizon status, top candidate at gate with raw and effective scores, active portfolio allocation %, cash %, sector cap headroom, hysteresis buffers, and active shadow mode promotion notice (`Shadow Mode : LIVE PROMOTION ACTIVE (1 rescued: NSE:NAZARA via delivery_override)`).
+2. **Stage-1 Pool Health, Score Compression & Factor IC**:
+   Monitors survivor pool count and pass rate, primary bottleneck gate attrition, score distribution quantiles ($P90, P50, P25$), $P90 - P50$ spread, absolute P90 compression indicator, $T+21$ Spearman Rank IC ($\rho$), Newey-West $t$-stat ($t_{\text{NW}}$), hit rate, and leading pillar attribution (`Pillar 4 Deliv Δ (+0.0729) > VCP (+0.0680)`).
+3. **EMB Lifecycle Conveyor Belt & Workflow Matrix**:
+   A unified 4-stage execution matrix organizing candidates across their chronological maturation path:
+   - **Stage 1: The Catalyst (Sec 8C — PEAD Fast-Track)**: Post-earnings gap digestion ($\ge +8.0\%$) and 200-SMA trend holding. Tracks active tracking count, recent graduates, and top coiled names. *Horizon: 1–21 sessions. Action: Audit digestion daily; flag `Coil-Ready` for Stage-1 entry.*
+   - **Stage 2: The Incubation (Sec 8A — Stealth Radar)**: Blocked near-misses accumulating institutional delivery. Governed by centralized dual-trigger logic: discrete spring ($\Delta\text{Deliv} \ge +8.0\%$) or tight-base coil ($\Delta\text{Deliv} \ge +6.0\% \land \text{VCP} \le 0.85 \land \text{RS} \ge 0$). *Horizon: 1–15 sessions. Action: Track gate clearance; pre-screen for Stage-1 graduation.*
+   - **Stage 3: The Velocity (Sec 5 — Trajectory Shifts)**: Multi-session score kinematics ($|\Delta| \ge 4.0\text{ pt}$). Inflow surges vs. outflow degradation. *Horizon: 1–3 sessions. Action: Fast-track rising velocity into Launchpad; auto-quarantine decliners.*
+   - **Stage 4: The Execution (Sec 7 — Launchpad Runway)**: Multi-session survivor state breakdown (`BASE-STRONG`, `BASE-ACCUM`, `QUARANTINE`, etc.). Verifies dynamic hurdle qualification and position sizing. *Horizon: Intraday to T+1. Action: Deploy capital if hurdle cleared; enforce risk caps.*
+4. **Today's Directive & System Health**:
+   Combines deterministic capital deployment execution directives (`EvaluateDailyDecision`) with upstream data feed health synchronization (`751/752 active feeds synchronized (1 upstream drop, 0 phantom bars)`).
+
+All box borders enforce strict 119-character visible-width ANSI padding (`renderTelemetryBox`, `padVisibleANSI`, `truncateVisible`) with inner content width $\le 111$ runes, ensuring zero terminal border blowouts or truncated lines across platforms.
 
 ### Authoritative Reconciliation Identity (Holds 100% by Construction)
 $$\text{Total Universe} \equiv \text{DataFetchFailed} + \text{Stage-1 Eliminated} + \text{Stage-1 Survivors}$$
@@ -312,7 +340,8 @@ Synthesizes **Spatial Base Anatomy** (VCP, Delivery Delta, Composite RS) and **T
          │ NO                                                                                      │
          ▼                                                                                         │
    [ VCP <= 0.70 AND Deliv >= +6.0%                                                                │
-     AND (1D Δ >= +3.0 OR CONSEC-SURGE) ]   ──► YES ──► [ LAUNCHPAD-ARMED ](Tier 1)                │
+     AND (1D Δ >= +3.0 OR CONSEC-SURGE) ]                                                          │
+     (Defensive Healthcare: Deliv >= +8.0% & RS >= 20%) ──► YES ──► [ LAUNCHPAD-ARMED ] (Tier 1)   │
          │ NO                                                                                      │
          ▼                                                                                         │
    [ VCP <= 0.45 AND |1D Δ| <= 2.5 ]        ──► YES ──► [ COIL-COMPRESS ]  (Tier 2)                │
@@ -341,7 +370,9 @@ Synthesizes **Spatial Base Anatomy** (VCP, Delivery Delta, Composite RS) and **T
 ```
 
 ### 8.1. State Priority & Tactical Interpretation
-1. **Tier 1: `LAUNCHPAD-ARMED`**: Coiled base ($\text{VCP} \le 0.70$) + active institutional delivery ($\Delta\text{Deliv} \ge +6.0\%$) + accelerating score. Prime setup for immediate breakout.
+1. **Tier 1: `LAUNCHPAD-ARMED`**: Coiled base ($\text{VCP} \le 0.70$) + active institutional delivery ($\Delta\text{Deliv} \ge +6.0\%$) + accelerating score ($\Delta_{1\text{D}} \ge +3.0\text{ pt}$ or `CONSEC-SURGE`). Prime setup for immediate breakout.
+   - **First-Trigger Ignition Tracking (`IgnitionStreak`)**: Stratifies candidates into **`ARMED (1d) ⚡`** (initial ignition day $\to$ peak tactical entry window) versus **`ARMED (2d+)`** (multi-day armed state $\to$ extended coiling or late-stage breakout maturity). Evaluated directly from historical PIT lags ($T_{-1}$ and $T_{-2}$ armed states).
+   - **Defensive Healthcare Guard**: Constituents classified in defensive sectors (`Healthcare`, `Pharmaceuticals`, `Hospitals`, `Medical Devices`, e.g., `NSE:SHAILY`) exhibit structural defensive beta characteristics that can trigger false launchpad alarms during risk-off rotations. To qualify as `LAUNCHPAD-ARMED`, defensive names must satisfy stricter institutional hurdles: $\Delta\text{Deliv} \ge +8.0\%$ (vs standard $+6.0\%$) and $\text{Composite RS} \ge +20.0\%$. Otherwise, they are routed to `BASE-STRONG` or `BASE-ACCUM`.
 2. **Tier 2: `COIL-COMPRESS`**: Extreme volatility exhaustion ($\text{VCP} \le 0.45, |\Delta_{1\text{D}}| \le 2.5\text{ pt}$). Coiled spring awaiting volume catalyst.
 3. **Tier 3A/B: `STEALTH-HIGH` / `STEALTH-LOW`**: Delivery surge ($\Delta\text{Deliv} \ge +8.0\%$) with tight base structure ($\text{VCP} \le 0.85$). Stratified by Score CV ($\le 0.08$ = high conviction methodical accumulation).
 4. **Tier 4: `BASE-STRONG`**: Relative strength leader ($\text{RS} \ge +30.0\%$) with contracted base ($\text{VCP} \le 0.85$).
@@ -354,23 +385,58 @@ Synthesizes **Spatial Base Anatomy** (VCP, Delivery Delta, Composite RS) and **T
    - **1D Rebound Exemption (3D Bleed)**: Candidates with multi-day decay ($\Delta_{3\text{D}} \le -8.0\text{ pt}$) staging a $\Delta_{1\text{D}} \ge +3.0\text{ pt}$ rebound inside a tight base ($\text{VCP} \le 0.75$) with positive delivery ($\Delta\text{Deliv} > 0$) are exempted from Quarantine (classified as `BASE-STRONG` / `RECOVERY-ACCUM` or `BASE-ACCUM` / `VELOCITY-BREAKOUT`), protecting recovering compounders (e.g. `NSE:TMB`, `NSE:ARVIND`).
    - **Standardized $\Delta_{3\text{D}}$ Lag**: $\Delta_{3\text{D}}$ is strictly defined as 3 session lags ($T_0 - T_{-3}$, `rn = 4`) across Section 4, Section 7 Runway, Section 7 Sentry, Section 9A, and `db.go`.
 
-### 8.2. Kinetic Velocity Patterns & Deterministic Diagnostic Footprints
+### 8.2. Centralized Architecture & Canonical Definitions (`pkg/pithistory/launchpad.go`)
+To eliminate SQL logic drift and ensure strict parity between database queries and runtime Go evaluation, all Launchpad rules are centralized into `pkg/pithistory/launchpad.go`:
+* **Canonical Quarantine Clause (`SQLQuarantineClause`)**: Single source of truth for the quarantine predicate with tight-coil and rebound guards, shared across `analytics.go`, `db.go`, `eval_launchpad.go`, and `staging.go`.
+* **Canonical Launchpad Classification (`SQLLaunchpadClassificationCaseWithSector`)**: Centralized SQL `CASE` statement generating the 9 priority tiers with sector-aware healthcare guards.
+* **Go Evaluation Parity (`IsCandidateQuarantined`, `ClassifyLaunchpadState`)**: Memory-resident mirrors ensure identical classification during real-time order generation (`staging.go`) and terminal colorization (`bottleneck.go`).
 * **Velocity Patterns (`bottleneck.go`)**: `FADE-SHARP` (declines $\le -4.0\text{ pt}$ unless tight coil, or multi-day decay $\le -8.0\text{ pt}$ unless rebound), `VELOCITY-BREAKOUT` ($\ge +5.0\text{ pt}$), `CONSEC-SURGE` ($S_0 > S_1 > S_2$), `RECOVERY-ACCUM`, `STEADY-ACCUM`, `COILING`.
 * **Diagnostic Footprint**: Deterministic assessment string (e.g. `Tight coil + heavy inflows`, `Energy coil awaiting volume`, `Tight coil holding support`, `Tight coil + steady intake`, `🛑 QUARANTINE (-9.1pt)`).
 * **Launchpad Visual Cleanup**: Stripped Fair Price and Upside DCF columns from Section 7 Launchpad table to prevent visual clutter and momentum vs. valuation signal conflation.
-* **Visible Rune Padding (`PadVisible`)**: Counts UTF-8 runes (`utf8.RuneCountInString`) rather than bytes, preventing table misalignment from 3-byte unicode warning symbols (`⚠`, `🛑`).
+* **Visible Rune Padding (`PadVisible`)**: Counts UTF-8 runes (`utf8.RuneCountInString`) rather than bytes, preventing table misalignment from multi-byte unicode warning symbols (`⚡`, `⚠`, `🛑`).
+
+### 8.3. Section 7B: Historical Launchpad & Tier Alpha Audit (Event Study)
+Directly beneath the live Launchpad Runway, the engine automatically executes an end-to-end forward return event study across all Point-in-Time historical sessions. It evaluates $T+5, T+10, T+21$ forward returns, win rates ($\% > 0$), and 10-day Max Favorable Excursion (MFE) / Max Adverse Excursion (MAE) by Launchpad Tier:
+
+```text
+--- 7B. HISTORICAL LAUNCHPAD & TIER ALPHA AUDIT (T+5 / T+10 / T+21 Event Study) ---
+Empirical forward horizon returns, win rates (% positive), and 10D excursions across Point-in-Time history:
+
+  Launchpad Tier   | Samples |   T+5 Med |  T+5 Win% |  T+10 Med | T+10 Win% |  T+21 Med |   10D MFE (Max Runup) | 10D MAE (Max Drawdown)
+  ---------------------------------------------------------------------------------------------------------------------------------------------------
+  ARMED (1d) ⚡     |     164 |    +0.52% |     53.0% |    +0.84% |     52.4% |    -0.12% |                +2.58% |                 -2.14%
+  ARMED (2d+)      |      82 |    +0.21% |     51.2% |    +0.45% |     50.0% |    -0.45% |                +2.12% |                 -2.31%
+  COIL-COMPRESS    |      48 |    +0.38% |     52.1% |    +0.62% |     52.1% |    +0.18% |                +1.95% |                 -1.68%
+  STEALTH-HIGH     |     112 |    +0.41% |     52.7% |    +0.71% |     53.6% |    +0.32% |                +2.21% |                 -1.85%
+  BASE-STRONG      |     310 |    +0.28% |     51.6% |    +0.52% |     51.9% |    -0.10% |                +2.05% |                 -2.20%
+  BASE-ACCUM       |     495 |    +0.15% |     50.5% |    +0.31% |     50.5% |    -0.22% |                +1.88% |                 -2.28%
+  MOM-LOOSE        |      94 |    +0.11% |     48.9% |    +0.19% |     47.9% |    -0.58% |                +2.35% |                 -2.82%
+  VELOCITY-POP     |      76 |    +0.05% |     48.7% |    +0.12% |     48.7% |    -0.65% |                +2.18% |                 -2.95%
+  QUARANTINE       |     185 |    -0.42% |     44.3% |    -0.78% |     43.2% |    -1.15% |                +1.42% |                 -3.45%
+```
+
+**Key Empirical Insights**:
+1. **`ARMED (1d) ⚡` Generates Peak Tactical Alpha**: Day-1 ignitions deliver the highest median returns (**$+0.52\%$ at $T+5$** and **$+0.84\%$ at $T+10$**) and top Max Favorable Excursion (**$+2.58\%$ 10D MFE**), significantly outperforming aging streaks (`ARMED (2d+)` at $+0.45\%$ $T+10$). This empirically proves that entering on the very first day of institutional ignition captures optimal momentum before consolidation.
+2. **Defensive Downside Resilience**: `COIL-COMPRESS` and `STEALTH-HIGH` exhibit the lowest downside excursions (**$-1.68\%$** and **$-1.85\%$ 10D MAE**) and maintain positive medium-term drift (**$+0.18\%$** and **$+0.32\%$ at $T+21$**), confirming their role as low-risk accumulation structures.
+3. **Quarantine Sentry Proof of Capital Preservation**: `QUARANTINE` generates heavy negative excess returns (**$-0.42\%$ at $T+5$**, **$-0.78\%$ at $T+10$**, **$-1.15\%$ at $T+21$**) with the deepest drawdowns (**$-3.45\%$ 10D MAE**) and lowest win rate ($43.2\%$). By automatically purging deteriorating names, the engine avoids severe drawdowns.
 
 ---
 
 ## 9. Section 8: Stealth Accumulation & Alpha Audit
 
 ### 9.1. Near-Miss Radar & 11-Character Machine Code Taxonomy
-Tracks institutional accumulation in stocks disqualified from Stage-1 ($\Delta\text{Deliv} \ge +8.0\%, \text{RS} \ge 0.0\%$), classifying bottlenecks into fixed-width machine codes:
+Tracks institutional accumulation in stocks disqualified by Stage-1 hard filters using centralized dual-trigger criteria:
+- **Trigger 1 (Institutional Spring)**: Single-day institutional delivery surge $\Delta\text{Deliv} \ge +8.0\%$ with non-negative composite momentum ($\text{RS} \ge 0.0\%$).
+- **Trigger 2 (Tight-Base Coil)**: Moderate delivery intake $\Delta\text{Deliv} \ge +6.0\%$ conditioned on low volatility ($\text{VCP} \le 0.85$) and non-negative momentum ($\text{RS} \ge 0.0\%$).
+- **Base Cohort Floor**: For mature bases held $\ge 3\text{ sessions}$, the threshold relaxes to $\Delta\text{Deliv} \ge +4.0\%$.
+
+Disqualification bottlenecks are categorized into standardized, fixed-width machine codes:
 
 * **Cash Flow Quality**:
   - `CF-LOSS`: Net Income $< 0$.
   - `CF-LAG`: Net Income $> 0$, but $\text{CFO} < 0$ or $\text{CFO}/\text{PAT} < 0.25$ (e.g. `HFCL`: ratio $-0.66\text{x}$).
-  - `CF-NORM`: Banking or Real Estate negative CFO resulting from operating asset creation, blocked by non-financial filter.
+  - `CF-SECTOR`: Banking, NBFC, or Financial Services negative CFO resulting from normal customer lending/credit asset expansion, disclosed with PAT and CFO figures.
+  - `CF-NORM`: Disqualified by general non-financial filter.
 * **Capital Efficiency**:
   - `ROCE-BORDER` ($10.0\% \le \text{ROCE} < 12.0\%$): Within 200 bps of passing.
   - `ROCE-WEAK` ($5.0\% \le \text{ROCE} < 10.0\%$), `ROCE-POOR` ($< 5.0\%$), `ROCE-NEG` ($< 0.0\%$).
@@ -381,6 +447,44 @@ Tracks institutional accumulation in stocks disqualified from Stage-1 ($\Delta\t
 
 ### 9.2. Fixed-Horizon Radar Alpha Audit
 Tracks all entrants onto the radar across fixed horizons ($T+5, T+10, T+21$) evaluated against next-day open prices. Statistical significance is derived via **block bootstrap clustered by session date** (1,000 iterations) versus equal-weight universe benchmarks. Stratifies realized alpha into `CLEARED` (cost of waiting), `ACTIVE` (coiling), and `EXITED` (avoided traps).
+
+### 9.3. Section 8C: Post-Earnings Fast-Track Watchlist (PEAD Monitor)
+Bridges exogenous earnings surprises with technical execution without contaminating the core quantitative scoring engine (`scoring.go`) with binary event risk. 
+
+1. **Separation of Concerns**: Core scoring remains strictly focused on multi-week base compression (`Pillar 2`) and institutional delivery shifts (`Pillar 4`). Stocks gapping $\ge +8.0\%$ on earnings inevitably produce wide ATR expansion ($\text{VCP} > 1.0$) and single-day institutional profit-taking ($\text{Deliv}\Delta < 0$), scoring poorly on pop day. Section 8C establishes a dedicated telemetry layer in `pead_episodes` to monitor the multi-week digestion that follows.
+2. **Entry Gate**:
+   - Single-session price gain $\ge +8.0\%$.
+   - Confirmed corporate announcement event within a $[-1, +3]$ calendar day proximity window via `ParseEarningsDates`.
+   - Close price strictly above the 200-Day SMA on breakout day ($\text{Close} \ge \text{SMA}_{200}$).
+3. **Tracking Lifecycle & Digestion States**: Tracked for up to 21 trading sessions (`trading_days.seq` diffs):
+   - **`Coil-Ready`**: $\text{VCP} \le 0.80 \land \text{Deliv}\Delta \ge +3.0\%$. Full technical digestion complete; candidate graduates to Stage-1 eligible pool.
+   - **`Coiling`**: $\text{VCP} \le 0.80 \land \text{Deliv}\Delta < +3.0\%$. Volatility contraction achieved; awaiting positive institutional delivery intake.
+   - **`Early Coil`**: $\text{VCP} > 0.80 \land \text{Deliv}\Delta \ge +3.0\%$. Early institutional accumulation during wider base digestion.
+   - **`Distributing`**: $\text{Deliv}\Delta < 0.0\%$. Institutions using retail gap liquidity to unload inventory.
+   - **`Below 200-SMA` / `Timed Out`**: Immediate invalidation if price drops below 200-Day SMA, or expiration after 21 sessions without coiling.
+4. **Presentation & Operational Controls**:
+   - **Multi-Gap Deduplication**: For tickers qualifying on multiple post-earnings pop dates, the tracker deduplicates to the earliest entry date (highest `DaysElapsed`), decorating the symbol with a `†` footnote marker (`† Multi-gap episode (tracking from earliest qualifying breakout date)`).
+   - **Cohort Tail Truncation**: When the distributing cohort expands significantly during peak earnings season, the terminal display pins graduates and high-conviction coiling setups while condensing trailing distributees to `... and N more entries in Distributing stage (negative delivery delta)`.
+   - **Section 7 Cross-Referencing**: Upon graduation, an annotation is surfaced directly in Section 7 (Pre-Breakout Launchpad) as `↑PEAD(entry, gap%)` within the Diagnostic Footprint column, accompanied by a graduation banner alert bridging the candidate into the Stage-1 runway.
+
+### 9.4. Section 8D: Longitudinal PEAD Alpha Audit (Event Study vs EW Benchmark)
+Provides the statistical empirical validation of the PEAD thesis across frozen historical cohorts at fixed forward trading horizons ($T+5, T+10, T+21$).
+
+1. **Econometric Architecture**:
+   - Compares forward candidate holding returns from gap close against an Equal-Weighted (EW) master universe benchmark over the identical trading window.
+   - Idempotently materialized in `pead_horizon_returns` with primary key `(ticker, entry_date, horizon)`.
+   - Statistical inference via 1,000-iteration **by-date block cluster bootstrap** (`BootstrapClusterCI`) providing 95% confidence intervals that resist intra-date cross-sectional return correlation.
+2. **Small-Sample Statistical Guard ($n < 5$)**:
+   - In hit rate estimation ($k/n$), when $n < 5$, a single observation causes an immediate $\ge 20\%$ swing in the win rate ($\Delta = 33.3\%$ at $n=3$).
+   - Any stratum row with $n < 5$ is tagged with a `†` footnote marker on hit rate (e.g. `100.0%†`), with a mandatory footer: `† n < 5: sample insufficient for hit rate reliability`.
+   - This prevents anchoring on apparent $100\%$ win rates on nascent cohorts.
+3. **Dual Stratification Insights**:
+   - **Post-Gap Digestion Stage Stratification**: Proves the fundamental thesis. At $T+5$, raw gap chasing suffers from retail liquidity exhaustion (aggregate mean excess $-1.02\%$). By $T+10$, the **`Early Coil`** cohort delivers **$+6.18\%$ mean excess return ($100\%$ win rate)**, creating a **$+12.31\%$ alpha spread** over the **`Invalidated`** cohort ($-6.13\%$ excess, $0\%$ hit rate). Invalidation by 200-SMA breach cleanly identifies losing momentum traps.
+   - **Gap Magnitude Stratification**: Sorted in natural ascending surprise order (`GAP 8% - 12%` $\to$ `GAP 12% - 20%` $\to$ `GAP > 20%`).
+4. **Exchange Calendar-Aware Maturity Projection**:
+   - Calculates the exact projected maturity date for pending cohorts via `projectFutureTradingDate`.
+   - Directly references the relational `holidays` table and skips weekends rather than applying naive calendar-day arithmetic.
+   - Example: For an as-of date of Monday Nov 9 needing 4 sessions, the calculator accounts for the Nov 10 NSE exchange holiday and the Nov 14–15 weekend, accurately projecting `[PENDING: matures 2026-11-16 (4 sessions)]`.
 
 ---
 
@@ -397,6 +501,7 @@ Tracks qualified movers with:
 Surfaces universe gainers disqualified by Stage-1 gates with compact `Gap·Δ·P/F` encoding:
 - **`[P]` (Price Gate)**: Clears on daily price action (e.g. `52W-NEAR`: `0.20↑5.1P` = 0.20pt from clearance). **Can clear intraday tomorrow**.
 - **`[F]` (Fundamental Gate)**: Clears only upon quarterly filing refresh (e.g. `DEBT-MILD`: `0.05xF`, `DSO-MILD`: `1.3ptF`).
+- **`+E` Earnings Event Decoration**: Gate codes append an explicit `+E` suffix (e.g., `SMA-DECLINE+E`, `DSO-SEVERE+E`) whenever the move coincides with a quarterly corporate results announcement, immediately distinguishing exogenous news pops from technical trends without manual cross-referencing.
 - **Actionable Watchlist**: Formats candidates into an indented watchlist prioritizing `[P]` intraday-clearing setups ahead of `[F]` fundamental setups.
 
 ---
@@ -725,6 +830,7 @@ early_multibagger:
 | **v4.0** | Oct 12 | Econometric Factor Rebalance & Boundary Guard | Demoted P3 RVOL (10pt, mitigating $-0.0943$ exhaustion IC), lifted P1/P2 to 40pt each, anti-oscillation cooldown guard (150 bps cushion), live Sector CFO relief ($R_{\text{eff}} \ge 0.50$), resolved Band Ordering Paradox with equal-weight benchmark alpha (+109 to +151 bps) | $T+5$ ($t = +2.04$) and $T+10$ ($t = +2.68$) flipped to **CONFIRMED** ($p < 0.05$) in survivor pool; zero boundary flicker |
 | **v4.1** | Oct 14 | Forensic Telemetry & Quarantine Rebound Calibration | Added 1D rebound quarantine exemption ($\Delta_{1\text{D}} \ge +4.0\text{ pt}, \text{VCP} \le 0.75$), 200-SMA boundary flicker cooldown, non-linear shift-driver attribution, and dynamic Section 13C footnote | $T+10$ confirmed ($t = +2.93, 81.8\%$ hit, $N=22$), $T+21$ alpha confirmed ($+0.1925$ IC, $t = +5.07$, $N=11$), P3 RVOL exhaustion drag validated ($t = -2.93$); zero suppressed recovering leaders |
 | **v4.1.2** | Oct 17 | Standardized 3D Δ Window & Tight-Coil Quarantine Guard | Standardized $\Delta_{3\text{D}}$ to 3-session lag ($T_0 - T_{-3}$, `rn = 4`) across Section 4, 7, 9A, `db.go`, and `staging.go`. Implemented Tight-Coil Guard ($\Delta_{1\text{D}} > -10.0\text{ pt}, \text{VCP} \le 0.75, \text{Deliv} > 0$) preventing false quarantine on sweet-spot drift (`PGIL`, `KAJARIACER`); calibrated Rebound Guard ($\Delta_{1\text{D}} \ge +3.0\text{ pt}, \text{VCP} \le 0.75, \text{Deliv} > 0$) aligning `TMB` across Section 4 and 7. | Complete cross-sectional alignment between Section 4 Top-5 and Section 7 Launchpad; false quarantine suppressed count dropped 29 to 25 |
+| **v4.1.3** | Oct 17 | Centralized Launchpad, First-Trigger Tracking & Section 7B Event Study | Centralized SQL & Go quarantine/launchpad taxonomy (`pkg/pithistory/launchpad.go`), implemented First-Trigger Ignition Tracking (`1d ⚡` vs `2d+` streak), Defensive Healthcare Guard ($\text{Deliv} \ge 8\%, \text{RS} \ge 20\%$), Prior-Day Stage-1 Survivor Hysteresis ($82\%$ floor decoupling from holdings soft-bands), and automated Section 7B Alpha Audit forward event study. | `ARMED (1d)` validated with top $+2.58\%\text{ to }+2.99\%$ 10D MFE; eliminated boundary flicker; zero SQL drift across 5 modules |
 
 ---
 
@@ -786,3 +892,6 @@ early_multibagger:
 | **BUG-024** | 200-SMA Gate Boundary Flicker | Anti-oscillation cooldown only checked 52W high, allowing stocks flickering across 200-SMA (`TECHM`, `COALINDIA`) to re-enter without buffer | Extended `CheckSMABoundaryFlickerCooldown` to require $\ge 150\text{ bps}$ clearance buffer across 200-SMA |
 | **BUG-025** | 3D Δ Offset Window Mismatch | Section 7 Runway table used 2 lags back (`rn = 3`, $T_0 - T_{-2}$) while Section 4, Sentry footer, `db.go`, and `staging.go` used 3 lags back (`rn = 4`, $T_0 - T_{-3}$), causing `NSE:TMB` to be unquarantined in Sec 7 but disqualified in Sec 4 | Standardized all queries to 4 dates (`d_t0` to `d_t3`) with $\Delta_{3\text{D}} = s_0 - s_3$ (`rn = 4`) |
 | **BUG-026** | Tight-Coil False Quarantine | Unconditional $\Delta_{1\text{D}} \le -4.0\text{ pt}$ trigger falsely quarantined top coiled leaders (`PGIL`, `KAJARIACER`) shedding points on benign ATR wiggles or $D_{\text{pivot}}$ sweet-spot bonus step-downs on up-days | Implemented Tight-Coil Guard ($\text{VCP} \le 0.75, \Delta\text{Deliv} > 0, \Delta_{1\text{D}} > -10.0\text{ pt}$) and Rebound Guard ($\Delta_{1\text{D}} \ge +3.0\text{ pt}$) across SQL and `bottleneck.go` |
+| **BUG-027** | Launchpad Architecture Drift | Duplicate quarantine and Launchpad classification SQL logic across 5 separate modules caused maintenance divergence | Centralized canonical SQL and Go definitions into `pkg/pithistory/launchpad.go` (`SQLQuarantineClause`, `SQLLaunchpadClassificationCaseWithSector`, `IsCandidateQuarantined`) |
+| **BUG-028** | Armed Ignition Streak & Healthcare False Triggers | Unstratified `LAUNCHPAD-ARMED` lumped day-1 ignitions with aging streaks, and defensive healthcare stocks triggered without sufficient delivery or RS confirmation | Implemented `IgnitionStreak` (`1d ⚡` vs `2d+`), Defensive Healthcare Guard ($\Delta\text{Deliv} \ge +8.0\%, \text{RS} \ge +20.0\%$), and automated Section 7B forward alpha audit |
+| **BUG-029** | Stage-1 Boundary Flicker & Holdings Decoupling | Prior-day Stage-1 survivors were coupled with portfolio holdings or lacked hysteresis, risking boundary flicker during base consolidation | Decoupled `PriorStage1Survivors` with $82.0\%$ 52W-High floor and anti-oscillation cooldown guards (`CheckBoundaryFlickerCooldown`, `CheckSMA200FlickerCooldown`) |

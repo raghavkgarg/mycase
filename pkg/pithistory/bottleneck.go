@@ -600,28 +600,43 @@ func computeROCEFromJSON(rawJSON string) (float64, bool) {
 
 // ColorizeGateCode formats the code with ANSI terminal colors based on severity
 func ColorizeGateCode(code string, width int) string {
-	padded := fmt.Sprintf("%-*s", width, code)
+	cleanCode := strings.TrimSuffix(code, "+E")
+	hasE := cleanCode != code
+
+	padWidth := width
+	if hasE {
+		padWidth = width - 2
+		if padWidth < len(cleanCode) {
+			padWidth = len(cleanCode)
+		}
+	}
+
+	padded := fmt.Sprintf("%-*s", padWidth, cleanCode)
+	if hasE {
+		padded += "+E"
+	}
+
 	var color string
 	switch {
-	case code == "CLEARED":
+	case cleanCode == "CLEARED":
 		color = "\033[1;32m" // Bold Green
-	case strings.HasSuffix(code, "-LOSS") || strings.HasSuffix(code, "-CRITICAL") || strings.HasSuffix(code, "-CRIT") ||
-		strings.HasSuffix(code, "-POOR") || strings.HasSuffix(code, "-NEG") || strings.HasSuffix(code, "-NEGATIVE") ||
-		strings.HasSuffix(code, "-BREAK") || strings.HasSuffix(code, "-BREAKDOWN") || strings.HasSuffix(code, "-HIGH") ||
-		strings.HasSuffix(code, "-DEEP"):
+	case strings.HasSuffix(cleanCode, "-LOSS") || strings.HasSuffix(cleanCode, "-CRITICAL") || strings.HasSuffix(cleanCode, "-CRIT") ||
+		strings.HasSuffix(cleanCode, "-POOR") || strings.HasSuffix(cleanCode, "-NEG") || strings.HasSuffix(cleanCode, "-NEGATIVE") ||
+		strings.HasSuffix(cleanCode, "-BREAK") || strings.HasSuffix(cleanCode, "-BREAKDOWN") || strings.HasSuffix(cleanCode, "-HIGH") ||
+		strings.HasSuffix(cleanCode, "-DEEP"):
 		color = "\033[1;31m" // Bold Red
-	case strings.HasSuffix(code, "-LAG") || strings.HasSuffix(code, "-SEVERE") || strings.HasSuffix(code, "-WEAK") ||
-		strings.HasSuffix(code, "-DECLINE") || strings.HasSuffix(code, "-BASE") || (strings.HasSuffix(code, "-MILD") && strings.HasPrefix(code, "DEBT")):
+	case strings.HasSuffix(cleanCode, "-LAG") || strings.HasSuffix(cleanCode, "-SEVERE") || strings.HasSuffix(cleanCode, "-WEAK") ||
+		strings.HasSuffix(cleanCode, "-DECLINE") || strings.HasSuffix(cleanCode, "-BASE") || (strings.HasSuffix(cleanCode, "-MILD") && strings.HasPrefix(cleanCode, "DEBT")):
 		color = "\033[1;33m" // Bold Yellow
-	case strings.HasSuffix(code, "-NORM") || strings.HasSuffix(code, "-BORDER") || strings.HasSuffix(code, "-NEAR") ||
-		strings.HasSuffix(code, "-MILD"):
+	case strings.HasSuffix(cleanCode, "-NORM") || strings.HasSuffix(cleanCode, "-BORDER") || strings.HasSuffix(cleanCode, "-NEAR") ||
+		strings.HasSuffix(cleanCode, "-MILD"):
 		color = "\033[1;32m" // Bold Green
-	case strings.HasSuffix(code, "-NODATA") || strings.HasSuffix(code, "-OOB"):
+	case strings.HasSuffix(cleanCode, "-NODATA") || strings.HasSuffix(cleanCode, "-OOB"):
 		color = "\033[0;90m" // Dark Gray
 	default:
 		color = "\033[0m"
 	}
-	if color == "\033[0m" {
+	if color == "\033[0m" || color == "" {
 		return padded
 	}
 	return color + padded + "\033[0m"
@@ -882,11 +897,13 @@ func ColorizeLaunchpadState(state string, width int) string {
 	padded := PadVisible(text, width)
 	var color string
 	switch state {
-	case "LAUNCHPAD-ARMED", "LP-ARMED":
+	case "LAUNCHPAD-ARMED", "LP-ARMED", "ARMED (1d)", "ARMED (2d+)", "ARMED-ACTIVE", "ARMED-ACTIVE 🟢":
 		color = "\033[1;32m" // Bold Green (highest conviction)
+	case "ARMED-GUARDED", "ARMED-GUARDED 🟡":
+		color = "\033[1;33m" // Bold Yellow (guarded under macro cash preservation)
 	case "COIL-COMPRESS":
 		color = "\033[1;36m" // Bold Cyan (extreme compression)
-	case "STEALTH-HIGH", "STEALTH-BUILD":
+	case "STEALTH", "STEALTH-HIGH", "STEALTH-BUILD":
 		color = "\033[1;32m" // Bold Green (tight, high-conviction absorption)
 	case "STEALTH-LOW":
 		color = "\033[0;32m" // Normal Green (noisier absorption)
@@ -939,11 +956,13 @@ func ColorizeUpside(upsidePtr *float64, width int) string {
 // FormatDiagnosticFootprint derives a concise, plain-English qualitative take
 func FormatDiagnosticFootprint(state, pattern string, vcp, deliv, compRS, scoreCV float64, isDecliner bool, delta1D, delta3D *float64) string {
 	// 1. Confirmed score decliners / sharp breakdowns (Quarantined)
-	if isDecliner || pattern == "FADE-SHARP" {
+	if state == StateQuarantine || isDecliner || pattern == "FADE-SHARP" || IsCandidateQuarantined(delta1D, delta3D, vcp, deliv) {
 		if delta1D != nil && *delta1D <= -4.0 {
 			return fmt.Sprintf("🛑 QUARANTINE (%+.1fpt)", *delta1D)
 		} else if delta3D != nil && *delta3D <= -8.0 {
 			return fmt.Sprintf("🛑 QUARANTINE (3D %+.1fpt)", *delta3D)
+		} else if deliv <= -0.08 {
+			return fmt.Sprintf("🛑 QUARANTINE (Deliv %+.1f%%)", deliv*100)
 		}
 		return "🛑 QUARANTINE: Score drop"
 	}

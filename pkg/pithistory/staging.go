@@ -357,15 +357,7 @@ ORDER BY raw_score DESC;
 			&d3Ptr,
 		); err == nil {
 			// Automated FADE-SHARP & Distribution Quarantine Rule (v4.1.2 Canonical):
-			// 1. 1D score drop <= -4.0pt (unless Tight-Coil Guard holds: VCP <= 0.75, Deliv > 0, drop > -10.0pt)
-			// 2. 3D score bleed <= -8.0pt (unless Rebound Guard holds: 1D >= +3.0pt, VCP <= 0.75, Deliv > 0)
-			// 3. Heavy delivery outflow <= -8.0%
-			isTightCoil := d1Ptr != nil && *d1Ptr > -10.0 && cand.VCPRatio <= 0.75 && cand.DeliveryDelta > 0
-			isRebound := d1Ptr != nil && *d1Ptr >= 3.0 && cand.VCPRatio <= 0.75 && cand.DeliveryDelta > 0
-			isQuarantined := (d1Ptr != nil && *d1Ptr <= -4.0 && !isTightCoil) ||
-				(d3Ptr != nil && *d3Ptr <= -8.0 && !isRebound) ||
-				cand.DeliveryDelta <= -0.08
-			if isQuarantined {
+			if IsCandidateQuarantined(d1Ptr, d3Ptr, cand.VCPRatio, cand.DeliveryDelta) {
 				continue
 			}
 			cand.SetupQuality = CalculateSetupQuality(cand.CompositeRS, cand.VCPRatio)

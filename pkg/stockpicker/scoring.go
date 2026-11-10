@@ -1467,7 +1467,13 @@ func ScoreEarlyMultibagger(
 		p3b := NormScore(decayedPPScore, PocketPivotBounds, wVol*0.5, false)
 		p3 := p3a + p3b
 
-		// Pillar 4: Institutional Accumulation Delta (Recent 5D vs Disjoint 20D Baseline)
+		// Pillar 4: Pure spot 1D delivery delta only.
+		// RDM_10 (10-session rolling delivery) was empirically tested 2026-11-10
+		// and showed IC = -0.0626 (t=-1.61) within Stage-1 survivors and
+		// IC = -0.0307 (t=-2.11) in near-miss cohort — statistically significant
+		// negative drag. ScoreAccel also shelved same date (IC=-0.0571, t=-6.15).
+		// Do not reintroduce without a regime-stratified retest.
+		// Reference: docs/book/5-10-Research-RDM.md
 		delivDelta, _, _, _ := yfinance.GetDeliveryDelta(f.DeliveryHistory, settledDate, 0)
 		p4 := NormScore(delivDelta, DeliveryDeltaBounds, wDeliv, false)
 

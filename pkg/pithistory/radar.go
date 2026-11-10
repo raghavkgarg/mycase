@@ -42,7 +42,7 @@ func (p *DB) SyncRadarEpisodes(ctx context.Context, indexName, method string) (i
 	indexName = NormalizeIndexName(indexName)
 
 	// Fetch all radar appearances in chronological order
-	query := `
+	query := fmt.Sprintf(`
 SELECT 
     s.as_of_date::VARCHAR,
     s.ticker,
@@ -53,11 +53,11 @@ FROM pit_candidate_scores s
 JOIN trading_days t ON s.as_of_date = t.d
 WHERE s.index_name = ? AND s.method = ?
   AND s.passed_stage1 = false
-  AND s.delivery_delta >= 0.08
+  AND (s.delivery_delta >= %.2f OR (s.delivery_delta >= %.2f AND s.vcp_ratio <= %.2f))
   AND s.composite_rs >= 0.0
   AND (s.data_fetch_failed = false OR s.data_fetch_failed IS NULL)
 ORDER BY s.ticker, t.seq;
-`
+`, RadarDelivCoilThreshold, RadarDelivBaseThreshold, RadarVCPThreshold)
 	rows, err := p.db.QueryContext(ctx, query, indexName, method)
 	if err != nil {
 		return 0, fmt.Errorf("query radar appearances: %w", err)
@@ -389,153 +389,4 @@ func BootstrapClusterCI(excess []float64, dates []string, iterations int, seed i
 	}
 
 	return sampleMeans[idxLower], sampleMeans[idxUpper]
-}
-
-// PrintRadarPerformanceAudit renders the fixed-horizon radar audit with bootstrap CIs and small-n guards.
-func (p *DB) PrintRadarPerformanceAudit(ctx context.Context, indexName, method string) error {
-	indexName = NormalizeIndexName(indexName)
-	_, _ = p.SyncRadarEpisodes(ctx, indexName, method)
-	_, _ = p.EvaluateRadarHorizonReturns(ctx, indexName, method)
-
-	fmt.Printf("\n--- 8B. FIXED-HORIZON RADAR ALPHA AUDIT (Frozen Cohorts vs Equal-Weight Benchmark) ---\n")
-	fmt.Println("Tracking all radar entrants at fixed horizons (T+5, T+10, T+21) from next-day open:")
-
-	horizons := []int{5, 10, 21}
-	fmt.Printf("  %-7s | %-12s | %-7s | %-11s | %-8s | %-7s | %-24s | %s\n",
-		"Horizon", "Matured (n)", "Dates", "Mean Excess", "Median", "Hit %", "95% CI (by-date bootstrap)", "Status")
-	fmt.Println("  -----------------------------------------------------------------------------------------------------------------")
-
-	for _, h := range horizons {
-		q := `
-SELECT 
-    r.excess,
-    e.first_seen_date::VARCHAR
-FROM radar_horizon_returns r
-JOIN radar_episodes e ON r.episode_id = e.episode_id
-WHERE e.index_name = ? AND e.method = ? AND r.horizon = ?;
-`
-		rows, err := p.db.QueryContext(ctx, q, indexName, method, h)
-		if err != nil {
-			continue
-		}
-
-		var excesses []float64
-		var dates []string
-		for rows.Next() {
-			var ex float64
-			var d string
-			if err := rows.Scan(&ex, &d); err == nil {
-				excesses = append(excesses, ex)
-				dates = append(dates, d)
-			}
-		}
-		rows.Close()
-
-		dateSet := make(map[string]bool)
-		for _, d := range dates {
-			dateSet[d] = true
-		}
-		nDates := len(dateSet)
-		nEpisodes := len(excesses)
-
-		hdr := fmt.Sprintf("T+%d", h)
-		if nEpisodes == 0 {
-			// Find earliest date that will mature
-			var earliestDate string
-			_ = p.db.QueryRowContext(ctx, `
-SELECT d::VARCHAR FROM trading_days 
-WHERE seq = (SELECT MIN(t.seq) FROM radar_episodes e JOIN trading_days t ON e.first_seen_date = t.d) + ?;
-`, h).Scan(&earliestDate)
-			if earliestDate == "" {
-				earliestDate = "Pending session accumulation"
-			}
-			fmt.Printf("  %-7s | %12d | %7d | %11s | %8s | %7s | %-24s | [PENDING: matures %s]\n",
-				hdr, 0, 0, "-", "-", "-", "-", earliestDate)
-			continue
-		}
-
-		meanExcess := 0.0
-		wins := 0
-		for _, ex := range excesses {
-			meanExcess += ex
-			if ex > 0 {
-				wins++
-			}
-		}
-		meanExcess /= float64(nEpisodes)
-		hitRate := (float64(wins) / float64(nEpisodes)) * 100.0
-
-		// Median
-		sortedExcess := make([]float64, len(excesses))
-		copy(sortedExcess, excesses)
-		sort.Float64s(sortedExcess)
-		medianExcess := sortedExcess[len(sortedExcess)/2]
-
-		lowerCI, upperCI := BootstrapClusterCI(excesses, dates, 1000, 42)
-		ciStr := fmt.Sprintf("[%+.1f%%, %+.1f%%]", lowerCI*100.0, upperCI*100.0)
-
-		statusStr := "🟢 MATURED"
-		if nEpisodes < 30 || nDates < 10 {
-			statusStr = fmt.Sprintf("⚠️ n=%d [INSUFFICIENT SAMPLE]", nEpisodes)
-		}
-
-		fmt.Printf("  %-7s | %12d | %7d | %+10.2f%% | %+7.2f%% | %6.1f%% | %-24s | %s\n",
-			hdr, nEpisodes, nDates, meanExcess*100.0, medianExcess*100.0, hitRate, ciStr, statusStr)
-	}
-
-	// Stratification by entry blocker for matured horizons
-	p.printRadarStratification(ctx, indexName, method)
-	return nil
-}
-
-func (p *DB) printRadarStratification(ctx context.Context, indexName, method string) {
-	q := `
-SELECT 
-    r.horizon,
-    CASE
-        WHEN e.blocker_at_entry LIKE '%52-Week High%' THEN '52W-HIGH'
-        WHEN e.blocker_at_entry LIKE '%Base duration%' THEN 'BASE-SHORT'
-        WHEN e.blocker_at_entry LIKE '%DSO%' THEN 'DSO-SPIKE'
-        WHEN e.blocker_at_entry LIKE '%200-Day SMA%' THEN 'SMA200-SUB'
-        WHEN e.blocker_at_entry LIKE '%promoter%' THEN 'PROMOTER-LOW'
-        WHEN e.blocker_at_entry LIKE '%Cash Flow%' OR e.blocker_at_entry LIKE '%CFO%' THEN 'CF-QUALITY'
-        WHEN e.blocker_at_entry LIKE '%ROCE%' OR e.blocker_at_entry LIKE '%Capital Efficiency%' THEN 'ROCE-WEAK'
-        WHEN e.blocker_at_entry LIKE '%Debt/Equity%' THEN 'DE-HIGH'
-        ELSE 'OTHER'
-    END AS entry_gate,
-    COUNT(*) AS n,
-    ROUND(AVG(r.excess) * 100.0, 2) AS mean_excess,
-    ROUND(MEDIAN(r.excess) * 100.0, 2) AS median_excess,
-    ROUND(COUNT(CASE WHEN r.excess > 0 THEN 1 END) * 100.0 / COUNT(*), 1) AS hit_rate
-FROM radar_horizon_returns r
-JOIN radar_episodes e ON r.episode_id = e.episode_id
-WHERE e.index_name = ? AND e.method = ?
-GROUP BY r.horizon, entry_gate
-ORDER BY r.horizon, n DESC;
-`
-	rows, err := p.db.QueryContext(ctx, q, indexName, method)
-	if err != nil {
-		return
-	}
-	defer rows.Close()
-
-	fmt.Println("\n  ▶ Stratification by Entry Blocker (Evaluating Opportunity Cost of Waiting by Gate):")
-	fmt.Printf("  %-7s | %-14s | %-7s | %-12s | %-10s | %s\n",
-		"Horizon", "Entry Blocker", "Count", "Mean Excess", "Median", "Hit Rate")
-	fmt.Println("  -------------------------------------------------------------------------------")
-	found := false
-	for rows.Next() {
-		found = true
-		var h int
-		var gate string
-		var count int
-		var meanEx, medEx, hitRate float64
-		if err := rows.Scan(&h, &gate, &count, &meanEx, &medEx, &hitRate); err == nil {
-			fmt.Printf("  T+%-5d | %-14s | %7d | %+11.2f%% | %+9.2f%% | %6.1f%%\n",
-				h, gate, count, meanEx, medEx, hitRate)
-		}
-	}
-	if !found {
-		fmt.Println("  No matured horizon states to stratify yet.")
-	}
 }

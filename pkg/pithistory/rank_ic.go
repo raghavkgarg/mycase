@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"sort"
-	"strings"
 )
 
 // DailyRankIC represents the Spearman Rank IC on a single trading date.
@@ -415,7 +414,7 @@ ORDER BY dt ASC;
 		return nil, nil
 	}
 
-	var rhosRaw, rhosRS, rhosVCP, rhosRVOL, rhosDeliv []float64
+	var rhosRaw, rhosRS, rhosVCP, rhosRVOL, rhosDeliv, rhosRDM, rhosBlended []float64
 
 	candQuery := `
 SELECT 
@@ -425,6 +424,8 @@ SELECT
     (0.75 - s.vcp_ratio) AS vcp_tightness,
     s.rvol_z_score,
     s.delivery_delta,
+    COALESCE(s.rdm_10, 1.0) AS rdm_10,
+    COALESCE(s.pillar4_blended, 0.0) AS pillar4_blended,
     p0.close AS p0_close,
     ph.close AS ph_close
 FROM v_pit_candidate_scores s
@@ -445,19 +446,21 @@ WHERE s.as_of_date = ?
 			continue
 		}
 
-		var rawScores, rsVals, vcpVals, rvolVals, delivVals, fwdReturns []float64
+		var rawScores, rsVals, vcpVals, rvolVals, delivVals, rdmVals, blendedVals, fwdReturns []float64
 		var retSum float64
 
 		for candRows.Next() {
 			var ticker string
-			var rawScore, compRS, vcpTight, rvolZ, delivDelta, p0Close, phClose float64
-			if err := candRows.Scan(&ticker, &rawScore, &compRS, &vcpTight, &rvolZ, &delivDelta, &p0Close, &phClose); err == nil {
+			var rawScore, compRS, vcpTight, rvolZ, delivDelta, rdm10, p4Blended, p0Close, phClose float64
+			if err := candRows.Scan(&ticker, &rawScore, &compRS, &vcpTight, &rvolZ, &delivDelta, &rdm10, &p4Blended, &p0Close, &phClose); err == nil {
 				fwdRet := (phClose - p0Close) / p0Close
 				rawScores = append(rawScores, rawScore)
 				rsVals = append(rsVals, compRS)
 				vcpVals = append(vcpVals, vcpTight)
 				rvolVals = append(rvolVals, rvolZ)
 				delivVals = append(delivVals, delivDelta)
+				rdmVals = append(rdmVals, rdm10)
+				blendedVals = append(blendedVals, p4Blended)
 				fwdReturns = append(fwdReturns, fwdRet)
 				retSum += fwdRet
 			}
@@ -480,12 +483,14 @@ WHERE s.as_of_date = ?
 		rhosVCP = append(rhosVCP, ComputeSpearmanCorrelation(vcpVals, excessReturns))
 		rhosRVOL = append(rhosRVOL, ComputeSpearmanCorrelation(rvolVals, excessReturns))
 		rhosDeliv = append(rhosDeliv, ComputeSpearmanCorrelation(delivVals, excessReturns))
+		rhosRDM = append(rhosRDM, ComputeSpearmanCorrelation(rdmVals, excessReturns))
+		rhosBlended = append(rhosBlended, ComputeSpearmanCorrelation(blendedVals, excessReturns))
 	}
 
 	pillars := []PillarICSummary{
 		summarizePillarRhos(rhosRS, horizon, "Pillar 1: Composite RS", "Primary Momentum Engine"),
 		summarizePillarRhos(rhosVCP, horizon, "Pillar 2: VCP Base Tightness", "Volatility Coil Pre-Breakout"),
-		summarizePillarRhos(rhosDeliv, horizon, "Pillar 4: Institutional Deliv Δ", "Smart-Money Accumulation"),
+		summarizePillarRhos(rhosDeliv, horizon, "Pillar 4: Institutional Deliv Δ", "Single-Day Accumulation Spike"),
 		summarizePillarRhos(rhosRVOL, horizon, "Pillar 3: RVOL Footprint", "Short-Term Shock / Exhaustion"),
 		summarizePillarRhos(rhosRaw, horizon, "Integrated Raw Score", "Full Multi-Factor Model"),
 	}
@@ -493,101 +498,148 @@ WHERE s.as_of_date = ?
 	return pillars, nil
 }
 
-// PrintRankICSection outputs Section 13 Factor Predictive Efficacy (Spearman Rank IC).
-func (p *DB) PrintRankICSection(ctx context.Context, indexName, method string) error {
-	fmt.Printf("\n--- 13. FACTOR VALIDATION & INFORMATION COEFFICIENT (Rank IC by Session Date) ---\n")
-	fmt.Println("Evaluating monotonic predictive power of Stage-1 raw scores versus forward excess returns:")
-	fmt.Println("Formula: Daily Spearman ρ(Raw Score, Forward Excess Return) across matured trading sessions.")
-	fmt.Println("Notice : Statistical confidence requires N >= 50 independent sessions before factor re-tuning.")
-	fmt.Println("         Current sample is exploratory; status flagged UNCONFIRMED if |t_NW| < 1.96.")
+// ScoreAccelICReport captures univariate and residualized IC evaluation for ScoreAccel.
+type ScoreAccelICReport struct {
+	Horizon        int
+	DatesEvaluated int
+	Univariate     PillarICSummary
+	Residualized   PillarICSummary
+}
 
-	horizons := []int{5, 10, 21}
+// ComputeScoreAccelRankIC evaluates daily Spearman Rank IC for ScoreAccel:
+// 1. Univariate IC: Daily Spearman rho(ScoreAccel, FwdExcessReturn).
+// 2. Residualized (Incremental) IC: Cross-sectional OLS regression ScoreAccel = alpha + beta*RawScore + eps,
+//    then computing Spearman rho(eps, FwdExcessReturn) to measure non-redundant signal orthogonal to score levels.
+func (p *DB) ComputeScoreAccelRankIC(ctx context.Context, indexName, method string, horizon int) (*ScoreAccelICReport, error) {
+	dateQuery := `
+WITH calendar_pairs AS (
+    SELECT 
+        d0.d::VARCHAR AS start_date,
+        dh.d::VARCHAR AS exit_date
+    FROM trading_days d0
+    JOIN trading_days dh ON dh.seq = d0.seq + ?
+)
+SELECT DISTINCT strftime(s.as_of_date, '%Y-%m-%d') as dt, cp.exit_date
+FROM v_pit_candidate_scores s
+JOIN calendar_pairs cp ON strftime(s.as_of_date, '%Y-%m-%d') = cp.start_date
+WHERE s.index_name = ? AND s.method = ?
+ORDER BY dt ASC;
+`
+	rows, err := p.db.QueryContext(ctx, dateQuery, horizon, indexName, method)
+	if err != nil {
+		return nil, fmt.Errorf("querying eligible dates for score_accel horizon %d: %w", horizon, err)
+	}
+	defer rows.Close()
 
-	fmt.Printf("\n  A. STAGE-1 QUALIFIED SURVIVORS (Alpha Separation within Screened Cohort):\n")
-	fmt.Println("     Tests pure intra-cohort factor ranking power across qualified compounders.")
-	fmt.Println("     Excludes all score-0 rejections to avoid artificial tie-breaking inflation.")
-	fmt.Printf("  %-8s | %-12s | %-10s | %-10s | %-8s | %-9s | %s\n",
-		"Horizon", "Dates Eval", "Mean IC (ρ)", "Std Dev", "t-Stat", "Hit Rate", "Statistical Status")
-	fmt.Println("  -----------------------------------------------------------------------------------------------------")
-
-	var t21SurvivorSum *RankICSummary
-	for _, h := range horizons {
-		sum, err := p.ComputeHorizonRankIC(ctx, indexName, method, h, true)
-		if err != nil {
-			fmt.Printf("  T+%-5d | ERROR: %v\n", h, err)
-			continue
+	type datePair struct {
+		startDate string
+		exitDate  string
+	}
+	var pairs []datePair
+	for rows.Next() {
+		var dp datePair
+		if err := rows.Scan(&dp.startDate, &dp.exitDate); err == nil {
+			pairs = append(pairs, dp)
 		}
-		if h == 21 {
-			t21SurvivorSum = sum
-		}
-		if sum.DatesEvaluated == 0 {
-			fmt.Printf("  T+%-5d | %12d | %10s | %10s | %8s | %9s | %s\n",
-				h, 0, "n/a", "n/a", "n/a", "n/a", sum.Status)
-			continue
-		}
-		fmt.Printf("  T+%-5d | %12d | %+10.4f | %10.4f | %+8.2f | %8.1f%% | %s\n",
-			h, sum.DatesEvaluated, sum.MeanRho, sum.StdDevRho, sum.TStatistic, sum.PositiveHitPct, sum.Status)
+	}
+	if len(pairs) == 0 {
+		return nil, nil
 	}
 
-	fmt.Printf("\n  B. FULL INDEX UNIVERSE (Combined Gate & Score Monotonicity):\n")
-	fmt.Println("     Evaluates joint barrier: Binary Stage-1 Safety Gates + Continuous Scoring Matrix.")
-	fmt.Println("     Confirms overall systemic screening effectiveness across total 751-stock universe.")
-	fmt.Printf("  %-8s | %-12s | %-10s | %-10s | %-8s | %-9s | %s\n",
-		"Horizon", "Dates Eval", "Mean IC (ρ)", "Std Dev", "t-Stat", "Hit Rate", "Statistical Status")
-	fmt.Println("  -----------------------------------------------------------------------------------------------------")
+	var rhosUnivariate, rhosResidualized []float64
 
-	for _, h := range horizons {
-		sum, err := p.ComputeHorizonRankIC(ctx, indexName, method, h, false)
-		if err != nil {
-			fmt.Printf("  T+%-5d | ERROR: %v\n", h, err)
+	candQuery := `
+SELECT 
+    s.ticker,
+    s.raw_score,
+    COALESCE(s.score_accel, 0.0) AS score_accel,
+    p0.close AS p0_close,
+    ph.close AS ph_close
+FROM v_pit_candidate_scores s
+JOIN prices p0 ON s.ticker = p0.ticker AND p0.date = ?
+JOIN prices ph ON s.ticker = ph.ticker AND ph.date = ?
+WHERE s.as_of_date = ? 
+  AND s.index_name = ? 
+  AND s.method = ?
+  AND s.passed_stage1 = true
+  AND (s.data_fetch_failed = false OR s.data_fetch_failed IS NULL)
+  AND s.raw_score > 0.0
+  AND p0.close > 0 AND ph.close > 0;
+`
+
+	for _, dp := range pairs {
+		candRows, cErr := p.db.QueryContext(ctx, candQuery, dp.startDate, dp.exitDate, dp.startDate, indexName, method)
+		if cErr != nil {
 			continue
 		}
-		if sum.DatesEvaluated == 0 {
-			fmt.Printf("  T+%-5d | %12d | %10s | %10s | %8s | %9s | %s\n",
-				h, 0, "n/a", "n/a", "n/a", "n/a", sum.Status)
-			continue
-		}
-		fmt.Printf("  T+%-5d | %12d | %+10.4f | %10.4f | %+8.2f | %8.1f%% | %s\n",
-			h, sum.DatesEvaluated, sum.MeanRho, sum.StdDevRho, sum.TStatistic, sum.PositiveHitPct, sum.Status)
-	}
 
-	// C. T+21 Horizon Pillar Decomposition (Drivers of Multi-Week Alpha in Survivors)
-	pillars, pErr := p.ComputePillarRankIC(ctx, indexName, method, 21)
-	if pErr == nil && len(pillars) > 0 {
-		fmt.Printf("\n  C. T+21 HORIZON PILLAR DECOMPOSITION (Drivers of Multi-Week Alpha in Survivors):\n")
-		fmt.Println("     Cross-sectional attribution of Stage-1 survivor alpha by core factor pillar at T+21:")
-		fmt.Printf("  %-32s | %-10s | %-10s | %-10s | %-8s | %-9s | %s\n",
-			"Factor Pillar", "Dates Eval", "Mean IC (ρ)", "Std Dev", "t-Stat", "Hit Rate", "Structural Driver Interpretation")
-		fmt.Println("  -------------------------------------------------------------------------------------------------------------------------------------")
-		for _, pil := range pillars {
-			if pil.DatesEvaluated == 0 {
-				continue
+		var rawScores, accelScores, fwdReturns []float64
+		var retSum, xSum, ySum float64
+
+		for candRows.Next() {
+			var ticker string
+			var rawScore, scoreAccel, p0Close, phClose float64
+			if err := candRows.Scan(&ticker, &rawScore, &scoreAccel, &p0Close, &phClose); err == nil {
+				fwdRet := (phClose - p0Close) / p0Close
+				rawScores = append(rawScores, rawScore)
+				accelScores = append(accelScores, scoreAccel)
+				fwdReturns = append(fwdReturns, fwdRet)
+				retSum += fwdRet
+				xSum += rawScore
+				ySum += scoreAccel
 			}
-			fmt.Printf("  %-32s | %10d | %+10.4f | %10.4f | %+8.2f | %8.1f%% | %s\n",
-				pil.PillarName, pil.DatesEvaluated, pil.MeanRho, pil.StdDevRho, pil.TStatistic, pil.PositiveHitPct, pil.Interpretation)
 		}
-	}
+		candRows.Close()
 
-	fmt.Println("\n  * Methodological Notes on Factor Efficacy Validation:")
-	fmt.Println("    - Overlapping Multi-Day Windows: Daily cohorts (T+5, T+10, T+21) share forward price returns; Newey-West variance adjustment corrects for Bartlett kernel serial correlation.")
-	fmt.Println("    - 13A vs 13B Variance Discrepancy: Universe (13B) exhibits 3.3x lower standard deviation than survivors (13A) due to large N (751 vs ~115) and score-0 mass effect. 13B confirms joint gate+score effectiveness; 13A evaluates intra-cohort ranking power.")
-	fmt.Println("    - Range Restriction in 13A: Stage-1 survivors are truncated to the top ~15% of candidates. Narrower score dispersion increases sample-to-sample rank volatility during macro-dominated regimes.")
-
-	t21ICStr := "+0.1925 IC, 90.9% hit rate"
-	if t21SurvivorSum != nil && t21SurvivorSum.DatesEvaluated > 0 {
-		t21ICStr = fmt.Sprintf("%+.4f IC, %.1f%% hit rate", t21SurvivorSum.MeanRho, t21SurvivorSum.PositiveHitPct)
-	}
-	p1ICStr := "+0.1494 IC"
-	p2ICStr := "+0.1160 IC"
-	for _, pil := range pillars {
-		if strings.Contains(pil.PillarName, "Pillar 1") || strings.Contains(pil.PillarName, "Composite RS") {
-			p1ICStr = fmt.Sprintf("%+.4f IC", pil.MeanRho)
-		} else if strings.Contains(pil.PillarName, "Pillar 2") || strings.Contains(pil.PillarName, "VCP") {
-			p2ICStr = fmt.Sprintf("%+.4f IC", pil.MeanRho)
+		n := len(rawScores)
+		if n < 5 {
+			continue
 		}
-	}
-	fmt.Printf("    - Multi-Week Structural Breakout: T+21 horizon (%s) demonstrates that VCP base coils (Pillar 2, %s) and Relative Strength (Pillar 1, %s) drive multi-week stage-2 breakouts that require 3-4 weeks to decouple from market beta.\n",
-		t21ICStr, p2ICStr, p1ICStr)
 
-	return nil
+		meanRet := retSum / float64(n)
+		excessReturns := make([]float64, n)
+		for i, r := range fwdReturns {
+			excessReturns[i] = r - meanRet
+		}
+
+		// 1. Univariate IC: rho(ScoreAccel, ExcessReturn)
+		rhosUnivariate = append(rhosUnivariate, ComputeSpearmanCorrelation(accelScores, excessReturns))
+
+		// 2. Residualized (Incremental) IC via Cross-Sectional OLS:
+		// Regress ScoreAccel (Y) on RawScore (X): ScoreAccel = alpha + beta*RawScore + eps
+		meanX := xSum / float64(n)
+		meanY := ySum / float64(n)
+		var covXY, varX float64
+		for i := 0; i < n; i++ {
+			dx := rawScores[i] - meanX
+			dy := accelScores[i] - meanY
+			covXY += dx * dy
+			varX += dx * dx
+		}
+
+		residuals := make([]float64, n)
+		if varX > 1e-6 {
+			beta := covXY / varX
+			alpha := meanY - (beta * meanX)
+			for i := 0; i < n; i++ {
+				fitted := alpha + (beta * rawScores[i])
+				residuals[i] = accelScores[i] - fitted
+			}
+		} else {
+			for i := 0; i < n; i++ {
+				residuals[i] = accelScores[i] - meanY
+			}
+		}
+
+		rhosResidualized = append(rhosResidualized, ComputeSpearmanCorrelation(residuals, excessReturns))
+	}
+
+	report := &ScoreAccelICReport{
+		Horizon:        horizon,
+		DatesEvaluated: len(rhosUnivariate),
+		Univariate:     summarizePillarRhos(rhosUnivariate, horizon, "ScoreAccel (Univariate)", "Raw Standardized Velocity"),
+		Residualized:   summarizePillarRhos(rhosResidualized, horizon, "ScoreAccel (Residualized)", "Orthogonal Incremental Alpha"),
+	}
+
+	return report, nil
 }

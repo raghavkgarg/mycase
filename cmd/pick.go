@@ -36,6 +36,7 @@ var PickCommand = &cli.Command{
 		&cli.StringFlag{Name: "name", Usage: "Custom display name for output files"},
 		&cli.StringFlag{Name: "out", Usage: "Custom output path (CSV for pick, text report file for --analysis)"},
 		&cli.StringFlag{Name: "report", Aliases: []string{"r"}, Usage: "Save analysis output to text file (provide path, or 'auto' for auto-timestamped report/EMB_MMDDYY_HHMMSS.txt)"},
+		&cli.StringFlag{Name: "date", Aliases: []string{"d", "as-of"}, Usage: "As-of date (YYYY-MM-DD) for evaluation (defaults to latest settled trading day)"},
 		&cli.BoolFlag{Name: "force", Aliases: []string{"F"}, Usage: "Force re-running stock pick calculation even if snapshot already exists"},
 		&cli.BoolFlag{Name: "analysis", Aliases: []string{"a"}, Usage: "Run deep quantitative deduction analysis using DuckDB"},
 		&cli.StringFlag{Name: "market", Aliases: []string{"mkt"}, Usage: "Target market: 'india' or 'us' (defaults to config/defaults.json or auto-detected from --index)"},
@@ -62,6 +63,9 @@ func runPick(ctx context.Context, c *cli.Command) error {
 
 	targetEOD := clk.SettlementDate(time.Now())
 	targetDateStr := targetEOD.Format("2006-01-02")
+	if c.String("date") != "" {
+		opts.AsOfDate = c.String("date")
+	}
 	if opts.AsOfDate == "" {
 		opts.AsOfDate = targetDateStr
 	} else {
@@ -74,7 +78,7 @@ func runPick(ctx context.Context, c *cli.Command) error {
 				loc = time.UTC
 			}
 			parsedLocal := time.Date(parsed.Year(), parsed.Month(), parsed.Day(), clk.CutoffHour, 0, 0, 0, loc)
-			if !clk.IsTradingDay(parsedLocal) {
+			if !clk.IsTradingDay(parsedLocal) && !opts.Force {
 				opts.AsOfDate = clk.SettlementDate(parsedLocal).Format("2006-01-02")
 			}
 		}

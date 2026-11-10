@@ -662,3 +662,197 @@ func TestDuckDB_ZeroRawRegimeMultiplierPreserved(t *testing.T) {
 		t.Errorf("expected r_raw in pit_runs to be 0.0, got %f", rRaw)
 	}
 }
+
+func TestDuckDB_GetPriorStage1Survivors(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "prior_survivors_test.db")
+
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("failed to open test pit db: %v", err)
+	}
+	defer db.Close()
+
+	// 1. Snapshot on 2026-10-06
+	snap1 := &stockpicker.PITRunSnapshot{
+		AsOfDate:          "2026-10-06",
+		IndexName:         "niftytotalmarket",
+		Method:            "earlymb",
+		TotalConstituents: 2,
+		Stage1Count:       2,
+		Candidates: map[string]stockpicker.CandidateScoreDetail{
+			"NSE:SURVIVOR1": {
+				Ticker:       "NSE:SURVIVOR1",
+				PassedStage1: true,
+				RawScore:     45.0,
+			},
+			"NSE:SURVIVOR2": {
+				Ticker:       "NSE:SURVIVOR2",
+				PassedStage1: true,
+				RawScore:     38.0,
+			},
+		},
+	}
+	if err := db.SaveRunSnapshot(ctx, snap1); err != nil {
+		t.Fatalf("failed to save snap1: %v", err)
+	}
+
+	// 2. Snapshot on 2026-10-07
+	snap2 := &stockpicker.PITRunSnapshot{
+		AsOfDate:          "2026-10-07",
+		IndexName:         "niftytotalmarket",
+		Method:            "earlymb",
+		TotalConstituents: 2,
+		Stage1Count:       1,
+		Candidates: map[string]stockpicker.CandidateScoreDetail{
+			"NSE:SURVIVOR1": {
+				Ticker:       "NSE:SURVIVOR1",
+				PassedStage1: true,
+				RawScore:     46.0,
+			},
+			"NSE:SURVIVOR2": {
+				Ticker:       "NSE:SURVIVOR2",
+				PassedStage1: false,
+				RawScore:     20.0,
+			},
+		},
+	}
+	if err := db.SaveRunSnapshot(ctx, snap2); err != nil {
+		t.Fatalf("failed to save snap2: %v", err)
+	}
+
+	// Query prior survivors as of 2026-10-07 -> should return snap1 survivors (SURVIVOR1, SURVIVOR2)
+	survivors, err := db.GetPriorStage1Survivors(ctx, "niftytotalmarket", "earlymb", "2026-10-07")
+	if err != nil {
+		t.Fatalf("GetPriorStage1Survivors failed: %v", err)
+	}
+	if !survivors["NSE:SURVIVOR1"] || !survivors["SURVIVOR1"] {
+		t.Errorf("expected SURVIVOR1 in prior survivors")
+	}
+	if !survivors["NSE:SURVIVOR2"] || !survivors["SURVIVOR2"] {
+		t.Errorf("expected SURVIVOR2 in prior survivors")
+	}
+
+	// Query prior survivors as of 2026-10-08 -> should return snap2 survivors (SURVIVOR1 only)
+	survivorsNext, err := db.GetPriorStage1Survivors(ctx, "niftytotalmarket", "earlymb", "2026-10-08")
+	if err != nil {
+		t.Fatalf("GetPriorStage1Survivors failed: %v", err)
+	}
+	if !survivorsNext["NSE:SURVIVOR1"] {
+		t.Errorf("expected SURVIVOR1 in 2026-10-08 prior survivors")
+	}
+	if survivorsNext["NSE:SURVIVOR2"] {
+		t.Errorf("SURVIVOR2 failed on 2026-10-07, should NOT be in 2026-10-08 prior survivors")
+	}
+}
+
+func TestDuckDB_RDM10_ScoreAccel_Schema(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "rdm_schema_test.db")
+
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("failed to open test pit db: %v", err)
+	}
+	defer db.Close()
+
+	// 1. Verify composite index exists
+	var indexCount int
+	err = db.Conn().QueryRowContext(ctx, "SELECT count(*) FROM duckdb_indexes() WHERE index_name = 'idx_pit_scores_cohort';").Scan(&indexCount)
+	if err != nil {
+		t.Fatalf("failed to query duckdb_indexes: %v", err)
+	}
+	if indexCount == 0 {
+		t.Errorf("expected idx_pit_scores_cohort to exist in duckdb_indexes")
+	}
+
+	// 2. Verify delivery_series table exists
+	_, err = db.Conn().ExecContext(ctx, `
+INSERT INTO delivery_series (ticker, as_of_date, net_delivery_qty, trade_qty, delivery_pct)
+VALUES ('NSE:TEST', '2026-10-08', 5000.0, 10000.0, 50.0);
+`)
+	if err != nil {
+		t.Fatalf("failed to insert into delivery_series: %v", err)
+	}
+
+	// 3. Save snapshot with RDM_10 and ScoreAccel metrics
+	snap := &stockpicker.PITRunSnapshot{
+		AsOfDate:          "2026-10-08",
+		IndexName:         "niftytotalmarket",
+		Method:            "earlymb",
+		SelectionPolicy:   "BINARY_SENTRY_V1",
+		TotalConstituents: 1,
+		Stage1Count:       1,
+		Candidates: map[string]stockpicker.CandidateScoreDetail{
+			"NSE:TEST": {
+				Ticker:         "NSE:TEST",
+				PassedStage1:   true,
+				RawScore:       48.0,
+				EffectiveScore: 48.0,
+				RDM10:          1.75,
+				Pillar4Blended: 18.5,
+				ScoreAccel:     1.25,
+				Score5DAvg:     35.5,
+				PoolSigma:      10.0,
+				Selected:       true,
+				FinalWeight:    0.10,
+			},
+		},
+	}
+	if err := db.SaveRunSnapshot(ctx, snap); err != nil {
+		t.Fatalf("failed to save snapshot with RDM/ScoreAccel: %v", err)
+	}
+
+	// 4. Query pit_candidate_scores directly
+	var rdm, p4, accel, s5d, sigma float64
+	q := `SELECT rdm_10, pillar4_blended, score_accel, score_5d_avg, pool_sigma 
+	      FROM pit_candidate_scores 
+	      WHERE ticker = 'NSE:TEST' AND as_of_date = '2026-10-08';`
+	err = db.Conn().QueryRowContext(ctx, q).Scan(&rdm, &p4, &accel, &s5d, &sigma)
+	if err != nil {
+		t.Fatalf("failed to scan candidate scores: %v", err)
+	}
+	if math.Abs(rdm-1.75) > 1e-4 {
+		t.Errorf("expected rdm_10=1.75, got %f", rdm)
+	}
+	if math.Abs(p4-18.5) > 1e-4 {
+		t.Errorf("expected pillar4_blended=18.5, got %f", p4)
+	}
+	if math.Abs(accel-1.25) > 1e-4 {
+		t.Errorf("expected score_accel=1.25, got %f", accel)
+	}
+	if math.Abs(s5d-35.5) > 1e-4 {
+		t.Errorf("expected score_5d_avg=35.5, got %f", s5d)
+	}
+	if math.Abs(sigma-10.0) > 1e-4 {
+		t.Errorf("expected pool_sigma=10.0, got %f", sigma)
+	}
+
+	// 5. Query v_pit_candidate_scores view
+	var vRdm, vP4, vAccel, vS5d, vSigma float64
+	vQ := `SELECT rdm_10, pillar4_blended, score_accel, score_5d_avg, pool_sigma 
+	       FROM v_pit_candidate_scores 
+	       WHERE ticker = 'NSE:TEST' AND as_of_date = '2026-10-08';`
+	err = db.Conn().QueryRowContext(ctx, vQ).Scan(&vRdm, &vP4, &vAccel, &vS5d, &vSigma)
+	if err != nil {
+		t.Fatalf("failed to scan from view: %v", err)
+	}
+	if math.Abs(vRdm-1.75) > 1e-4 {
+		t.Errorf("expected view rdm_10=1.75, got %f", vRdm)
+	}
+	if math.Abs(vP4-18.5) > 1e-4 {
+		t.Errorf("expected view pillar4_blended=18.5, got %f", vP4)
+	}
+	if math.Abs(vAccel-1.25) > 1e-4 {
+		t.Errorf("expected view score_accel=1.25, got %f", vAccel)
+	}
+	if math.Abs(vS5d-35.5) > 1e-4 {
+		t.Errorf("expected view score_5d_avg=35.5, got %f", vS5d)
+	}
+	if math.Abs(vSigma-10.0) > 1e-4 {
+		t.Errorf("expected view pool_sigma=10.0, got %f", vSigma)
+	}
+}
+

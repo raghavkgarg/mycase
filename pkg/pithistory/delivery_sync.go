@@ -170,17 +170,23 @@ ORDER BY ticker;
 	}
 
 	// 4. Recompute data health for all methods on that date
-	methodRows, _ := p.db.QueryContext(ctx, "SELECT DISTINCT method FROM pit_runs WHERE as_of_date = ? AND index_name = ?", asOfDate, indexName)
-	if methodRows != nil {
-		defer methodRows.Close()
-		var prevDate string
-		_ = p.db.QueryRowContext(ctx, "SELECT as_of_date::VARCHAR FROM pit_runs WHERE as_of_date < ? AND index_name = ? ORDER BY as_of_date DESC LIMIT 1", asOfDate, indexName).Scan(&prevDate)
+	var methods []string
+	if methodRows, err := p.db.QueryContext(ctx, "SELECT DISTINCT method FROM pit_runs WHERE as_of_date = ? AND index_name = ?", asOfDate, indexName); err == nil && methodRows != nil {
 		for methodRows.Next() {
 			var m string
-			if err := methodRows.Scan(&m); err == nil {
-				if rep, err := p.AuditDataHealth(ctx, asOfDate, prevDate, indexName, m); err == nil {
-					_ = p.SaveDataHealth(ctx, rep)
-				}
+			if err := methodRows.Scan(&m); err == nil && m != "" {
+				methods = append(methods, m)
+			}
+		}
+		methodRows.Close()
+	}
+
+	if len(methods) > 0 {
+		var prevDate string
+		_ = p.db.QueryRowContext(ctx, "SELECT as_of_date::VARCHAR FROM pit_runs WHERE as_of_date < ? AND index_name = ? ORDER BY as_of_date DESC LIMIT 1", asOfDate, indexName).Scan(&prevDate)
+		for _, m := range methods {
+			if rep, err := p.AuditDataHealth(ctx, asOfDate, prevDate, indexName, m); err == nil {
+				_ = p.SaveDataHealth(ctx, rep)
 			}
 		}
 	}

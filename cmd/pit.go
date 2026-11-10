@@ -26,10 +26,16 @@ var PitCommand = &cli.Command{
 		&cli.StringFlag{Name: "method", Aliases: []string{"m"}, Value: "earlymb", Usage: "Strategy method to analyze"},
 		&cli.StringFlag{Name: "market", Aliases: []string{"mkt"}, Usage: "Target market: 'india' or 'us' (defaults to config/defaults.json or auto-detected from --index)"},
 		&cli.BoolFlag{Name: "analysis", Aliases: []string{"a"}, Usage: "Run deep quantitative deduction analysis using DuckDB"},
+		&cli.BoolFlag{Name: "armed", Usage: "Display historical LAUNCHPAD-ARMED ignitions and multi-day streaks"},
+		&cli.BoolFlag{Name: "all", Usage: "Show all daily session occurrences instead of deduplicating to unique stocks"},
+		&cli.BoolFlag{Name: "raw", Usage: "Show raw uncurated historical triggers without quality/ghost filters"},
 		&cli.StringFlag{Name: "report", Aliases: []string{"r"}, Usage: "Save analysis output to text file (path, or 'auto' for auto-timestamped report/EMB_MMDDYY_HHMMSS.txt)"},
 		&cli.StringFlag{Name: "out", Aliases: []string{"o"}, Usage: "Custom output path for analysis report"},
 	},
 	Action: func(ctx context.Context, c *cli.Command) error {
+		if c.Bool("armed") {
+			return runPitArmed(ctx, c)
+		}
 		if c.Bool("analysis") {
 			return runPitAnalysis(ctx, c)
 		}
@@ -44,6 +50,7 @@ var PitCommand = &cli.Command{
 				&cli.StringFlag{Name: "method", Aliases: []string{"m"}, Value: "earlymb", Usage: "Strategy method (earlymb, multibagger)"},
 				&cli.IntFlag{Name: "top", Aliases: []string{"t"}, Value: 10, Usage: "Number of top stocks to select"},
 				&cli.BoolFlag{Name: "force", Aliases: []string{"f"}, Usage: "Force re-running PIT calculation even if file already exists"},
+				&cli.StringFlag{Name: "date", Aliases: []string{"d"}, Usage: "As-of date (YYYY-MM-DD) for the PIT snapshot (defaults to latest settled trading day)"},
 			},
 			Action: runPitUpdate,
 		},
@@ -139,6 +146,27 @@ var PitCommand = &cli.Command{
 			},
 			Action: runPitConsensus,
 		},
+		{
+			Name:    "armed",
+			Aliases: []string{"launchpad-armed", "ignitions"},
+			Usage:   "Display historical LAUNCHPAD-ARMED ignitions and multi-day streaks",
+			Flags: []cli.Flag{
+				&cli.StringFlag{Name: "index", Aliases: []string{"i"}, Value: "niftytotalmarket", Usage: "Index name to analyze"},
+				&cli.StringFlag{Name: "method", Aliases: []string{"m"}, Value: "earlymb", Usage: "Strategy method to analyze"},
+				&cli.BoolFlag{Name: "all", Usage: "Show all daily session occurrences instead of deduplicating to unique stocks"},
+				&cli.BoolFlag{Name: "raw", Usage: "Show raw uncurated historical triggers without quality/ghost filters"},
+			},
+			Action: runPitArmed,
+		},
+		{
+			Name:    "backfill-rdm",
+			Aliases: []string{"backfill-delivery", "backfill-accel"},
+			Usage:   "Ingest cached NSE delivery records into DuckDB and backfill RDM_10 and ScoreAccel",
+			Flags: []cli.Flag{
+				&cli.StringFlag{Name: "dir", Value: "data/cache/delivery", Usage: "Path to delivery cache directory"},
+			},
+			Action: runPitBackfillDelivery,
+		},
 	},
 }
 
@@ -147,11 +175,28 @@ func runPitUpdate(ctx context.Context, c *cli.Command) error {
 	methodVal := c.String("method")
 	topN := int(c.Int("top"))
 	isForce := c.Bool("force")
+	dateVal := c.String("date")
 
 	now := time.Now()
 	clk := broker.TradingClock()
-	targetEOD := clk.SettlementDate(now)
-	targetDateStr := targetEOD.Format("2006-01-02")
+
+	var targetDateStr string
+	var targetEOD time.Time
+	if dateVal != "" {
+		parsed, err := time.Parse("2006-01-02", dateVal)
+		if err != nil {
+			return fmt.Errorf("invalid date %q (expected YYYY-MM-DD): %w", dateVal, err)
+		}
+		loc := clk.Loc
+		if loc == nil {
+			loc = time.UTC
+		}
+		targetEOD = time.Date(parsed.Year(), parsed.Month(), parsed.Day(), clk.CutoffHour, 0, 0, 0, loc)
+		targetDateStr = parsed.Format("2006-01-02")
+	} else {
+		targetEOD = clk.SettlementDate(now)
+		targetDateStr = targetEOD.Format("2006-01-02")
+	}
 	nextAvailable := clk.NextEODAvailable(now)
 
 	cleanIndex := strings.NewReplacer(",", "_", " ", "_", "^", "").Replace(indexVal)
@@ -585,4 +630,42 @@ func runPitSentry(ctx context.Context, c *cli.Command) error {
 	}
 
 	return nil
+}
+
+func runPitArmed(ctx context.Context, c *cli.Command) error {
+	indexVal := c.String("index")
+	methodVal := c.String("method")
+	if indexVal == "" {
+		indexVal = "niftytotalmarket"
+	}
+	if methodVal == "" {
+		methodVal = "earlymb"
+	}
+
+	pitDB, err := pithistory.Open("")
+	if err != nil {
+		return fmt.Errorf("opening DuckDB: %w", err)
+	}
+	defer pitDB.Close()
+
+	uniqueOnly := !c.Bool("all")
+	rawMode := c.Bool("raw")
+	candidates, err := pitDB.GetArmedHistory(ctx, indexVal, methodVal, uniqueOnly, rawMode)
+	if err != nil {
+		return fmt.Errorf("querying armed history: %w", err)
+	}
+
+	pithistory.RenderArmedHistoryTable(os.Stdout, candidates, uniqueOnly, rawMode)
+	return nil
+}
+
+func runPitBackfillDelivery(ctx context.Context, c *cli.Command) error {
+	dirVal := c.String("dir")
+	pitDB, err := pithistory.Open("")
+	if err != nil {
+		return fmt.Errorf("opening DuckDB: %w", err)
+	}
+	defer pitDB.Close()
+
+	return pitDB.BackfillDeliveryAndScoreAccel(ctx, dirVal)
 }

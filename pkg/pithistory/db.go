@@ -117,6 +117,11 @@ CREATE TABLE IF NOT EXISTS pit_candidate_scores (
     rvol_z_score       DOUBLE,
     decayed_pp         DOUBLE,
     delivery_delta     DOUBLE,
+    rdm_10             DOUBLE DEFAULT 1.0,
+    pillar4_blended    DOUBLE DEFAULT 0.0,
+    score_accel        DOUBLE DEFAULT 0.0,
+    score_5d_avg       DOUBLE DEFAULT 0.0,
+    pool_sigma         DOUBLE DEFAULT 0.0,
     selected           BOOLEAN,
     final_weight       DOUBLE,
     forward_return_21d DOUBLE,
@@ -125,6 +130,23 @@ CREATE TABLE IF NOT EXISTS pit_candidate_scores (
     outcome            VARCHAR,
     PRIMARY KEY (as_of_date, index_name, method, ticker)
 );
+
+CREATE INDEX IF NOT EXISTS idx_pit_scores_cohort 
+ON pit_candidate_scores (as_of_date, index_name, method, passed_stage1);
+
+CREATE TABLE IF NOT EXISTS delivery_series (
+    ticker           VARCHAR NOT NULL,
+    as_of_date       DATE NOT NULL,
+    net_delivery_qty DOUBLE NOT NULL,
+    trade_qty        DOUBLE,
+    delivery_pct     DOUBLE,
+    source           VARCHAR DEFAULT 'NSE',
+    created_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (ticker, as_of_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_deliv_series_ticker_date 
+ON delivery_series (ticker, as_of_date);
 
 CREATE TABLE IF NOT EXISTS pit_holdings (
     as_of_date  DATE,
@@ -233,6 +255,51 @@ CREATE TABLE IF NOT EXISTS pit_fairprice_scores (
     created_at              TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (as_of_date, index_name, method, ticker)
 );
+
+CREATE TABLE IF NOT EXISTS trading_days (
+    d   DATE PRIMARY KEY,
+    seq INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pead_episodes (
+    ticker           VARCHAR   NOT NULL,
+    entry_date       DATE      NOT NULL,
+    gap_pct          DOUBLE    NOT NULL,
+    entry_price      DOUBLE    NOT NULL,
+    sma200_at_entry  DOUBLE    NOT NULL,
+    sma200_cross     BOOLEAN   NOT NULL,
+    earn_info        VARCHAR,
+    status           VARCHAR   NOT NULL DEFAULT 'TRACKING',
+    graduated_date   DATE,
+    graduated_score  DOUBLE,
+    expired_date     DATE,
+    invalidated_date DATE,
+    updated_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (ticker, entry_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pead_status ON pead_episodes (status);
+CREATE INDEX IF NOT EXISTS idx_pead_entry ON pead_episodes (entry_date);
+CREATE INDEX IF NOT EXISTS idx_pead_status_entry ON pead_episodes (status, entry_date);
+
+CREATE TABLE IF NOT EXISTS pead_horizon_returns (
+    ticker          VARCHAR   NOT NULL,
+    entry_date      DATE      NOT NULL,
+    horizon         INTEGER   NOT NULL,
+    exit_date       DATE,
+    entry_px        DOUBLE,
+    exit_px         DOUBLE,
+    ret             DOUBLE,
+    bench_ew_mean   DOUBLE,
+    bench_ew_median DOUBLE,
+    bench_n         INTEGER,
+    excess          DOUBLE,
+    stage_at_h      VARCHAR,
+    status_at_h     VARCHAR,
+    last_price_flag BOOLEAN DEFAULT FALSE,
+    computed_at     TIMESTAMP,
+    PRIMARY KEY (ticker, entry_date, horizon)
+);
 `
 
 func (p *DB) initSchema(ctx context.Context) error {
@@ -246,6 +313,12 @@ func (p *DB) initSchema(ctx context.Context) error {
 	_, _ = p.db.ExecContext(ctx, "ALTER TABLE pit_candidate_scores ADD COLUMN IF NOT EXISTS fair_price DOUBLE DEFAULT 0.0;")
 	_, _ = p.db.ExecContext(ctx, "ALTER TABLE pit_candidate_scores ADD COLUMN IF NOT EXISTS upside_pct DOUBLE DEFAULT 0.0;")
 	_, _ = p.db.ExecContext(ctx, "ALTER TABLE pit_candidate_scores ADD COLUMN IF NOT EXISTS mos_verdict VARCHAR DEFAULT '';")
+	_, _ = p.db.ExecContext(ctx, "ALTER TABLE pit_candidate_scores ADD COLUMN IF NOT EXISTS rdm_10 DOUBLE DEFAULT 1.0;")
+	_, _ = p.db.ExecContext(ctx, "ALTER TABLE pit_candidate_scores ADD COLUMN IF NOT EXISTS pillar4_blended DOUBLE DEFAULT 0.0;")
+	_, _ = p.db.ExecContext(ctx, "ALTER TABLE pit_candidate_scores ADD COLUMN IF NOT EXISTS score_accel DOUBLE DEFAULT 0.0;")
+	_, _ = p.db.ExecContext(ctx, "ALTER TABLE pit_candidate_scores ADD COLUMN IF NOT EXISTS score_5d_avg DOUBLE DEFAULT 0.0;")
+	_, _ = p.db.ExecContext(ctx, "ALTER TABLE pit_candidate_scores ADD COLUMN IF NOT EXISTS pool_sigma DOUBLE DEFAULT 0.0;")
+	_, _ = p.db.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS idx_pit_scores_cohort ON pit_candidate_scores (as_of_date, index_name, method, passed_stage1);")
 	_, _ = p.db.ExecContext(ctx, "ALTER TABLE pit_runs ADD COLUMN IF NOT EXISTS pillar4_uncalibrated BOOLEAN DEFAULT false;")
 	// Clean out any artificial dummy index placeholder rows (e.g. DUMMYINXGN, DUMMYTRVN)
 	_, _ = p.db.ExecContext(ctx, "DELETE FROM pit_candidate_scores WHERE UPPER(ticker) LIKE '%DUMMY%';")
@@ -348,9 +421,10 @@ INSERT OR REPLACE INTO pit_candidate_scores (
     as_of_date, index_name, method, ticker, sector,
     passed_stage1, data_fetch_failed, rejection_reason, raw_score, effective_score,
     composite_rs, vcp_ratio, rvol_z_score, decayed_pp, delivery_delta,
+    rdm_10, pillar4_blended, score_accel, score_5d_avg, pool_sigma,
     selected, final_weight, forward_return_21d, pillar4_uncalibrated, pillar4_insufficient_history,
     fair_price, upside_pct, mos_verdict, outcome
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 `
 	stmt, err := tx.PrepareContext(ctx, candidateQuery)
 	if err != nil {
@@ -384,6 +458,11 @@ INSERT OR REPLACE INTO pit_candidate_scores (
 			}
 		}
 
+		rdmVal := c.RDM10
+		if rdmVal == 0 {
+			rdmVal = 1.0
+		}
+
 		_, err := stmt.ExecContext(ctx,
 			snap.AsOfDate,
 			canonIndex,
@@ -400,6 +479,11 @@ INSERT OR REPLACE INTO pit_candidate_scores (
 			c.RVOLZScore,
 			c.DecayedPP,
 			c.DeliveryDelta,
+			rdmVal,
+			c.Pillar4Blended,
+			c.ScoreAccel,
+			c.Score5DAvg,
+			c.PoolSigma,
 			c.Selected,
 			c.FinalWeight,
 			nil, // forward return initialized to NULL, backfilled after 21 trading sessions
@@ -635,18 +719,18 @@ func (p *DB) GetQuarantinedTickers(ctx context.Context, indexName, method, asOfD
 	if targetDate == "" {
 		targetDate = "9999-12-31"
 	}
-	query := `
+	query := fmt.Sprintf(`
 WITH ranked_dates AS (
-    SELECT DISTINCT strftime(as_of_date, '%Y-%m-%d') as dt
+    SELECT DISTINCT strftime(as_of_date, '%%Y-%%m-%%d') as dt
     FROM v_pit_candidate_scores
-    WHERE (index_name = ? OR index_name = ?) AND method = ? AND strftime(as_of_date, '%Y-%m-%d') <= ?
+    WHERE (index_name = ? OR index_name = ?) AND method = ? AND strftime(as_of_date, '%%Y-%%m-%%d') <= ?
     ORDER BY dt DESC
     LIMIT 4
 ),
 candidate_deltas AS (
     SELECT 
         c.ticker,
-        strftime(c.as_of_date, '%Y-%m-%d') as dt,
+        strftime(c.as_of_date, '%%Y-%%m-%%d') as dt,
         c.raw_score,
         c.vcp_ratio,
         c.delivery_delta,
@@ -654,17 +738,13 @@ candidate_deltas AS (
         c.raw_score - LAG(c.raw_score, 3) OVER (PARTITION BY c.ticker ORDER BY c.as_of_date) AS delta_3d
     FROM v_pit_candidate_scores c
     WHERE (c.index_name = ? OR c.index_name = ?) AND c.method = ?
-      AND strftime(c.as_of_date, '%Y-%m-%d') IN (SELECT dt FROM ranked_dates)
+      AND strftime(c.as_of_date, '%%Y-%%m-%%d') IN (SELECT dt FROM ranked_dates)
 )
 SELECT ticker, delta_1d, delta_3d, delivery_delta
 FROM candidate_deltas
 WHERE dt = (SELECT MAX(dt) FROM ranked_dates)
-  AND (((delta_1d IS NOT NULL AND delta_1d <= -4.0 
-         AND NOT (vcp_ratio <= 0.75 AND delivery_delta > 0 AND delta_1d > -10.0))
-        OR (delta_3d IS NOT NULL AND delta_3d <= -8.0 
-            AND NOT (delta_1d >= 3.0 AND vcp_ratio <= 0.75 AND delivery_delta > 0)))
-       OR (delivery_delta IS NOT NULL AND delivery_delta <= -0.08));
-`
+  AND %s;
+`, SQLQuarantinePredicate("delta_1d", "delta_3d", "vcp_ratio", "delivery_delta"))
 	rows, err := p.db.QueryContext(ctx, query, cleanIndex, indexName, method, targetDate, cleanIndex, indexName, method)
 	if err != nil {
 		return nil, fmt.Errorf("querying quarantined tickers: %w", err)
@@ -1017,7 +1097,37 @@ WHERE trim(symbol) != '' AND trim(symbol) NOT LIKE '%%%%DUMMY%%%%';
 func (p *DB) initViews(ctx context.Context) error {
 	viewDDL := `
 CREATE OR REPLACE VIEW v_pit_candidate_scores AS
-SELECT * FROM pit_candidate_scores
+SELECT 
+    as_of_date,
+    index_name,
+    method,
+    ticker,
+    sector,
+    passed_stage1,
+    data_fetch_failed,
+    rejection_reason,
+    raw_score,
+    effective_score,
+    composite_rs,
+    vcp_ratio,
+    rvol_z_score,
+    decayed_pp,
+    delivery_delta,
+    COALESCE(rdm_10, 1.0) AS rdm_10,
+    COALESCE(pillar4_blended, 0.0) AS pillar4_blended,
+    COALESCE(score_accel, 0.0) AS score_accel,
+    COALESCE(score_5d_avg, 0.0) AS score_5d_avg,
+    COALESCE(pool_sigma, 0.0) AS pool_sigma,
+    selected,
+    final_weight,
+    forward_return_21d,
+    pillar4_uncalibrated,
+    pillar4_insufficient_history,
+    fair_price,
+    upside_pct,
+    mos_verdict,
+    outcome
+FROM pit_candidate_scores
 UNION ALL
 SELECT 
     p.as_of_date,
@@ -1035,6 +1145,11 @@ SELECT
     p.rvol_z_score,
     p.decayed_pp,
     p.delivery_delta,
+    COALESCE(p.rdm_10, 1.0) AS rdm_10,
+    COALESCE(p.pillar4_blended, 0.0) AS pillar4_blended,
+    COALESCE(p.score_accel, 0.0) AS score_accel,
+    COALESCE(p.score_5d_avg, 0.0) AS score_5d_avg,
+    COALESCE(p.pool_sigma, 0.0) AS pool_sigma,
     p.selected,
     p.final_weight,
     p.forward_return_21d,
@@ -1071,6 +1186,11 @@ SELECT
     p.rvol_z_score,
     p.decayed_pp,
     p.delivery_delta,
+    COALESCE(p.rdm_10, 1.0) AS rdm_10,
+    COALESCE(p.pillar4_blended, 0.0) AS pillar4_blended,
+    COALESCE(p.score_accel, 0.0) AS score_accel,
+    COALESCE(p.score_5d_avg, 0.0) AS score_5d_avg,
+    COALESCE(p.pool_sigma, 0.0) AS pool_sigma,
     p.selected,
     p.final_weight,
     p.forward_return_21d,

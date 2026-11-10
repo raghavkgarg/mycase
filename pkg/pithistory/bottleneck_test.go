@@ -149,6 +149,12 @@ func TestColorizeGateCode(t *testing.T) {
 	if !strings.Contains(yellow, "\033[1;33m") {
 		t.Errorf("expected yellow ANSI code, got %q", yellow)
 	}
+
+	// Test +E event flag decoration
+	yellowE := ColorizeGateCode("SMA-DECLINE+E", 13)
+	if !strings.Contains(yellowE, "\033[1;33m") || !strings.Contains(yellowE, "SMA-DECLINE+E") {
+		t.Errorf("expected yellow ANSI code and SMA-DECLINE+E, got %q", yellowE)
+	}
 }
 
 func TestClassifyPreBreakoutSignature(t *testing.T) {

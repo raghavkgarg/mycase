@@ -1,0 +1,451 @@
+package pithistory
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"sort"
+	"time"
+)
+
+// EvaluatePEADHorizonReturns iterates through all recorded PEAD episodes and evaluates
+// forward horizon excess returns against the equal-weight benchmark at T+5, T+10, T+21.
+func (p *DB) EvaluatePEADHorizonReturns(ctx context.Context, indexName, method string) (int, error) {
+	indexName = NormalizeIndexName(indexName)
+	horizons := []int{5, 10, 21}
+
+	query := `
+SELECT 
+    e.ticker,
+    e.entry_date::VARCHAR,
+    e.entry_price,
+    e.gap_pct,
+    e.sma200_cross,
+    COALESCE(e.graduated_date::VARCHAR, '') AS grad_date,
+    COALESCE(e.invalidated_date::VARCHAR, '') AS inv_date,
+    COALESCE(e.expired_date::VARCHAR, '') AS exp_date,
+    t0.seq AS t0_seq
+FROM pead_episodes e
+JOIN trading_days t0 ON e.entry_date = t0.d
+ORDER BY e.entry_date, e.ticker;
+`
+	rows, err := p.db.QueryContext(ctx, query)
+	if err != nil {
+		return 0, fmt.Errorf("query pead episodes: %w", err)
+	}
+	defer rows.Close()
+
+	type peadRec struct {
+		ticker     string
+		entryDate  string
+		entryPrice float64
+		gapPct     float64
+		smaCross   bool
+		gradDate   string
+		invDate    string
+		expDate    string
+		t0Seq      int
+	}
+
+	var episodes []peadRec
+	for rows.Next() {
+		var ep peadRec
+		if err := rows.Scan(
+			&ep.ticker, &ep.entryDate, &ep.entryPrice, &ep.gapPct, &ep.smaCross,
+			&ep.gradDate, &ep.invDate, &ep.expDate, &ep.t0Seq,
+		); err == nil {
+			episodes = append(episodes, ep)
+		}
+	}
+	rows.Close()
+
+	insertQuery := `
+INSERT INTO pead_horizon_returns (
+    ticker, entry_date, horizon, exit_date, entry_px, exit_px, ret,
+    bench_ew_mean, bench_ew_median, bench_n, excess,
+    stage_at_h, status_at_h, last_price_flag, computed_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+ON CONFLICT (ticker, entry_date, horizon) DO NOTHING;
+`
+
+	evaluatedCount := 0
+	for _, ep := range episodes {
+		if ep.entryPrice <= 0 {
+			continue
+		}
+
+		for _, h := range horizons {
+			// Check if already computed
+			var exists bool
+			_ = p.db.QueryRowContext(ctx, `
+				SELECT true FROM pead_horizon_returns 
+				WHERE ticker = ? AND entry_date = ? AND horizon = ?;
+			`, ep.ticker, ep.entryDate, h).Scan(&exists)
+			if exists {
+				continue
+			}
+
+			// Find exit date at t0Seq + h
+			var exitDate string
+			err := p.db.QueryRowContext(ctx, "SELECT d::VARCHAR FROM trading_days WHERE seq = ? + ?;", ep.t0Seq, h).Scan(&exitDate)
+			if err != nil || exitDate == "" {
+				// Horizon has not matured yet
+				continue
+			}
+
+			// Fetch exit price
+			var exitPx float64
+			var lastPriceFlag bool
+			_ = p.db.QueryRowContext(ctx, "SELECT close FROM prices WHERE ticker = ? AND date = ?;", ep.ticker, exitDate).Scan(&exitPx)
+			if exitPx <= 0 {
+				_ = p.db.QueryRowContext(ctx, "SELECT close FROM prices WHERE ticker = ? AND date <= ? ORDER BY date DESC LIMIT 1;", ep.ticker, exitDate).Scan(&exitPx)
+				lastPriceFlag = true
+			}
+			if exitPx <= 0 {
+				continue
+			}
+
+			candRet := (exitPx / ep.entryPrice) - 1.0
+
+			// Compute Equal-Weight benchmark return over exact window
+			benchMean, benchMed, benchN := p.calculateBenchmarkReturn(ctx, ep.entryDate, ep.entryDate, exitDate, indexName)
+			excess := candRet - benchMean
+
+			// Determine status and stage at horizon
+			statusAtH := "TRACKING"
+			stageAtH := "Digesting"
+
+			switch {
+			case ep.gradDate != "" && ep.gradDate <= exitDate:
+				statusAtH = "GRADUATED"
+				stageAtH = "Coil-Ready"
+			case ep.invDate != "" && ep.invDate <= exitDate:
+				statusAtH = "INVALIDATED"
+				stageAtH = "Invalidated"
+			case ep.expDate != "" && ep.expDate <= exitDate:
+				statusAtH = "EXPIRED"
+				stageAtH = "Timed Out"
+			default:
+				// Query candidate metrics at or near exitDate
+				var vcp, deliv float64
+				err := p.db.QueryRowContext(ctx, `
+					SELECT vcp_ratio, delivery_delta 
+					FROM v_pit_candidate_scores 
+					WHERE ticker = ? AND as_of_date <= ? AND index_name = ?
+					ORDER BY as_of_date DESC 
+					LIMIT 1;
+				`, ep.ticker, exitDate, indexName).Scan(&vcp, &deliv)
+				if err == nil {
+					switch {
+					case vcp <= 0.80 && deliv >= 0.03:
+						stageAtH = "Coil-Ready"
+					case vcp <= 0.80 && deliv < 0.03:
+						stageAtH = "Coiling"
+					case vcp > 0.80 && deliv >= 0.03:
+						stageAtH = "Early Coil"
+					case deliv < 0.0:
+						stageAtH = "Distributing"
+					default:
+						stageAtH = "Digesting"
+					}
+				}
+			}
+
+			_, err = p.db.ExecContext(ctx, insertQuery,
+				ep.ticker, ep.entryDate, h, exitDate, ep.entryPrice, exitPx, candRet,
+				benchMean, benchMed, benchN, excess,
+				stageAtH, statusAtH, lastPriceFlag,
+			)
+			if err == nil {
+				evaluatedCount++
+			}
+		}
+	}
+
+	return evaluatedCount, nil
+}
+
+// projectFutureTradingDate iterates calendar days forward from startDate, skipping weekends
+// and exchange holidays recorded in the database, until the required number of trading sessions is satisfied.
+func (p *DB) projectFutureTradingDate(ctx context.Context, startDate string, sessionsNeeded int, exchange string) string {
+	if sessionsNeeded <= 0 {
+		return startDate
+	}
+	curr, err := time.Parse("2006-01-02", startDate)
+	if err != nil {
+		return startDate
+	}
+
+	// Fetch known exchange holidays on or after startDate
+	holidayMap := make(map[string]bool)
+	rows, err := p.db.QueryContext(ctx, `
+		SELECT date FROM holidays WHERE exchange = ? AND date >= ?;
+	`, exchange, startDate)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var d string
+			if err := rows.Scan(&d); err == nil {
+				holidayMap[d] = true
+			}
+		}
+	}
+
+	counted := 0
+	for i := 0; i < 120; i++ {
+		curr = curr.AddDate(0, 0, 1)
+		if curr.Weekday() == time.Saturday || curr.Weekday() == time.Sunday {
+			continue
+		}
+		dStr := curr.Format("2006-01-02")
+		if holidayMap[dStr] {
+			continue
+		}
+		counted++
+		if counted == sessionsNeeded {
+			return dStr
+		}
+	}
+	return curr.Format("2006-01-02")
+}
+
+// PrintPEADAlphaAudit renders the fixed-horizon PEAD alpha audit with bootstrap CIs and stage stratifications.
+func (p *DB) PrintPEADAlphaAudit(ctx context.Context, indexName, method string, w io.Writer) error {
+	indexName = NormalizeIndexName(indexName)
+	_, _ = p.EvaluatePEADHorizonReturns(ctx, indexName, method)
+
+	exchangeKey := "NSE"
+	if indexName == "sp500" {
+		exchangeKey = "NYSE"
+	}
+
+	fmt.Fprintln(w, "\n--- 8D. LONGITUDINAL PEAD ALPHA AUDIT (Frozen Cohorts vs Equal-Weight Benchmark) ---")
+	fmt.Fprintln(w, "Tracking all earnings gap entrants (>= +8%) at fixed horizons (T+5, T+10, T+21) from gap-day close:")
+
+	horizons := []int{5, 10, 21}
+	fmt.Fprintf(w, "  %-7s | %-12s | %-7s | %-11s | %-8s | %-7s | %-24s | %s\n",
+		"Horizon", "Matured (n)", "Dates", "Mean Excess", "Median", "Hit %", "95% CI (by-date bootstrap)", "Status")
+	fmt.Fprintln(w, "  -----------------------------------------------------------------------------------------------------------------")
+
+	hasMaturedAny := false
+	for _, h := range horizons {
+		q := `
+SELECT 
+    r.excess,
+    r.entry_date::VARCHAR
+FROM pead_horizon_returns r
+WHERE r.horizon = ?;
+`
+		rows, err := p.db.QueryContext(ctx, q, h)
+		if err != nil {
+			continue
+		}
+
+		var excesses []float64
+		var dates []string
+		for rows.Next() {
+			var ex float64
+			var d string
+			if err := rows.Scan(&ex, &d); err == nil {
+				excesses = append(excesses, ex)
+				dates = append(dates, d)
+			}
+		}
+		rows.Close()
+
+		dateSet := make(map[string]bool)
+		for _, d := range dates {
+			dateSet[d] = true
+		}
+		nDates := len(dateSet)
+		nEpisodes := len(excesses)
+
+		hdr := fmt.Sprintf("T+%d", h)
+		if nEpisodes == 0 {
+			var minSeq, maxSeq int
+			var maxDate string
+			_ = p.db.QueryRowContext(ctx, `
+				SELECT 
+					COALESCE(MIN(t.seq), 0),
+					COALESCE((SELECT MAX(seq) FROM trading_days), 0),
+					COALESCE((SELECT MAX(d)::VARCHAR FROM trading_days), '')
+				FROM pead_episodes e 
+				JOIN trading_days t ON e.entry_date = t.d;
+			`).Scan(&minSeq, &maxSeq, &maxDate)
+
+			var earliestDate string
+			if minSeq > 0 {
+				_ = p.db.QueryRowContext(ctx, `SELECT d::VARCHAR FROM trading_days WHERE seq = ? + ?;`, minSeq, h).Scan(&earliestDate)
+			}
+			if earliestDate == "" && minSeq > 0 && maxSeq > 0 {
+				rem := (minSeq + h) - maxSeq
+				if rem > 0 {
+					projectedCalDate := p.projectFutureTradingDate(ctx, maxDate, rem, exchangeKey)
+					earliestDate = fmt.Sprintf("%s (%d sessions)", projectedCalDate, rem)
+				} else {
+					earliestDate = "pending next session bar"
+				}
+			} else if earliestDate == "" {
+				earliestDate = "pending session accumulation"
+			}
+			fmt.Fprintf(w, "  %-7s | %12d | %7d | %11s | %8s | %7s | %-24s | [PENDING: matures %s]\n",
+				hdr, 0, 0, "-", "-", "-", "-", earliestDate)
+			continue
+		}
+
+		hasMaturedAny = true
+		meanExcess := 0.0
+		wins := 0
+		for _, ex := range excesses {
+			meanExcess += ex
+			if ex > 0 {
+				wins++
+			}
+		}
+		meanExcess /= float64(nEpisodes)
+		hitRate := (float64(wins) / float64(nEpisodes)) * 100.0
+
+		sortedExcess := make([]float64, len(excesses))
+		copy(sortedExcess, excesses)
+		sort.Float64s(sortedExcess)
+		medianExcess := sortedExcess[len(sortedExcess)/2]
+
+		lowerCI, upperCI := BootstrapClusterCI(excesses, dates, 1000, 42)
+		ciStr := fmt.Sprintf("[%+.1f%%, %+.1f%%]", lowerCI*100.0, upperCI*100.0)
+
+		statusStr := "🟢 MATURED"
+		if nEpisodes < 30 || nDates < 10 {
+			statusStr = fmt.Sprintf("⚠️ n=%d [INSUFFICIENT SAMPLE]", nEpisodes)
+		}
+
+		fmt.Fprintf(w, "  %-7s | %12d | %7d | %+10.2f%% | %+7.2f%% | %6.1f%% | %-24s | %s\n",
+			hdr, nEpisodes, nDates, meanExcess*100.0, medianExcess*100.0, hitRate, ciStr, statusStr)
+	}
+
+	if hasMaturedAny {
+		p.printPEADStageStratification(ctx, w)
+		p.printPEADGapStratification(ctx, w)
+	}
+
+	return nil
+}
+
+func (p *DB) printPEADStageStratification(ctx context.Context, w io.Writer) {
+	q := `
+SELECT 
+    r.horizon,
+    CASE 
+        WHEN r.status_at_h = 'GRADUATED' OR r.stage_at_h = 'Coil-Ready' THEN 'Coil-Ready/Grad'
+        WHEN r.stage_at_h = 'Early Coil' THEN 'Early Coil'
+        WHEN r.stage_at_h = 'Coiling' THEN 'Coiling'
+        WHEN r.stage_at_h = 'Digesting' THEN 'Digesting'
+        WHEN r.stage_at_h = 'Distributing' THEN 'Distributing'
+        WHEN r.status_at_h = 'INVALIDATED' OR r.stage_at_h = 'Invalidated' THEN 'Invalidated'
+        ELSE 'Other'
+    END AS cohort_stage,
+    COUNT(*) AS n,
+    ROUND(AVG(r.excess) * 100.0, 2) AS mean_excess,
+    ROUND(MEDIAN(r.excess) * 100.0, 2) AS median_excess,
+    ROUND(COUNT(CASE WHEN r.excess > 0 THEN 1 END) * 100.0 / COUNT(*), 1) AS hit_rate
+FROM pead_horizon_returns r
+GROUP BY r.horizon, cohort_stage
+ORDER BY r.horizon, 
+    CASE cohort_stage
+        WHEN 'Coil-Ready/Grad' THEN 1
+        WHEN 'Early Coil' THEN 2
+        WHEN 'Coiling' THEN 3
+        WHEN 'Digesting' THEN 4
+        WHEN 'Distributing' THEN 5
+        WHEN 'Invalidated' THEN 6
+        ELSE 7
+    END;
+`
+	rows, err := p.db.QueryContext(ctx, q)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	fmt.Fprintln(w, "\n  ▶ Stratification by Post-Gap Digestion Stage (Alpha Separation across Cohorts):")
+	fmt.Fprintf(w, "  %-7s | %-16s | %-7s | %-12s | %-10s | %s\n",
+		"Horizon", "Cohort Stage", "Count", "Mean Excess", "Median", "Hit Rate")
+	fmt.Fprintln(w, "  ---------------------------------------------------------------------------------")
+	found := false
+	hasSmallSample := false
+	for rows.Next() {
+		found = true
+		var h int
+		var stage string
+		var count int
+		var meanEx, medEx, hitRate float64
+		if err := rows.Scan(&h, &stage, &count, &meanEx, &medEx, &hitRate); err == nil {
+			hitStr := fmt.Sprintf("%5.1f%%", hitRate)
+			if count < 5 {
+				hitStr = fmt.Sprintf("%5.1f%%†", hitRate)
+				hasSmallSample = true
+			}
+			fmt.Fprintf(w, "  T+%-5d | %-16s | %7d | %+11.2f%% | %+9.2f%% | %7s\n",
+				h, stage, count, meanEx, medEx, hitStr)
+		}
+	}
+	if !found {
+		fmt.Fprintln(w, "  No matured horizon states to stratify yet.")
+	} else if hasSmallSample {
+		fmt.Fprintln(w, "  † n < 5: sample insufficient for hit rate reliability")
+	}
+}
+
+func (p *DB) printPEADGapStratification(ctx context.Context, w io.Writer) {
+	q := `
+SELECT 
+    r.horizon,
+    CASE 
+        WHEN e.gap_pct < 12.0 THEN 'GAP 8% - 12%'
+        WHEN e.gap_pct >= 12.0 AND e.gap_pct < 20.0 THEN 'GAP 12% - 20%'
+        ELSE 'GAP > 20%'
+    END AS gap_tier,
+    COUNT(*) AS n,
+    ROUND(AVG(r.excess) * 100.0, 2) AS mean_excess,
+    ROUND(MEDIAN(r.excess) * 100.0, 2) AS median_excess,
+    ROUND(COUNT(CASE WHEN r.excess > 0 THEN 1 END) * 100.0 / COUNT(*), 1) AS hit_rate
+FROM pead_horizon_returns r
+JOIN pead_episodes e ON r.ticker = e.ticker AND r.entry_date = e.entry_date
+GROUP BY r.horizon, gap_tier
+ORDER BY r.horizon, 
+    CASE gap_tier
+        WHEN 'GAP 8% - 12%' THEN 1
+        WHEN 'GAP 12% - 20%' THEN 2
+        WHEN 'GAP > 20%' THEN 3
+        ELSE 4
+    END;
+`
+	rows, err := p.db.QueryContext(ctx, q)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	fmt.Fprintln(w, "\n  ▶ Stratification by Initial Earnings Gap Size:")
+	fmt.Fprintf(w, "  %-7s | %-16s | %-7s | %-12s | %-10s | %s\n",
+		"Horizon", "Gap Tier", "Count", "Mean Excess", "Median", "Hit Rate")
+	fmt.Fprintln(w, "  ---------------------------------------------------------------------------------")
+	hasSmallSample := false
+	for rows.Next() {
+		var h int
+		var tier string
+		var count int
+		var meanEx, medEx, hitRate float64
+		if err := rows.Scan(&h, &tier, &count, &meanEx, &medEx, &hitRate); err == nil {
+			hitStr := fmt.Sprintf("%5.1f%%", hitRate)
+			if count < 5 {
+				hitStr = fmt.Sprintf("%5.1f%%†", hitRate)
+				hasSmallSample = true
+			}
+			fmt.Fprintf(w, "  T+%-5d | %-16s | %7d | %+11.2f%% | %+9.2f%% | %7s\n",
+				h, tier, count, meanEx, medEx, hitStr)
+		}
+	}
+	if hasSmallSample {
+		fmt.Fprintln(w, "  † n < 5: sample insufficient for hit rate reliability")
+	}
+}

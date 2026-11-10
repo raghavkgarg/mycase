@@ -25,6 +25,11 @@ type CandidateScoreDetail struct {
 	RVOLZScore                 float64 `json:"rvol_z_score"`
 	DecayedPP                  float64 `json:"decayed_pp"`
 	DeliveryDelta              float64 `json:"delivery_delta"`
+	RDM10                      float64 `json:"rdm_10,omitempty"`
+	Pillar4Blended             float64 `json:"pillar4_blended,omitempty"`
+	ScoreAccel                 float64 `json:"score_accel,omitempty"`
+	Score5DAvg                 float64 `json:"score_5d_avg,omitempty"`
+	PoolSigma                  float64 `json:"pool_sigma,omitempty"`
 	FinalWeight                float64 `json:"final_weight"`
 	PassedStage1               bool    `json:"passed_stage1"`
 	DataFetchFailed            bool    `json:"data_fetch_failed"`

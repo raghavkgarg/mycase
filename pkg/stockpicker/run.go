@@ -334,6 +334,14 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 	for f := range tracker.FetchFailures {
 		failedSet[f] = true
 	}
+	var survivorRawScores []float64
+	for _, sym := range activeKeys {
+		if s, ok := tracker.RawScores[sym]; ok && s > 0 {
+			survivorRawScores = append(survivorRawScores, s)
+		}
+	}
+	poolSigma := yfinance.CalculatePoolSigma(survivorRawScores, 1.0)
+
 	candidateMap := make(map[string]CandidateScoreDetail, len(combinedTickers))
 	for _, t := range combinedTickers {
 		isFetchFailed := failedSet[t]
@@ -352,6 +360,8 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 		}
 		var compRS, vcpRatio, rvolZ, ppScore, delivDelta float64
 		var delivInsufficient bool
+		rdm10 := 1.0
+		p4Blended := 0.0
 		if hist, ok := fullHistory[t]; ok && len(hist.Closes) >= 60 {
 			compRS, _, _, _ = yfinance.CalculateCompositeRS(hist.Closes, benchmarkPrices, t)
 			vcpRatio, _ = yfinance.CalculateVCPTightness(hist.Closes, hist.Opens)
@@ -366,6 +376,8 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 			}
 			delivDelta, _, _, dErr = yfinance.GetDeliveryDelta(fundamentals[t].DeliveryHistory, settledDate, 0)
 			delivInsufficient = (dErr != nil)
+			// Pillar 4: Pure spot 1D delivery delta only (see docs/book/5-10-Research-RDM.md).
+			p4Blended = NormScore(delivDelta, DeliveryDeltaBounds, 25.0, false)
 		}
 		var fpVal, upsideVal float64
 		var mosVerdict string
@@ -401,6 +413,9 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 			RVOLZScore:                 rvolZ,
 			DecayedPP:                  ppScore,
 			DeliveryDelta:              delivDelta,
+			RDM10:                      rdm10,
+			Pillar4Blended:             p4Blended,
+			PoolSigma:                  poolSigma,
 			Selected:                   selectedSet[t],
 			FinalWeight:                finalWeights[t],
 			Sector:                     sectors[t],

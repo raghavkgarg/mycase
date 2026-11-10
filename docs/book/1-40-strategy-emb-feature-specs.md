@@ -297,7 +297,20 @@ When an active holding in `data/microsmall.csv` triggers a Level 3 Trend Rupture
 
 ## 6. Longitudinal PIT Research & Deductions (DuckDB)
 
-With multi-week continuous PIT data (August 28, 2026 $\rightarrow$ Present), the system executes longitudinal institutional deductions. Currently implemented in `analytics.go` Sections 7–11.
+With multi-week continuous PIT data (August 28, 2026 $\rightarrow$ Present), the system executes longitudinal institutional deductions across 14 sections (Sections 0–13 in `pkg/pithistory`).
+
+### 0. Section 0: Executive Action Dashboard & Daily Decision Playbook
+The terminal deduction pipeline begins with an auto-generated command dashboard (`eval_summary.go`) structuring daily state across 4 modular, rule-driven Unicode telemetry boxes:
+1. **Macro Regime & Portfolio Posture**: $R_{\text{eff}}$, regime state, dynamic hurdle points, 3-session raw velocity ($(R_0 - R_{-3})/3$), re-entry horizon status, top candidate at gate (raw & effective score), active allocations, cash %, sector cap headroom, hysteresis buffers, and active shadow mode relief notice (`Shadow Mode : LIVE PROMOTION ACTIVE (1 rescued: NSE:NAZARA via delivery_override)`).
+2. **Stage-1 Pool Health, Score Compression & Factor IC**: Survivors / pass rate, primary bottleneck, score quantiles ($P90, P50, P25$), $P90 - P50$ spread, absolute P90 collapse tracking (`P90 COMPRESSED`), $T+21$ Spearman Rank IC ($\rho$), Newey-West $t$-stat ($t_{\text{NW}}$), hit rate, and leading pillar attribution (`Pillar 4 Deliv Δ > VCP`).
+3. **EMB Lifecycle Conveyor Belt & Workflow Matrix**: A unified 4-stage execution matrix organizing candidates across their chronological maturation path:
+   - **Stage 1: The Catalyst (Sec 8C — PEAD Fast-Track)**: Post-earnings gap digestion ($\ge +8.0\%$) and 200-SMA trend holding. Tracks active tracking count, recent graduates, and top coiled names. *Horizon: 1–21 sessions. Action: Audit digestion daily; flag `Coil-Ready` for Stage-1 entry.*
+   - **Stage 2: The Incubation (Sec 8A — Stealth Radar)**: Blocked near-misses accumulating institutional delivery. Governed by centralized dual-trigger logic: discrete spring ($\Delta\text{Deliv} \ge +8.0\%$) or tight-base coil ($\Delta\text{Deliv} \ge +6.0\% \land \text{VCP} \le 0.85 \land \text{RS} \ge 0$). *Horizon: 1–15 sessions. Action: Track gate clearance; pre-screen for Stage-1 graduation.*
+   - **Stage 3: The Velocity (Sec 5 — Trajectory Shifts)**: Multi-session score kinematics ($|\Delta| \ge 4.0\text{ pt}$). Inflow surges vs. outflow degradation. *Horizon: 1–3 sessions. Action: Fast-track rising velocity into Launchpad; auto-quarantine decliners.*
+   - **Stage 4: The Execution (Sec 7 — Launchpad Runway)**: Multi-session survivor state breakdown (`BASE-STRONG`, `BASE-ACCUM`, `QUARANTINE`, etc.). Verifies dynamic hurdle qualification and position sizing. *Horizon: Intraday to T+1. Action: Deploy capital if hurdle cleared; enforce risk caps.*
+4. **Today's Directive & System Health**: Deterministic capital deployment execution directives (`EvaluateDailyDecision`) combined with upstream data feed health synchronization (`751/752 active feeds synchronized (1 upstream drop, 0 phantom bars)`).
+
+All box borders enforce strict 119-character visible-width ANSI padding (`renderTelemetryBox`, `padVisibleANSI`, `truncateVisible`) with inner content width $\le 111$ runes, ensuring zero terminal border blowouts or truncated lines across platforms.
 
 > [!IMPORTANT]
 > **Hardcoded Lookback Cap**: `analytics.go:306` currently limits `GetRunHistory` to 10 runs. This must be parametrized via the CLI `--days` flag (default 30) to display the full database history from Aug 28 onward.
@@ -324,7 +337,9 @@ Tracks the daily count and percentage of Stage-1 survivors by sector:
 ### D. Empirical Forward Return & Alpha Calibration ($T+5\text{d}, T+10\text{d}, T+21\text{d}$)
 Since historical snapshots are now older than 21 days, `pit_candidate_scores.forward_return_21d` is backfilled from realized prices:
 - **P90 vs P25 Quantile Spread**: Proves whether top decile scores deliver excess returns over lower quartiles.
-- **Radar Alpha Audit**: Evaluates the realized performance of stealth accumulation candidates relative to NIFTY benchmark returns.
+- **Section 8B (Radar Alpha Audit)**: Evaluates the realized performance of stealth accumulation candidates relative to NIFTY benchmark returns.
+- **Section 8C (PEAD Fast-Track Watchlist)**: Bridges corporate earnings announcement gaps ($\ge +8.0\%$) into technical digestion tracking (200-SMA floor, VCP compression $\le 0.80$, delivery accumulation $\ge +3.0\%$) over a 21-session runway without contaminating core scoring.
+- **Section 8D (Longitudinal PEAD Alpha Audit)**: Event study validating post-earnings drift across frozen historical cohorts at $T+5, T+10, T+21$ against the equal-weight universe benchmark. Includes 95% block cluster bootstrap CIs, small-sample reliability guards ($n < 5$ marked with `†` to guard against single-observation $\Delta \ge 20\%$ swings), ascending surprise tier ordering (`8%-12%`, `12%-20%`, `>20%`), and exchange calendar/holiday-aware forward maturity projections.
 
 ### E. Gate Churn Rate & Pool Stability Oscillator
 Measures the day-to-day instability of the Stage-1 survivor pool:
@@ -492,7 +507,7 @@ When a stock exists in **both** `data/microsmall.csv` (live holding) and qualifi
 
 | Workflow | Command Line | Description | Status |
 |---|---|---|---|
-| **PIT Deep Analysis** | `mycase pit analysis --days 60`<br>*(or `mycase -i niftytotalmarket -m earlymb -a`)* | Full longitudinal deduction (Regime, Quantiles, Streaks, Sector Rotation, Incubator with CV, Shadow Mode, Churn, Regime Stratification). | ✅ Live |
+| **PIT Deep Analysis** | `mycase pit analysis --days 60`<br>*(or `mycase -i niftytotalmarket -m earlymb -a`)* | Full longitudinal deduction across 14 sections starting with Section 0 (Executive Summary & Action Feed) through Sections 1–13 (Attrition, Regime, Quantiles, Sector Defense, Trajectory, Data Health, Launchpad, Radar & PEAD Alpha Audits, Daily Gainers, Shadow Divergence, Churn, Regime Stratification, Rank IC). | ✅ Live |
 | **Dual Consensus** | `mycase pit consensus --top 15` | Cross-strategy consensus leaderboard combining MB and EarlyMB with active holding and staged tags. | ✅ Live |
 | **Single Ticker Velocity** | `mycase pit stats --ticker NSE:PARKHOSPS` | Longitudinal score and gate trajectory for a specific constituent. | ✅ Live |
 | **Shadow Mode Divergence** | `mycase pit stats --shadow` | Stage-1 legacy vs relief gate divergence audit. | ✅ Live |

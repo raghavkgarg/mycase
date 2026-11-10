@@ -98,6 +98,17 @@ CREATE TABLE IF NOT EXISTS cache_meta (
     fetched_at BIGINT  NOT NULL,
     PRIMARY KEY (ticker, range_key)
 );
+CREATE TABLE IF NOT EXISTS delivery_series (
+    ticker           VARCHAR NOT NULL,
+    as_of_date       DATE NOT NULL,
+    net_delivery_qty DOUBLE NOT NULL,
+    trade_qty        DOUBLE,
+    delivery_pct     DOUBLE,
+    source           VARCHAR DEFAULT 'NSE',
+    created_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (ticker, as_of_date)
+);
+CREATE INDEX IF NOT EXISTS idx_deliv_ticker_date ON delivery_series (ticker, as_of_date);
 CREATE TABLE IF NOT EXISTS pipeline_runs (
     run_id       VARCHAR PRIMARY KEY,
     started_at   BIGINT  NOT NULL,

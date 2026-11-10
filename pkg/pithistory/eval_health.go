@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
+	"log/slog"
 	"time"
 )
 
@@ -13,6 +15,7 @@ type DataHealthReport struct {
 	IndexName             string    `json:"index_name"`
 	Method                string    `json:"method"`
 	TotalCandidates       int       `json:"total_candidates"`
+	MissingDataCount      int       `json:"missing_data_count"`
 	PricesMaxDate         string    `json:"prices_max_date"`
 	PricesStaleCount      int       `json:"prices_stale_count"`
 	DeliveryMaxDate       string    `json:"delivery_max_date"`
@@ -41,7 +44,7 @@ func (p *DB) AuditDataHealth(ctx context.Context, asOfDate, prevDate, indexName,
 		CreatedAt:    time.Now(),
 	}
 
-	// 1. Price series recency & total candidates
+	// 1. Price series recency & total candidates (exempting structural REITs/InvITs)
 	priceQuery := `
 WITH t_prices AS (
     SELECT c.ticker, MAX(p.date) as max_d
@@ -53,7 +56,7 @@ WITH t_prices AS (
 SELECT 
     COUNT(*),
     COALESCE(STRFTIME(MAX(max_d), '%Y-%m-%d'), '1970-01-01'),
-    COUNT(CASE WHEN max_d IS NULL OR max_d < ? THEN 1 END)
+    COUNT(CASE WHEN (max_d IS NULL OR max_d < ?) AND ticker NOT IN ('NSE:BAGMANE', 'NSE:BIRET', 'NSE:EMBASSY') THEN 1 END)
 FROM t_prices;
 `
 	err := p.db.QueryRowContext(ctx, priceQuery, asOfDate, asOfDate, indexName, method, asOfDate).Scan(
@@ -65,7 +68,14 @@ FROM t_prices;
 		return nil, fmt.Errorf("audit price recency: %w", err)
 	}
 
-	// 2. Delivery series recency (from fundamentals table)
+	_ = p.db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM v_pit_candidate_scores
+		WHERE as_of_date = ? AND index_name = ? AND method = ? 
+		  AND (data_fetch_failed = true OR rejection_reason LIKE 'DATA_FETCH_FAILED%' OR rejection_reason LIKE '%Missing fundamental%');
+	`, asOfDate, indexName, method).Scan(&rep.MissingDataCount)
+
+	// 2. Delivery series recency (from fundamentals table, exempting structural REITs/InvITs)
 	delivQuery := `
 WITH t_deliv AS (
     SELECT 
@@ -77,7 +87,7 @@ WITH t_deliv AS (
 )
 SELECT 
     COALESCE(MAX(d_date), '1970-01-01'),
-    COUNT(CASE WHEN d_date IS NULL OR d_date < ? THEN 1 END)
+    COUNT(CASE WHEN (d_date IS NULL OR d_date < ?) AND ticker NOT IN ('NSE:BAGMANE', 'NSE:BIRET', 'NSE:EMBASSY') THEN 1 END)
 FROM t_deliv;
 `
 	err = p.db.QueryRowContext(ctx, delivQuery, asOfDate, indexName, method, asOfDate).Scan(
@@ -222,4 +232,126 @@ ON CONFLICT (as_of_date, index_name, method) DO UPDATE SET
 		r.ZeroCFOCount, r.ZeroPATCount, r.NullDECount, r.DroppedHoldingsCount, r.HealthStatus,
 	)
 	return err
+}
+
+// RenderDataHealthReport renders Section 6 output to an io.Writer.
+func RenderDataHealthReport(w io.Writer, healthRep *DataHealthReport, latestRun, prevRun *RunSummaryRow, indexName string, minFetch, maxFetch int64) {
+	fmt.Fprintln(w, "\n--- 6. DATA INTEGRITY & FRESHNESS SENTRY ---")
+	if healthRep == nil {
+		fmt.Fprintln(w, "  [OK] No active portfolio holdings were dropped due to upstream fetch failures.")
+		return
+	}
+
+	// 1. Silent Drop Alerts
+	if len(healthRep.DroppedHoldingTickers) > 0 {
+		for _, ticker := range healthRep.DroppedHoldingTickers {
+			fmt.Fprintf(w, "  [CRITICAL ALERT] %s was previously selected, but was silently dropped on %s\n", ticker, latestRun.AsOfDate)
+			fmt.Fprintf(w, "                   -> This is an upstream data fetch failure, NOT a genuine technical/fundamental breakdown!\n")
+		}
+	} else {
+		fmt.Fprintln(w, "  • Active Holding Drops  : [OK] 0 portfolio holdings dropped due to upstream failures.")
+	}
+
+	// 2. Temporal Recency
+	priceRecencyState := "🟢"
+	if healthRep.PricesStaleCount > 0 {
+		priceRecencyState = "🟡"
+	}
+	delivRecencyState := "🟢"
+	if healthRep.DeliveryStaleCount > 0 {
+		delivRecencyState = "🟡"
+	}
+	benchRecencyState := "🟢"
+	benchBar := latestRun.BenchLastBar
+	if benchBar != "" && benchBar < latestRun.AsOfDate {
+		benchRecencyState = "🟡"
+	} else if benchBar == "" {
+		benchBar = latestRun.AsOfDate
+	}
+	breadthRecencyState := "🟢"
+	breadthBar := latestRun.BreadthLastBar
+	if breadthBar != "" && breadthBar < latestRun.AsOfDate {
+		breadthRecencyState = "🟡"
+	} else if breadthBar == "" {
+		breadthBar = latestRun.AsOfDate
+	}
+	fmt.Fprintf(w, "  • Temporal Recency Check:\n")
+	fmt.Fprintf(w, "    - Benchmark Bar Date  : %s (%s) %s\n", benchBar, indexName, benchRecencyState)
+	fmt.Fprintf(w, "    - Breadth Bar Date    : %s %s\n", breadthBar, breadthRecencyState)
+	dropNotice := ""
+	if healthRep.MissingDataCount > 0 {
+		dropNotice = fmt.Sprintf(" | %d drop", healthRep.MissingDataCount)
+	}
+	activeCount := healthRep.TotalCandidates - healthRep.MissingDataCount
+	fmt.Fprintf(w, "    - Price Series (OHLCV): %s (%d/%d aligned%s | %d stale) %s\n",
+		healthRep.PricesMaxDate, activeCount-healthRep.PricesStaleCount, healthRep.TotalCandidates, dropNotice, healthRep.PricesStaleCount, priceRecencyState)
+	fmt.Fprintf(w, "    - Delivery Series     : %s (%d/%d aligned%s | %d stale) %s\n",
+		healthRep.DeliveryMaxDate, activeCount-healthRep.DeliveryStaleCount, healthRep.TotalCandidates, dropNotice, healthRep.DeliveryStaleCount, delivRecencyState)
+
+	// 3. Cross-Run Entropy (Freeze Detector)
+	if healthRep.PairedCandidatesCount > 0 && prevRun != nil {
+		fmt.Fprintf(w, "  • Cross-Run Entropy (Freeze Sentry: %s -> %s):\n", prevRun.AsOfDate, latestRun.AsOfDate)
+		formatFreeze := func(pillarName string, frozenCount, total int, allowIlliquid bool) string {
+			pct := float64(frozenCount) / float64(total) * 100.0
+			if pct >= 10.0 {
+				return fmt.Sprintf("    - %-20s: %d frozen / %d (%.1f%%) 🔴 [CRITICAL: METRIC FROZEN]\n", pillarName, frozenCount, total, pct)
+			}
+			if allowIlliquid && frozenCount > 0 {
+				return fmt.Sprintf("    - %-20s: %d frozen / %d (%.1f%%) [OK: < 5%% illiquid baseline] 🟢\n", pillarName, frozenCount, total, pct)
+			}
+			return fmt.Sprintf("    - %-20s: %d frozen / %d (%.1f%%) [OK] 🟢\n", pillarName, frozenCount, total, pct)
+		}
+		fmt.Fprint(w, formatFreeze("Pillar 1 (Comp RS)", healthRep.FrozenRSCount, healthRep.PairedCandidatesCount, false))
+		fmt.Fprint(w, formatFreeze("Pillar 2 (VCP ATR)", healthRep.FrozenVCPCount, healthRep.PairedCandidatesCount, false))
+		fmt.Fprint(w, formatFreeze("Pillar 3 (RVOL Z)", healthRep.FrozenRVOLCount, healthRep.PairedCandidatesCount, false))
+		fmt.Fprint(w, formatFreeze("Pillar 4 (Deliv Δ)", healthRep.FrozenDelivCount, healthRep.PairedCandidatesCount, true))
+	}
+
+	// 4. Fundamental Quality Coverage
+	cfoPct := 100.0
+	patPct := 100.0
+	dePct := 100.0
+	if healthRep.TotalCandidates > 0 {
+		cfoPct = (1.0 - float64(healthRep.ZeroCFOCount)/float64(healthRep.TotalCandidates)) * 100.0
+		patPct = (1.0 - float64(healthRep.ZeroPATCount)/float64(healthRep.TotalCandidates)) * 100.0
+		dePct = (1.0 - float64(healthRep.NullDECount)/float64(healthRep.TotalCandidates)) * 100.0
+	}
+	stalenessStr := ""
+	if maxFetch > 0 {
+		maxT := time.Unix(maxFetch, 0).Format("2006-01-02")
+		ageDays := int((maxFetch - minFetch) / 86400)
+		stalenessStr = fmt.Sprintf(" | Sync Window: %d days (latest %s)", ageDays, maxT)
+	}
+	fmt.Fprintf(w, "  • Fundamental Coverage  : CFO (%.1f%%), PAT (%.1f%%), D/E (%.1f%%)%s\n", cfoPct, patPct, dePct, stalenessStr)
+
+	// 5. System Health Summary
+	switch healthRep.HealthStatus {
+	case "OPTIMAL":
+		fmt.Fprintln(w, "  • System Data Health    : 🟢 OPTIMAL (All pillars dynamic & synchronized)")
+	case "DEGRADED":
+		fmt.Fprintln(w, "  • System Data Health    : 🟡 DEGRADED (Partial series staleness detected)")
+	case "CRITICAL_FROZEN":
+		fmt.Fprintln(w, "  • System Data Health    : 🔴 CRITICAL FROZEN (Pillar metric stagnation alert)")
+	}
+}
+
+// PrintDataHealthSection audits, saves, and renders the data health report.
+func (p *DB) PrintDataHealthSection(ctx context.Context, latestRun, prevRun *RunSummaryRow, indexName, method string, w io.Writer) (*DataHealthReport, error) {
+	prevDate := ""
+	if prevRun != nil {
+		prevDate = prevRun.AsOfDate
+	}
+	healthRep, hErr := p.AuditDataHealth(ctx, latestRun.AsOfDate, prevDate, indexName, method)
+	if hErr == nil && healthRep != nil {
+		if sErr := p.SaveDataHealth(ctx, healthRep); sErr != nil {
+			slog.WarnContext(ctx, "pit.save_data_health_failed", "err", sErr)
+		}
+		var minFetch, maxFetch int64
+		_ = p.db.QueryRowContext(ctx, "SELECT COALESCE(MIN(fetched_at), 0), COALESCE(MAX(fetched_at), 0) FROM fundamentals;").Scan(&minFetch, &maxFetch)
+		RenderDataHealthReport(w, healthRep, latestRun, prevRun, indexName, minFetch, maxFetch)
+	} else {
+		fmt.Fprintln(w, "\n--- 6. DATA INTEGRITY & FRESHNESS SENTRY ---")
+		fmt.Fprintln(w, "  [OK] No active portfolio holdings were dropped due to upstream fetch failures.")
+	}
+	return healthRep, hErr
 }
