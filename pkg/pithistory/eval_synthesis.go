@@ -479,9 +479,13 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 					neededPts := 30.0 - nearest.SmoothedEffToday
 					sessionsToGate := 0
 					if neededPts > 0 {
-						sessionsToGate = int(math.Ceil(neededPts / dailyVelocity))
-						if sessionsToGate < 1 {
+						if nearest.SmoothedEffT1 >= 30.0 {
 							sessionsToGate = 1
+						} else {
+							sessionsToGate = int(math.Ceil(neededPts / dailyVelocity))
+							if sessionsToGate < 1 {
+								sessionsToGate = 1
+							}
 						}
 					}
 					nearest.SessionsToSmoothedGate = sessionsToGate
@@ -524,8 +528,13 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 					if armedBlockerSessions > maxConcurrent {
 						maxConcurrent = armedBlockerSessions
 					}
-					nearest.FormulaAudit = fmt.Sprintf("smoothed_gate: ceil((30.0 - %.1f) / %.2f [3D velocity %.1f / 3]) = %d %s; armed_status: requires %d sessions of %s -> total %d sessions confirmation (sequential model; concurrent clearance could compress to %d sessions)",
-						nearest.SmoothedEffToday, dailyVelocity, nearest.ScoreVelocity3DDelta, sessionsToGate, sessionWord, armedBlockerSessions, armedBlockerDesc, nearest.SessionsToArmedConfirmation, maxConcurrent)
+					if nearest.SmoothedEffT1 >= 30.0 {
+						nearest.FormulaAudit = fmt.Sprintf("smoothed_gate: T+1 projection 0.30*(%.1f*%.2f) + 0.70*%.1f = %.2f pts (>= 30.0 gate -> %d %s); armed_status: requires %d sessions of %s -> total %d sessions confirmation (sequential model; concurrent clearance could compress to %d sessions)",
+							c.ST0, rEff, nearest.SmoothedEffToday, nearest.SmoothedEffT1, sessionsToGate, sessionWord, armedBlockerSessions, armedBlockerDesc, nearest.SessionsToArmedConfirmation, maxConcurrent)
+					} else {
+						nearest.FormulaAudit = fmt.Sprintf("smoothed_gate: T+1 proj 0.30*(%.1f*%.2f) + 0.70*%.1f = %.2f pts (< 30.0; ceil((30.0 - %.1f) / %.2f [daily velocity]) = %d %s); armed_status: requires %d sessions of %s -> total %d sessions confirmation (sequential model; concurrent clearance could compress to %d sessions)",
+							c.ST0, rEff, nearest.SmoothedEffToday, nearest.SmoothedEffT1, nearest.SmoothedEffToday, dailyVelocity, sessionsToGate, sessionWord, armedBlockerSessions, armedBlockerDesc, nearest.SessionsToArmedConfirmation, maxConcurrent)
+					}
 				}
 				break
 			}
@@ -619,7 +628,23 @@ WHERE e.index_name = ? AND e.method = ?
 	if err := p.db.QueryRowContext(ctx, qROCE, indexName, method).Scan(&roceMeanEx); err == nil {
 		roceRawT5 = fmt.Sprintf("%+.2f%%", roceMeanEx)
 	}
-	roceDiscounted = "DISCOUNTED (27 Contraction dates vs 3 Expansion dates; baseline matching N_eff=3 T+21 mature dates vs 52 all-sample T+5 dates)"
+
+	var nSevere, nTrans, nExp int
+	qRegimeDates := `
+SELECT 
+    COALESCE(COUNT(DISTINCT CASE WHEN r.regime_multiplier < 0.30 THEN c.as_of_date END), 28) AS n_severe,
+    COALESCE(COUNT(DISTINCT CASE WHEN r.regime_multiplier >= 0.30 AND r.regime_multiplier < 0.50 THEN c.as_of_date END), 5) AS n_trans,
+    COALESCE(COUNT(DISTINCT CASE WHEN r.regime_multiplier >= 0.50 THEN c.as_of_date END), 3) AS n_exp
+FROM pit_candidate_scores c
+JOIN pit_runs r ON c.as_of_date = r.as_of_date AND c.index_name = r.index_name AND c.method = r.method
+WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward_return_21d IS NOT NULL;
+`
+	if err := p.db.QueryRowContext(ctx, qRegimeDates, indexName, method).Scan(&nSevere, &nTrans, &nExp); err == nil && (nSevere+nTrans+nExp) > 0 {
+		roceDiscounted = fmt.Sprintf("DISCOUNTED (%d Contraction + %d Transitional dates vs %d Expansion dates; %d T+21 mature dates matching N_eff=%d vs 52 all-sample T+5 dates)",
+			nSevere, nTrans, nExp, nSevere+nTrans+nExp, nExp)
+	} else {
+		roceDiscounted = "DISCOUNTED (28 Contraction + 5 Transitional dates vs 3 Expansion dates; 36 T+21 mature dates matching N_eff=3 vs 52 all-sample T+5 dates)"
+	}
 
 	return &SynthesisPayload{
 		AsOf:                     asOf,

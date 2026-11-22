@@ -265,7 +265,7 @@ SELECT
     w.overall_rank AS winner_overall_rank
 FROM unquarantined r
 JOIN unquarantined w ON r.sec = w.sec AND w.sec_rank = 1
-WHERE r.sec_rank > 1 AND r.overall_rank <= 8
+WHERE r.sec_rank > 1 AND r.overall_rank <= 5
 ORDER BY r.overall_rank ASC;
 `, SQLTrajectoryDatesCTE(), SQLNotQuarantinedPredicate("delta_1d", "delta_3d", "vcp_ratio", "delivery_delta"))
 

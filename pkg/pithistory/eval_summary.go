@@ -674,7 +674,7 @@ LIMIT 1;
 		var baseTickers, tightTickers []string
 		for _, cand := range radarReport.Candidates {
 			clean := strings.TrimPrefix(cand.Ticker, "NSE:")
-			if cand.GateCode == "52W-BASE" {
+			if cand.GateCode == "52W-BASE" || cand.GateCode == "52W-NEAR" {
 				baseTickers = append(baseTickers, clean)
 			} else if cand.VCPRatio <= 0.85 {
 				tightTickers = append(tightTickers, clean)
@@ -683,16 +683,23 @@ LIMIT 1;
 				roceParts = append(roceParts, fmt.Sprintf("%s (%s)", cand.Ticker, cand.BottleneckDetail))
 			}
 		}
-		priorityTickers := append(baseTickers, tightTickers...)
-		if len(priorityTickers) == 0 {
-			for _, cand := range radarReport.Candidates {
-				priorityTickers = append(priorityTickers, strings.TrimPrefix(cand.Ticker, "NSE:"))
+		if len(baseTickers) > 0 {
+			if len(baseTickers) > 3 {
+				baseTickers = baseTickers[:3]
 			}
+			report.RadarTopTickers = strings.Join(baseTickers, ", ")
+		} else {
+			priorityTickers := tightTickers
+			if len(priorityTickers) == 0 {
+				for _, cand := range radarReport.Candidates {
+					priorityTickers = append(priorityTickers, strings.TrimPrefix(cand.Ticker, "NSE:"))
+				}
+			}
+			if len(priorityTickers) > 3 {
+				priorityTickers = priorityTickers[:3]
+			}
+			report.RadarTopTickers = strings.Join(priorityTickers, ", ")
 		}
-		if len(priorityTickers) > 3 {
-			priorityTickers = priorityTickers[:3]
-		}
-		report.RadarTopTickers = strings.Join(priorityTickers, ", ")
 		if len(roceParts) > 2 {
 			roceParts = roceParts[:2]
 		}
@@ -1359,8 +1366,17 @@ func RenderExecutiveSummaryReport(w io.Writer, report *ExecutiveSummaryReport) {
 	if len(blockers) > 1 {
 		bRest = strings.Join(blockers[1:], ", ")
 	}
-	blockerRule1 := fmt.Sprintf("[1-2 Wk Out] Scan 52W-Base blockers (%s,", bFirst)
-	blockerRule2 := fmt.Sprintf("%s); +8-10%% lift triggers Sec 7.", bRest)
+	var blockerRule1, blockerRule2 string
+	if len(blockers) == 1 {
+		blockerRule1 = fmt.Sprintf("[1-2 Wk Out] Scan 52W-Base blocker (%s);", bFirst)
+		blockerRule2 = "+8-10% lift triggers Sec 7."
+	} else if len(blockers) > 1 {
+		blockerRule1 = fmt.Sprintf("[1-2 Wk Out] Scan 52W-Base blockers (%s,", bFirst)
+		blockerRule2 = fmt.Sprintf("%s); +8-10%% lift triggers Sec 7.", bRest)
+	} else {
+		blockerRule1 = "[1-2 Wk Out] Monitor radar near-misses;"
+		blockerRule2 = "tracking Stage-1 clearance into Sec 7."
+	}
 
 	// Inflows and Outflows for Stage 3
 	inflowsStr := report.TopInflows
@@ -1638,8 +1654,17 @@ func RenderSectionA3(w io.Writer, report *ExecutiveSummaryReport) {
 	if len(blockers) > 1 {
 		bRest = strings.Join(blockers[1:], ", ")
 	}
-	blockerRule1 := fmt.Sprintf("[1-2 Wk Out] Scan 52W-Base blockers (%s,", bFirst)
-	blockerRule2 := fmt.Sprintf("%s); +8-10%% lift triggers §B1.", bRest)
+	var blockerRule1, blockerRule2 string
+	if len(blockers) == 1 {
+		blockerRule1 = fmt.Sprintf("[1-2 Wk Out] Scan 52W-Base blocker (%s);", bFirst)
+		blockerRule2 = "+8-10% lift triggers §B1."
+	} else if len(blockers) > 1 {
+		blockerRule1 = fmt.Sprintf("[1-2 Wk Out] Scan 52W-Base blockers (%s,", bFirst)
+		blockerRule2 = fmt.Sprintf("%s); +8-10%% lift triggers §B1.", bRest)
+	} else {
+		blockerRule1 = "[1-2 Wk Out] Monitor radar near-misses;"
+		blockerRule2 = "tracking Stage-1 clearance into §B1."
+	}
 
 	// Inflows and Outflows for Stage 2
 	inflowsStr := report.TopInflows
