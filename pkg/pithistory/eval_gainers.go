@@ -47,7 +47,8 @@ t_dates AS (
         MAX(CASE WHEN rn = 1 THEN as_of_date END) AS d_t0,
         MAX(CASE WHEN rn = 2 THEN as_of_date END) AS d_t1,
         MAX(CASE WHEN rn = 3 THEN as_of_date END) AS d_t2,
-        MAX(CASE WHEN rn = 4 THEN as_of_date END) AS d_t3
+        MAX(CASE WHEN rn = 4 THEN as_of_date END) AS d_t3,
+        MAX(CASE WHEN rn = 5 THEN as_of_date END) AS d_t4
     FROM (SELECT as_of_date, ROW_NUMBER() OVER (ORDER BY as_of_date DESC) as rn FROM pit_runs WHERE index_name = ? AND method = ? AND as_of_date <= ?)
 ),
 pool_stats AS (
@@ -65,28 +66,81 @@ t_scores AS (
         MAX(CASE WHEN s.as_of_date = d.d_t0 THEN s.raw_score END) as s_t0,
         MAX(CASE WHEN s.as_of_date = d.d_t1 AND s.passed_stage1 THEN s.raw_score END) as s_t1,
         MAX(CASE WHEN s.as_of_date = d.d_t2 AND s.passed_stage1 THEN s.raw_score END) as s_t2,
-        MAX(CASE WHEN s.as_of_date = d.d_t3 AND s.passed_stage1 THEN s.raw_score END) as s_t3
+        MAX(CASE WHEN s.as_of_date = d.d_t3 AND s.passed_stage1 THEN s.raw_score END) as s_t3,
+        MAX(CASE WHEN s.as_of_date = d.d_t4 AND s.passed_stage1 THEN s.raw_score END) as s_t4
     FROM pit_candidate_scores s
     CROSS JOIN t_dates d
     WHERE s.index_name = ? AND s.method = ?
-      AND s.as_of_date IN (d.d_t0, d.d_t1, d.d_t2, d.d_t3)
+      AND s.as_of_date IN (d.d_t0, d.d_t1, d.d_t2, d.d_t3, d.d_t4)
     GROUP BY s.ticker
 ),
-lp_t1 AS (
-    SELECT 
+ranked_runs AS (
+    SELECT as_of_date, ROW_NUMBER() OVER (ORDER BY as_of_date DESC) as rn
+    FROM pit_runs
+    WHERE index_name = ? AND method = ? AND as_of_date <= ?
+),
+score_stats AS (
+    SELECT s.ticker,
+           ROUND(COALESCE(STDDEV_POP(s.raw_score) / NULLIF(AVG(s.raw_score), 0), 0.0), 2) AS score_cv
+    FROM pit_candidate_scores s
+    JOIN ranked_runs r ON s.as_of_date = r.as_of_date
+    WHERE s.index_name = ? AND s.method = ? AND r.rn <= 5
+    GROUP BY s.ticker
+),
+score_stats_t1 AS (
+    SELECT s.ticker,
+           ROUND(COALESCE(STDDEV_POP(s.raw_score) / NULLIF(AVG(s.raw_score), 0), 0.0), 2) AS score_cv
+    FROM pit_candidate_scores s
+    JOIN ranked_runs r ON s.as_of_date = r.as_of_date
+    WHERE s.index_name = ? AND s.method = ? AND r.rn BETWEEN 2 AND 6
+    GROUP BY s.ticker
+),
+pre_vol_lp_t1 AS (
+    SELECT
+        ticker,
+        CASE
+            WHEN MAX(rn) >= 50 AND NULLIF(AVG(CASE WHEN rn <= 50 THEN volume END), 0) > 0
+            THEN AVG(CASE WHEN rn <= 5 THEN volume END) / AVG(CASE WHEN rn <= 50 THEN volume END)
+            ELSE NULL
+        END AS vol_ratio_t1
+    FROM (
+        SELECT
+            p.ticker,
+            p.volume,
+            ROW_NUMBER() OVER (PARTITION BY p.ticker ORDER BY p.date DESC) AS rn
+        FROM prices p
+        CROSS JOIN t_dates d
+        WHERE d.d_t1 IS NOT NULL AND p.date < d.d_t1
+    ) ranked_p
+    WHERE rn <= 50
+    GROUP BY ticker
+),
+lp_t1_features AS (
+    SELECT
         s.ticker,
-        CASE 
-            WHEN s.vcp_ratio <= 0.70 AND s.delivery_delta >= 0.06 THEN 'LAUNCHPAD-ARMED'
-            WHEN s.vcp_ratio <= 0.45 THEN 'COIL-COMPRESS'
-            WHEN s.delivery_delta >= 0.08 AND s.vcp_ratio <= 0.85 THEN 'STEALTH-HIGH'
-            WHEN s.composite_rs >= 0.30 AND s.vcp_ratio <= 0.85 THEN 'BASE-STRONG'
-            WHEN s.composite_rs >= 0.30 AND s.vcp_ratio > 0.85 THEN 'MOM-LOOSE'
-            WHEN s.vcp_ratio <= 0.85 THEN 'BASE-ACCUM'
-            ELSE 'UNFORMED'
-        END AS lp_state
+        COALESCE(s.sector, '') AS sector,
+        s.vcp_ratio,
+        s.delivery_delta,
+        s.composite_rs,
+        COALESCE(ss1.score_cv, 0.0) AS score_cv,
+        CASE WHEN s.passed_stage1 THEN s.raw_score ELSE 0.0 END AS s_t1,
+        COALESCE(ts.s_t2, 0.0) AS s_t2,
+        COALESCE(ts.s_t3, 0.0) AS s_t3,
+        CASE WHEN ts.s_t1 IS NOT NULL AND ts.s_t2 IS NOT NULL THEN ts.s_t1 - ts.s_t2 ELSE NULL END AS delta_1d,
+        CASE WHEN ts.s_t1 IS NOT NULL AND ts.s_t4 IS NOT NULL THEN ts.s_t1 - ts.s_t4 ELSE NULL END AS delta_3d,
+        pv.vol_ratio_t1
     FROM pit_candidate_scores s
     CROSS JOIN t_dates d
+    LEFT JOIN t_scores ts ON s.ticker = ts.ticker
+    LEFT JOIN score_stats_t1 ss1 ON s.ticker = ss1.ticker
+    LEFT JOIN pre_vol_lp_t1 pv ON s.ticker = pv.ticker
     WHERE s.as_of_date = d.d_t1 AND s.index_name = ? AND s.method = ?
+),
+lp_t1 AS (
+    SELECT
+        ticker,
+        __LP_T1_CASE__ AS lp_state
+    FROM lp_t1_features
 ),
 cf_top AS (
     SELECT ticker, ROW_NUMBER() OVER (ORDER BY raw_score DESC) as cf_rank
@@ -112,19 +166,6 @@ first_cleared AS (
     FROM v_pit_candidate_scores
     WHERE index_name = ? AND method = ? AND passed_stage1 = true AND as_of_date <= ?
     GROUP BY ticker
-),
-ranked_runs AS (
-    SELECT as_of_date, ROW_NUMBER() OVER (ORDER BY as_of_date DESC) as rn
-    FROM pit_runs
-    WHERE index_name = ? AND method = ? AND as_of_date <= ?
-),
-score_stats AS (
-    SELECT s.ticker,
-           ROUND(COALESCE(STDDEV_POP(s.raw_score) / NULLIF(AVG(s.raw_score), 0), 0.0), 2) AS score_cv
-    FROM pit_candidate_scores s
-    JOIN ranked_runs r ON s.as_of_date = r.as_of_date
-    WHERE s.index_name = ? AND s.method = ? AND r.rn <= 5
-    GROUP BY s.ticker
 ),
 ticker_runs AS (
     SELECT r.rn, s.ticker, s.passed_stage1
@@ -181,17 +222,21 @@ ORDER BY pct_gain DESC
 LIMIT 10;
 `
 
+	lpT1Case := SQLLaunchpadClassificationCaseFull("delta_1d", "delta_3d", "vcp_ratio", "delivery_delta", "composite_rs", "score_cv", "s_t1", "s_t2", "s_t3", "sector", "vol_ratio_t1")
+	g1Query = strings.Replace(g1Query, "__LP_T1_CASE__", lpT1Case, 1)
+
 	g1Rows, err1 := p.db.QueryContext(ctx, g1Query,
 		indexName, asOfDate, prevDate,
 		indexName, method, asOfDate, // t_dates
 		asOfDate, indexName, method, // pool_stats
 		indexName, method, // t_scores
-		indexName, method, // lp_t1
+		indexName, method, asOfDate, // ranked_runs
+		indexName, method, // score_stats
+		indexName, method, // score_stats_t1
+		indexName, method, // lp_t1_features
 		asOfDate, indexName, method, // cf_top
 		indexName, method, asOfDate, // radar_hist
 		indexName, method, asOfDate, // first_cleared
-		indexName, method, asOfDate, // ranked_runs
-		indexName, method, // score_stats
 		indexName, method, // ticker_runs
 		asOfDate, indexName, method) // c
 	if err1 == nil {
@@ -207,6 +252,8 @@ LIMIT 10;
 				atrMult := math.Abs(pctGain) / (2.0 * math.Max(0.5, vcpRatio))
 				evtSignal := ""
 				switch {
+				case deliv <= -0.08:
+					evtSignal = "⚠ DIST_FLIGHT"
 				case pctGain > 0 && delta1DPtr != nil && *delta1DPtr <= -3.0:
 					evtSignal = fmt.Sprintf("Move (%.1fx) ⚠Sc%+.1f", atrMult, *delta1DPtr)
 				case rvolZ >= 2.0 && deliv < 0:
@@ -399,6 +446,11 @@ LIMIT 10;
 					}
 				}
 
+				rawDetail := bDetail.Detail
+				cleanDetail := rawDetail
+				if idx := strings.Index(rawDetail, " ("); idx != -1 {
+					cleanDetail = rawDetail[:idx]
+				}
 				botDetail := bDetail.Detail
 				if len(botDetail) > 35 {
 					botDetail = botDetail[:32] + "..."
@@ -446,7 +498,7 @@ LIMIT 10;
 					delta := pctOfHigh - pctOfHighPrev
 					if delta >= 0.5 {
 						isImproving = true
-						improvingMsg = fmt.Sprintf("%s (52W ↑+%.1fpt)", ticker, delta)
+						improvingMsg = fmt.Sprintf("%s (52W ↑+%.1fpt, %.2fpt from clearing)", ticker, delta, gap)
 					}
 				} else if strings.HasPrefix(bDetail.Code, "DEBT") && hasGap && gap <= 0.10 {
 					isNearMiss = true
@@ -476,6 +528,7 @@ LIMIT 10;
 					EarnInfo:     earnInfo,
 					OverlapStr:   overlapStr,
 					BotDetail:    botDetail,
+					CleanDetail:  cleanDetail,
 					IsNearMiss:   isNearMiss,
 					NearMissMsg:  nearMissMsg,
 					IsImproving:  isImproving,
@@ -529,6 +582,9 @@ func RenderDailyGainersReport(w io.Writer, report *DailyGainersReport, currSym s
 			lpStateShort := g.LPStateT1
 			if lpStateShort == "LAUNCHPAD-ARMED" {
 				lpStateShort = "LP-ARMED"
+			}
+			if g.DelivDelta <= -0.08 {
+				lpStateShort = "QUARANTINE"
 			}
 			coloredLPState := ColorizeLaunchpadState(lpStateShort, 9)
 
@@ -746,4 +802,274 @@ func (p *DB) PrintDailyGainersSection(ctx context.Context, asOfDate, prevDate, i
 		RenderDailyGainersReport(w, report, currSym)
 	}
 	return report, err
+}
+
+// RenderDailyGainersReportA4 prints Part A4 to an io.Writer.
+func RenderDailyGainersReportA4(w io.Writer, report *DailyGainersReport, currSym string) {
+	if report == nil || report.PrevDate == "" {
+		return
+	}
+
+	fmt.Fprintf(w, "\n--- A4. DAILY TOP PRICE GAINERS & MODEL ATTRIBUTION (%s -> %s | %s) ---\n", report.PrevDate, report.AsOfDate, report.IndexName)
+
+	// A4.1 Stage-1 Qualified Gainers
+	fmt.Fprintf(w, "\n  A4.1 STAGE-1 QUALIFIED GAINERS (Top Daily Movers & Volume Footprint):\n")
+	fmt.Fprintf(w, "  %-15s | %-8s | %10s | %10s | %7s | %-9s | %-12s | %6s | %6s | %-6s | %5s | %7s | %6s | %6s | %6s | %-20s\n",
+		"Ticker", "Sector", "Prev", "Close", "1D Gain", "Score", "LP(T-1)", "3D Δ", "1D Δ", "Flags", "First", "Clr/Con", "RVOL Z", "DelivΔ", "CompRS", "Event Signal")
+	fmt.Fprintf(w, "  %-15s | %-8s | %10s | %10s | %7s | %-9s | %-12s | %6s | %6s | %-6s | %5s | %7s | %6s | %6s | %6s | %-20s\n",
+		"", "", "("+currSym+")", "("+currSym+")", "", "#/Pool", "", "(pt)", "(pt)", "CF·Rdr", "Clear", "Days", "", "", "", "")
+	fmt.Fprintln(w, "  ----------------------------------------------------------------------------------------------------------------------------------------------------------------------")
+
+	if len(report.QualifiedGainers) == 0 {
+		fmt.Fprintln(w, "  No Stage-1 qualified stocks with recorded gains for this session.")
+	} else {
+		for _, g := range report.QualifiedGainers {
+			firstDStr := g.FirstDate
+			if len(firstDStr) >= 10 {
+				firstDStr = firstDStr[5:10]
+			}
+
+			scoreRankStr := fmt.Sprintf("%4.1f #%-2d", g.RawScore, g.PoolRank)
+
+			lpStateShort := g.LPStateT1
+			if lpStateShort == "LAUNCHPAD-ARMED" {
+				lpStateShort = "LP-ARMED"
+			}
+			if g.DelivDelta <= -0.08 {
+				lpStateShort = "QUARANTINE"
+			}
+			coloredLPState := ColorizeLaunchpadState(lpStateShort, 12)
+
+			score3DStr := "   —  "
+			if g.Delta3D != nil {
+				if *g.Delta3D >= 0.5 {
+					score3DStr = fmt.Sprintf("%+5.1f↑", *g.Delta3D)
+				} else if *g.Delta3D <= -0.5 {
+					score3DStr = fmt.Sprintf("%+5.1f↓", *g.Delta3D)
+				} else {
+					score3DStr = fmt.Sprintf("%+5.1f→", *g.Delta3D)
+				}
+			}
+
+			delta1DStr := "  —   "
+			if g.Delta1D != nil {
+				delta1DStr = fmt.Sprintf("%+5.1f ", *g.Delta1D)
+			} else if g.DaysCleared > g.ConsecDays {
+				delta1DStr = " —†   "
+			}
+
+			flagsStr := "  —   "
+			isCF := g.CFRank != nil && *g.CFRank > 0
+			if isCF && g.RadarDays > 0 {
+				flagsStr = fmt.Sprintf("CF#%d·8A", *g.CFRank)
+			} else if isCF {
+				flagsStr = fmt.Sprintf("CF#%-2d ", *g.CFRank)
+			} else if g.RadarDays > 0 {
+				flagsStr = fmt.Sprintf("8A-%dd ", g.RadarDays)
+			}
+
+			clrConStr := fmt.Sprintf("%2dd/%2dc", g.DaysCleared, g.ConsecDays)
+
+			rsStr := fmt.Sprintf("%+5.1f%%", g.CompositeRS*100.0)
+			if g.CompositeRS*100.0 >= 100.0 || g.CompositeRS*100.0 <= -100.0 {
+				rsStr = fmt.Sprintf("%+5.0f%%", g.CompositeRS*100.0)
+			}
+
+			fmt.Fprintf(w, "  %-15s | %-8s | %10s | %10s | %+6.2f%% | %-9s | %s | %6s | %6s | %-6s | %5s | %7s | %+6.2f | %+5.1f%% | %6s | %-20s\n",
+				g.Ticker, formatCompactSector(g.Sector),
+				render.Currency(g.PrevClose, currSym), render.Currency(g.CurrClose, currSym),
+				g.PctGain, scoreRankStr, coloredLPState,
+				score3DStr, delta1DStr, flagsStr, firstDStr, clrConStr,
+				g.RVOLZ, g.DelivDelta*100.0, rsStr, g.EventSignal)
+		}
+	}
+
+	// A4.2 Universe Top Gainers
+	fmt.Fprintf(w, "\n  A4.2 UNIVERSE TOP GAINERS (Eliminated / Blocked by Stage-1 Gates):\n")
+	fmt.Fprintf(w, "  %-15s | %10s | %10s | %7s | %-13s | %-11s | %5s | %5s | %-11s | %6s | %6s | %-8s | %-35s\n",
+		"Ticker", "Prev", "Close", "1D Gain", "Gate", "Prox·Δ·T", "Blkd", "Strk", "Est Score", "DelivΔ", "CompRS", "Radar", "Bottleneck Detail")
+	fmt.Fprintf(w, "  %-15s | %10s | %10s | %7s | %-13s | %-11s | %5s | %5s | %-11s | %6s | %6s | %-8s | %-35s\n",
+		"", "("+currSym+")", "("+currSym+")", "", "Code", "(Gap·Δ·P/F)", "Days", "", "(#Proj)", "", "", "Track", "")
+	fmt.Fprintln(w, "  ---------------------------------------------------------------------------------------------------------------------------------------------------------------------")
+
+	if len(report.UniversalGainers) == 0 {
+		fmt.Fprintln(w, "  No universe-level top gainers recorded for this session.")
+	} else {
+		for _, g := range report.UniversalGainers {
+			coloredGate := ColorizeGateCode(g.GateCode, 13)
+			streakStr := " 1st "
+			if g.Streak9B > 1 {
+				streakStr = fmt.Sprintf("%dd c", g.Streak9B)
+			}
+			estScoreStr := fmt.Sprintf("~%4.1f (#%2d)", g.EstScore, g.ProjRank)
+			rsStr := fmt.Sprintf("%+5.1f%%", g.CompositeRS*100.0)
+			if g.CompositeRS*100.0 >= 100.0 || g.CompositeRS*100.0 <= -100.0 {
+				rsStr = fmt.Sprintf("%+5.0f%%", g.CompositeRS*100.0)
+			}
+
+			fmt.Fprintf(w, "  %-15s | %10s | %10s | %+6.2f%% | %s | %-11s | %4dd | %5s | %-11s | %+5.1f%% | %6s | %-8s | %-35s\n",
+				g.Ticker, render.Currency(g.PrevClose, currSym), render.Currency(g.CurrClose, currSym),
+				g.PctGain, coloredGate, g.ProxDeltaStr, g.DaysBlocked, streakStr,
+				estScoreStr, g.DelivDelta*100.0, rsStr, g.OverlapStr, g.BotDetail)
+		}
+	}
+
+	// A4.3 Model Attribution & Predictive Readout
+	if len(report.QualifiedGainers) > 0 || len(report.UniversalGainers) > 0 {
+		totalPool := 0
+		for _, st := range report.QualifiedGainers {
+			if st.TotalPool > totalPool {
+				totalPool = st.TotalPool
+			}
+		}
+		if totalPool <= 0 {
+			totalPool = len(report.QualifiedGainers)
+		}
+
+		topQCount := 0
+		sumTopQGain := 0.0
+		bottomHalfCount := 0
+		sumBottomHalfGain := 0.0
+		highConvCount := 0
+		modConvCount := 0
+
+		var cfHits []string
+		var radarHits []string
+
+		for _, st := range report.QualifiedGainers {
+			q1Cutoff := int(math.Ceil(float64(st.TotalPool) * 0.25))
+			halfCutoff := int(math.Ceil(float64(st.TotalPool) * 0.50))
+
+			if st.PoolRank <= q1Cutoff {
+				topQCount++
+				sumTopQGain += st.PctGain
+			}
+			if st.PoolRank > halfCutoff {
+				bottomHalfCount++
+				sumBottomHalfGain += st.PctGain
+			}
+
+			switch st.LPStateT1 {
+			case "LAUNCHPAD-ARMED", "COIL-COMPRESS", "STEALTH-HIGH", "STEALTH-LOW", "BASE-STRONG":
+				highConvCount++
+			case "MOM-LOOSE", "BASE-ACCUM":
+				modConvCount++
+			}
+
+			if st.CFRank != nil && *st.CFRank > 0 {
+				cfHits = append(cfHits, fmt.Sprintf("%s (#%d, %+.2f%%)", st.Ticker, *st.CFRank, st.PctGain))
+			}
+			if st.RadarDays > 0 {
+				radarHits = append(radarHits, fmt.Sprintf("%s (%dd)", st.Ticker, st.RadarDays))
+			}
+		}
+
+		avgTopQGain := 0.0
+		if topQCount > 0 {
+			avgTopQGain = sumTopQGain / float64(topQCount)
+		}
+
+		cfHitsStr := "None"
+		if len(cfHits) > 0 {
+			cfHitsStr = strings.Join(cfHits, ", ")
+		}
+		radarHitsStr := "None"
+		if len(radarHits) > 0 {
+			radarHitsStr = strings.Join(radarHits, ", ")
+		}
+
+		q1Cutoff := int(math.Ceil(float64(totalPool) * 0.25))
+
+		fmt.Fprintln(w)
+		fmt.Fprintf(w, "  ▶ A4.3 Model Attribution & Predictive Readout (%s -> %s):\n", report.PrevDate, report.AsOfDate)
+
+		// 1. Best Stage-1 Move
+		if len(report.QualifiedGainers) > 0 {
+			bestG1 := report.QualifiedGainers[0]
+			cfStatus := fmt.Sprintf("CF: not in top-5 | Prior LP: %s", bestG1.LPStateT1)
+			if bestG1.CFRank != nil && *bestG1.CFRank > 0 {
+				cfStatus = fmt.Sprintf("CF#%d | Prior LP: %s", *bestG1.CFRank, bestG1.LPStateT1)
+			}
+			fmt.Fprintf(w, "    • Best Stage-1 Move                         : %s %+.2f%% [%s]\n", bestG1.Ticker, bestG1.PctGain, cfStatus)
+		}
+
+		// 2. Best Universe Move
+		if len(report.UniversalGainers) > 0 {
+			bestG2 := report.UniversalGainers[0]
+			fmt.Fprintf(w, "    • Best Universe Move (Blocked)              : %s %+.2f%% [%s gate: %s]\n",
+				bestG2.Ticker, bestG2.PctGain, bestG2.GateCode, bestG2.CleanDetail)
+		}
+
+		// 3. Counterfactual portfolio hits
+		fmt.Fprintf(w, "    • Counterfactual Portfolio (Top-5) Hits     : %s\n", cfHitsStr)
+
+		// 4. Near-miss radar pre-signal validation
+		fmt.Fprintf(w, "    • Near-Miss Radar Pre-Signal Validation     : %s\n", radarHitsStr)
+
+		// 5. Gate Improving lines
+		var improvings []string
+		for _, g2 := range report.UniversalGainers {
+			if g2.IsImproving && g2.ImprovingMsg != "" {
+				improvings = append(improvings, g2.ImprovingMsg)
+			}
+		}
+		if len(improvings) > 0 {
+			fmt.Fprintf(w, "    • Gate Improving (Daily Progress)           : %s\n", strings.Join(improvings, ", "))
+		}
+
+		// 6. Aggregate cohort distributions
+		avgBottomHalfGain := 0.0
+		if bottomHalfCount > 0 {
+			avgBottomHalfGain = sumBottomHalfGain / float64(bottomHalfCount)
+		}
+		halfCutoff := int(math.Ceil(float64(totalPool) * 0.50))
+
+		fmt.Fprintf(w, "    • Top-Quartile Conviction (Pool Rank <=#%-2d) : %d of %d gainers (%.1f%%) | Avg Gain: %+.2f%% vs Broad Pool: %+.2f%%\n",
+			q1Cutoff, topQCount, len(report.QualifiedGainers), float64(topQCount)/float64(len(report.QualifiedGainers))*100.0, avgTopQGain, report.BroadPoolAvgGain)
+		fmt.Fprintf(w, "    • Tail / Marginal Survivors (Rank > #%-2d)    : %d of %d gainers (%.1f%%) | Avg Gain: %+.2f%%\n",
+			halfCutoff, bottomHalfCount, len(report.QualifiedGainers), float64(bottomHalfCount)/float64(len(report.QualifiedGainers))*100.0, avgBottomHalfGain)
+		fmt.Fprintf(w, "    • High-Conviction Pre-Setup (STEALTH/ARMED) : %d of %d gainers (%.1f%%) | Moderate Pre-Setup (MOM-LOOSE/BASE-ACCUM): %d of %d (%.1f%%)\n",
+			highConvCount, len(report.QualifiedGainers), float64(highConvCount)/float64(len(report.QualifiedGainers))*100.0,
+			modConvCount, len(report.QualifiedGainers), float64(modConvCount)/float64(len(report.QualifiedGainers))*100.0)
+
+		nGainers := len(report.QualifiedGainers)
+		tailPct := 0.0
+		stealthPct := 0.0
+		topQPct := 0.0
+		if nGainers > 0 {
+			tailPct = float64(bottomHalfCount) / float64(nGainers) * 100.0
+			stealthPct = float64(highConvCount) / float64(nGainers) * 100.0
+			topQPct = float64(topQCount) / float64(nGainers) * 100.0
+		}
+		report.TailSurvivorPct = tailPct
+		report.StealthArmedPct = stealthPct
+		report.TopQuartilePct = topQPct
+
+		switch {
+		case tailPct >= 70.0 && stealthPct <= 10.0:
+			report.TapeSeverity = "MAXIMUM_SEVERITY_BETA_BOUNCE"
+			report.TapeGradingMsg = "🔴 MAXIMUM-SEVERITY CAUTION (Low-Conviction Beta Bounce)"
+		case tailPct >= 50.0 && stealthPct <= 25.0:
+			report.TapeSeverity = "MODERATE_CAUTION"
+			report.TapeGradingMsg = "🟡 MODERATE CAUTION (Broad Participation, Thin Conviction)"
+		case stealthPct >= 40.0:
+			report.TapeSeverity = "HIGH_CONVICTION"
+			report.TapeGradingMsg = "🟢 HIGH CONVICTION (Institutional Base Breakouts)"
+		default:
+			report.TapeSeverity = "BALANCED_PARTICIPATION"
+			report.TapeGradingMsg = "⚪ BALANCED PARTICIPATION (Standard Rotation)"
+		}
+
+		fmt.Fprintf(w, "    • Tape Conviction Grading                   : %s\n", report.TapeGradingMsg)
+
+		// 7. Standing Footnotes
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, "  Standing Footnotes:")
+		fmt.Fprintln(w, "  † 1D Δ = —† : Re-entry to Stage-1; no prior score to diff (see 3D Δ for trajectory).")
+		fmt.Fprintln(w, "  ‡ Flags / Radar col: CF#N = counterfactual rank (§B2); 8A-Nd = cumulative historical days on radar (* = active in today's §B5 table).")
+		fmt.Fprintln(w, "    Pool Rank vs CF Rank: Pool = raw score position in Stage-1 survivors. CF = selection order after")
+		fmt.Fprintln(w, "    sector cap displacement (lower raw score candidate promoted when higher-scoring sector slot filled).")
+		fmt.Fprintln(w, "  § Prox·Δ·T  : Gap to gate clearance · 1D metric change (omitted if n/c) · [P]rice or [F]undamental gate.")
+		fmt.Fprintln(w, "    P-gates can clear next session. F-gates clear only on fundamental data refresh.")
+	}
 }

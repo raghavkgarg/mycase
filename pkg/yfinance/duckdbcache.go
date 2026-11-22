@@ -22,11 +22,19 @@ func SetCache(c *cache.Cache) {
 
 // GetCache removed (Phase 10a): had zero callers. Non-yfinance code uses cache.GetDB().
 
+func getCache() *cache.Cache {
+	if globalCache != nil {
+		return globalCache
+	}
+	return cache.GetDB()
+}
+
 func checkPriceCache(ctx context.Context, ticker, rangeKey string) (*HistoricalData, bool) {
-	if globalCache == nil {
+	c := getCache()
+	if c == nil {
 		return nil, false
 	}
-	records, fresh, err := globalCache.GetPrices(ctx, ticker, rangeKey)
+	records, fresh, err := c.GetPrices(ctx, ticker, rangeKey)
 	if err != nil || !fresh || len(records) == 0 {
 		return nil, false
 	}
@@ -46,7 +54,8 @@ func checkPriceCache(ctx context.Context, ticker, rangeKey string) (*HistoricalD
 }
 
 func storePriceCache(ctx context.Context, ticker, rangeKey string, hist *HistoricalData) {
-	if globalCache == nil || hist == nil {
+	c := getCache()
+	if c == nil || hist == nil {
 		return
 	}
 	records := make([]cache.PriceRecord, len(hist.Timestamps))
@@ -59,14 +68,15 @@ func storePriceCache(ctx context.Context, ticker, rangeKey string, hist *Histori
 			Source:    sourceYahoo,
 		}
 	}
-	_ = globalCache.StorePrices(ctx, ticker, rangeKey, records)
+	_ = c.StorePrices(ctx, ticker, rangeKey, records)
 }
 
 func checkDateRangeCache(ctx context.Context, ticker string, from, to time.Time) (*HistoricalData, bool) {
-	if globalCache == nil {
+	c := getCache()
+	if c == nil {
 		return nil, false
 	}
-	records, fresh, err := globalCache.GetPricesByDateRange(ctx, ticker, from, to)
+	records, fresh, err := c.GetPricesByDateRange(ctx, ticker, from, to)
 	if err != nil || !fresh || len(records) == 0 {
 		return nil, false
 	}
@@ -86,7 +96,8 @@ func checkDateRangeCache(ctx context.Context, ticker string, from, to time.Time)
 }
 
 func storeDateRangeCache(ctx context.Context, ticker string, from, to time.Time, hist *HistoricalData) {
-	if globalCache == nil || hist == nil {
+	c := getCache()
+	if c == nil || hist == nil {
 		return
 	}
 	records := make([]cache.PriceRecord, len(hist.Timestamps))
@@ -99,14 +110,15 @@ func storeDateRangeCache(ctx context.Context, ticker string, from, to time.Time,
 			Source:    sourceYahoo,
 		}
 	}
-	_ = globalCache.StorePricesByDateRange(ctx, ticker, from, to, records)
+	_ = c.StorePricesByDateRange(ctx, ticker, from, to, records)
 }
 
 func checkFundamentalsCache(ctx context.Context, ticker string) (*Fundamentals, time.Time, bool) {
-	if globalCache == nil {
+	c := getCache()
+	if c == nil {
 		return nil, time.Time{}, false
 	}
-	data, fetchedAt, fresh, err := globalCache.GetFundamentalsJSONWithTime(ctx, ticker)
+	data, fetchedAt, fresh, err := c.GetFundamentalsJSONWithTime(ctx, ticker)
 	if err != nil || !fresh {
 		return nil, time.Time{}, false
 	}
@@ -118,14 +130,15 @@ func checkFundamentalsCache(ctx context.Context, ticker string) (*Fundamentals, 
 }
 
 func storeFundamentalsCache(ctx context.Context, ticker string, f *Fundamentals) {
-	if globalCache == nil || f == nil {
+	c := getCache()
+	if c == nil || f == nil {
 		return
 	}
 	data, err := json.Marshal(f)
 	if err != nil {
 		return
 	}
-	_ = globalCache.StoreFundamentalsJSON(ctx, ticker, data, sourceYahoo)
+	_ = c.StoreFundamentalsJSON(ctx, ticker, data, sourceYahoo)
 }
 
 // StoreFundamentalsCache stores or updates a ticker's fundamentals JSON in the persistent DuckDB cache.

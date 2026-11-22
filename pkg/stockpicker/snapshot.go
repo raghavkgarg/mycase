@@ -19,6 +19,7 @@ type CandidateScoreDetail struct {
 	RejectionReason            string  `json:"rejection_reason,omitempty"`
 	Sector                     string  `json:"sector"`
 	RawScore                   float64 `json:"raw_score"`
+	SmoothedScore              float64 `json:"smoothed_score,omitempty"`
 	EffectiveScore             float64 `json:"effective_score"`
 	CompositeRS                float64 `json:"composite_rs"`
 	VCPRatio                   float64 `json:"vcp_ratio"`

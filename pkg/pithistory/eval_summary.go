@@ -7,6 +7,9 @@ import (
 	"math"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/raghavkgarg/mycase/pkg/cache"
+	"github.com/raghavkgarg/mycase/pkg/stockpicker"
 )
 
 // EvaluateDailyDecision applies deterministic rules against daily metrics to populate the decision playbook.
@@ -19,8 +22,14 @@ func EvaluateDailyDecision(
 	topCandidate string,
 	activeHoldingCount int,
 	activeHoldingsStr string,
+	selectedCount ...int,
 ) ActionDecision {
 	var decision ActionDecision
+
+	selCount := 0
+	if len(selectedCount) > 0 {
+		selCount = selectedCount[0]
+	}
 
 	// 1. Core Execution Directive
 	if hurdleGap >= 0 {
@@ -29,9 +38,19 @@ func EvaluateDailyDecision(
 			if idx := strings.LastIndex(cleanHoldings, "("); idx != -1 && strings.HasSuffix(cleanHoldings, ")") {
 				cleanHoldings = cleanHoldings[idx+1 : len(cleanHoldings)-1]
 			}
-			decision.ExecutionDirective = fmt.Sprintf("✅ MAINTAIN POSITION / DEPLOY — Hold %s; watch 8C/8A coils for next graduation.", cleanHoldings)
+			if selCount > 0 && activeHoldingCount == selCount {
+				decision.ExecutionDirective = fmt.Sprintf("✅ MAINTAIN POSITION / DEPLOY — Deploy %s; watch 8C/8A coils for next graduation.", cleanHoldings)
+			} else if selCount > 0 {
+				decision.ExecutionDirective = fmt.Sprintf("✅ MAINTAIN POSITION / DEPLOY — Deploy new entries / Hold existing (%s); watch 8C/8A coils for next graduation.", cleanHoldings)
+			} else {
+				decision.ExecutionDirective = fmt.Sprintf("✅ MAINTAIN POSITION / DEPLOY — Hold %s; watch 8C/8A coils for next graduation.", cleanHoldings)
+			}
 		} else {
-			decision.ExecutionDirective = fmt.Sprintf("✅ MAINTAIN POSITION / DEPLOY — Deploy %s; watch 8C/8A coils for next graduation.", topCandidate)
+			if len(selectedCount) > 0 && selCount == 0 {
+				decision.ExecutionDirective = "🛑 100% CASH PRESERVATION — Macro Gate Active / Zero Qualified Entrants."
+			} else {
+				decision.ExecutionDirective = fmt.Sprintf("✅ MAINTAIN POSITION / DEPLOY — Deploy %s; watch 8C/8A coils for next graduation.", topCandidate)
+			}
 		}
 	} else if regimeMultiplier < 0.30 {
 		decision.ExecutionDirective = "🛑 100% CASH PRESERVATION — Severe contraction regime active."
@@ -45,7 +64,11 @@ func EvaluateDailyDecision(
 		if idx := strings.LastIndex(cleanHoldings, "("); idx != -1 && strings.HasSuffix(cleanHoldings, ")") {
 			cleanHoldings = cleanHoldings[idx+1 : len(cleanHoldings)-1]
 		}
-		decision.PortfolioNote = fmt.Sprintf("Hold %d position(s) (%s). Hurdle gap at %+.1fpt.", activeHoldingCount, cleanHoldings, hurdleGap)
+		if selCount > 0 && activeHoldingCount == selCount {
+			decision.PortfolioNote = fmt.Sprintf("Deploy %d position(s) (%s). Hurdle gap at %+.1fpt.", activeHoldingCount, cleanHoldings, hurdleGap)
+		} else {
+			decision.PortfolioNote = fmt.Sprintf("Hold %d position(s) (%s). Hurdle gap at %+.1fpt.", activeHoldingCount, cleanHoldings, hurdleGap)
+		}
 	} else {
 		decision.PortfolioNote = fmt.Sprintf("Maintain 100%% cash / zero new allocations. Hurdle gap at %+.1fpt (%s).", hurdleGap, topCandidate)
 	}
@@ -130,14 +153,14 @@ func (p *DB) AnalyzeExecutiveSummary(
 		report.RawVelocity = (r0 - rEnd) / float64(len(runs)-1)
 	}
 
-	// Query top candidate at the gate
+	// Query top candidate at the gate (using active 5D-smoothed ranking score)
 	var topTicker string
 	var topRawScore float64
 	err := p.db.QueryRowContext(ctx, `
-		SELECT ticker, raw_score
+		SELECT ticker, COALESCE(NULLIF(smoothed_score, 0.0), raw_score) AS active_score
 		FROM pit_candidate_scores
 		WHERE as_of_date = ? AND index_name = ? AND method = ? AND passed_stage1 = true AND NOT data_fetch_failed
-		ORDER BY raw_score DESC
+		ORDER BY active_score DESC
 		LIMIT 1;
 	`, latestRun.AsOfDate, indexName, method).Scan(&topTicker, &topRawScore)
 
@@ -170,30 +193,220 @@ func (p *DB) AnalyzeExecutiveSummary(
 	}
 
 	// Shadow Mode Divergence
+	_ = p.SyncShadowResults(ctx, latestRun.AsOfDate, indexName, method)
 	sRows, err := p.db.QueryContext(ctx, `
 		SELECT ticker, shadow_relief_channel
 		FROM stage1_shadow_results
 		WHERE as_of_date = ? AND index_name = ? AND method = ? AND divergence_type = 'RESCUED'
 		ORDER BY delivery_delta DESC;
 	`, latestRun.AsOfDate, indexName, method)
-	var rescuedList []string
+	var delivTickers []string
+	var cfoCount int
+	var cfoTickers []string
+	var totalRescued int
 	if err == nil {
 		defer sRows.Close()
 		for sRows.Next() {
 			var t, ch string
 			if err := sRows.Scan(&t, &ch); err == nil {
-				rescuedList = append(rescuedList, fmt.Sprintf("%s via %s", t, ch))
+				totalRescued++
+				if ch == "delivery_override" {
+					delivTickers = append(delivTickers, t)
+				} else if ch == "sector_cfo_relief" {
+					cfoCount++
+					cfoTickers = append(cfoTickers, t)
+				}
 			}
 		}
 	}
-	if len(rescuedList) > 0 {
-		if report.REff < 0.50 {
-			report.ShadowModeText = fmt.Sprintf("Shadow Mode : ACTIVE (%d rescued: %s | Live promotion armed)", len(rescuedList), rescuedList[0])
+	if totalRescued > 0 {
+		var detailStr string
+		if len(delivTickers) > 0 && cfoCount > 0 {
+			delivSummary := strings.Join(delivTickers, ", ")
+			detailStr = fmt.Sprintf("%s via delivery_override + %d CFO", delivSummary, cfoCount)
+		} else if len(delivTickers) > 0 {
+			detailStr = fmt.Sprintf("%s via delivery_override", strings.Join(delivTickers, ", "))
+		} else if cfoCount > 0 {
+			detailStr = fmt.Sprintf("%s via sector_cfo_relief", strings.Join(cfoTickers, ", "))
 		} else {
-			report.ShadowModeText = fmt.Sprintf("Shadow Mode : LIVE PROMOTION ACTIVE (%d rescued: %s)", len(rescuedList), rescuedList[0])
+			detailStr = fmt.Sprintf("%d candidates", totalRescued)
+		}
+
+		if report.REff < 0.50 {
+			report.ShadowModeText = fmt.Sprintf("Shadow Mode        : ACTIVE (%d rescued: %s | Live promotion armed)", totalRescued, detailStr)
+		} else {
+			report.ShadowModeText = fmt.Sprintf("Shadow Mode        : LIVE PROMOTION ACTIVE (%d rescued: %s)", totalRescued, detailStr)
 		}
 	} else {
-		report.ShadowModeText = "Shadow Mode : INACTIVE (0 rescued candidates)"
+		if report.REff >= 0.50 {
+			report.ShadowModeText = "Shadow Mode        : LIVE RELIEF ACTIVE (0 rescued today)"
+		} else {
+			report.ShadowModeText = "Shadow Mode        : INACTIVE (0 rescued candidates)"
+		}
+	}
+
+	// ReEntry Monitor calculation (aligned with Section 2)
+	reEntryQuery := `
+SELECT ticker, raw_score, COALESCE(smoothed_score, raw_score), COALESCE(effective_score, 0.0)
+FROM v_pit_candidate_scores 
+WHERE as_of_date = ? AND index_name = ? AND method = ? AND passed_stage1 = true 
+ORDER BY raw_score DESC 
+LIMIT 1;
+`
+	var topReTicker string
+	var topReScore, topReSmoothed, topReEff float64
+	if err := p.db.QueryRowContext(ctx, reEntryQuery, latestRun.AsOfDate, indexName, method).Scan(&topReTicker, &topReScore, &topReSmoothed, &topReEff); err == nil && topReScore > 0 {
+		latestREff := latestRun.RegimeMultiplier
+		latestRRaw := latestRun.RRaw
+		if latestRRaw < 0 {
+			latestRRaw = latestRun.RegimeMultiplier
+		}
+		currentHurdle := 30.0 / latestREff
+		hurdleGap := currentHurdle - topReScore
+		rReq := 30.0 / topReScore
+		deltaR := rReq - latestRRaw
+
+		slope3d := 0.0
+		if len(runs) >= 4 {
+			r0 := runs[0].RRaw
+			if r0 < 0 {
+				r0 = runs[0].RegimeMultiplier
+			}
+			r3 := runs[3].RRaw
+			if r3 < 0 {
+				r3 = runs[3].RegimeMultiplier
+			}
+			slope3d = (r0 - r3) / 3.0
+		} else if len(runs) >= 2 {
+			r0 := runs[0].RRaw
+			if r0 < 0 {
+				r0 = runs[0].RegimeMultiplier
+			}
+			rEnd := runs[len(runs)-1].RRaw
+			if rEnd < 0 {
+				rEnd = runs[len(runs)-1].RegimeMultiplier
+			}
+			slope3d = (r0 - rEnd) / float64(len(runs)-1)
+		}
+
+		velocityStatus := "DETERIORATING / STAGNANT"
+		sessionsToHurdle := "INF"
+		var estSessions, conservativeSessions int
+		velDecel := false
+		if len(runs) >= 4 {
+			r0 := runs[0].RRaw
+			if r0 < 0 {
+				r0 = runs[0].RegimeMultiplier
+			}
+			r3 := runs[3].RRaw
+			if r3 < 0 {
+				r3 = runs[3].RegimeMultiplier
+			}
+			currSlope := (r0 - r3) / 3.0
+
+			if len(runs) >= 6 {
+				r2 := runs[2].RRaw
+				if r2 < 0 {
+					r2 = runs[2].RegimeMultiplier
+				}
+				r5 := runs[5].RRaw
+				if r5 < 0 {
+					r5 = runs[5].RegimeMultiplier
+				}
+				prevSlope := (r2 - r5) / 3.0
+				velDecel = currSlope < prevSlope-0.0001
+			}
+		}
+
+		if slope3d > 0.0001 && deltaR > 0 {
+			estSessions = int(math.Ceil(deltaR / slope3d))
+			conservativeSessions = int(math.Ceil(deltaR / (slope3d * 0.5)))
+			sessionsToHurdle = fmt.Sprintf("Base (~%d sessions) | Conservative (~%d sessions)", estSessions, conservativeSessions)
+			velocityStatus = "EXPANDING"
+		} else if deltaR <= 0 {
+			if topReEff < 30.0 {
+				sessionsToHurdle = "LAG-ONLY (~1 session)"
+				if velDecel {
+					velocityStatus = "Decel | Macro: PASS"
+				} else {
+					velocityStatus = "Macro: PASS"
+				}
+			} else {
+				sessionsToHurdle = "0 (CLEAR)"
+				velocityStatus = "HURDLE CLEARED"
+			}
+		} else {
+			sessionsToHurdle = "Base (INF) | Conservative (INF) [Stagnant Velocity]"
+		}
+
+		// Compute T+1 projected smoothed score and dual stop-loss floors via canonical projection engine
+		proj := stockpicker.ComputeProjectionAndBoundary(topReScore, topReSmoothed, latestREff, 30.0)
+		smoothedEffT1 := proj.EffScoreT1
+		floorOpt := proj.Floor
+		floorStress := proj.StressFloor
+
+		isFragile := false
+		fragNote := ""
+		if floorStress >= latestREff {
+			isFragile = true
+			fragNote = fmt.Sprintf("🔴 REGIME-FRAGILE: Stress floor %.4f exceeds R_eff %.4f", floorStress, latestREff)
+		} else if latestREff-floorStress <= 0.05 {
+			isFragile = true
+			fragNote = fmt.Sprintf("🟡 STRESS BOUNDARY NEAR: Stress floor %.4f is within 0.05 of R_eff %.4f", floorStress, latestREff)
+		} else {
+			fragNote = fmt.Sprintf("🟢 ROBUST HEADROOM: Stress floor %.4f well below R_eff %.4f", floorStress, latestREff)
+		}
+
+		blocker := "LAG-ONLY (Smoothing delay; regime supportive)"
+		if rReq > latestREff {
+			blocker = fmt.Sprintf("REGIME-INSUFFICIENT (Macro expansion required: R_req %.4f > R_eff %.4f)", rReq, latestREff)
+		}
+
+		// Check lag-peak risk (1D <= 0 while 3D > 0)
+		var d1Val, d3Val float64
+		hasD1, hasD3 := false, false
+		if prevRun != nil {
+			var prevScore float64
+			if err := p.db.QueryRowContext(ctx, "SELECT raw_score FROM v_pit_candidate_scores WHERE as_of_date = ? AND index_name = ? AND method = ? AND ticker = ?;", prevRun.AsOfDate, indexName, method, topReTicker).Scan(&prevScore); err == nil {
+				d1Val = topReScore - prevScore
+				hasD1 = true
+			}
+		}
+		if len(runs) >= 4 {
+			var t3Score float64
+			if err := p.db.QueryRowContext(ctx, "SELECT raw_score FROM v_pit_candidate_scores WHERE as_of_date = ? AND index_name = ? AND method = ? AND ticker = ?;", runs[3].AsOfDate, indexName, method, topReTicker).Scan(&t3Score); err == nil {
+				d3Val = topReScore - t3Score
+				hasD3 = true
+			}
+		}
+		lagPeakRisk := false
+		if hasD1 && hasD3 && d1Val <= 0 && d3Val > 0 {
+			lagPeakRisk = true
+		}
+
+		report.ReEntry = &ReEntryStatus{
+			CurrentREff:          latestREff,
+			CurrentHurdle:        currentHurdle,
+			TopCandidate:         topReTicker,
+			TopRawScore:          topReScore,
+			TopSmoothedScore:     topReSmoothed,
+			TopEffScore:          topReEff,
+			HurdleGap:            hurdleGap,
+			RequiredR:            rReq,
+			ExpansionNeeded:      deltaR,
+			RawVelocity:          slope3d,
+			BaseSessions:         estSessions,
+			ConservativeSessions: conservativeSessions,
+			VelocityStatus:       velocityStatus,
+			SessionsToHurdle:     sessionsToHurdle,
+			SmoothedEffT1:        smoothedEffT1,
+			FloorOptimistic:      floorOpt,
+			FloorStress:          floorStress,
+			IsRegimeFragile:      isFragile,
+			FragilityNote:        fragNote,
+			BlockerNature:        blocker,
+			LagPeakRisk:          lagPeakRisk,
+		}
 	}
 
 	// --- Box 2: Portfolio Posture & Sector Budgets ---
@@ -264,7 +477,7 @@ func (p *DB) AnalyzeExecutiveSummary(
 	// --- Box 3: Stage-1 Pool Health & Score Compression ---
 	attReport, err := p.AnalyzeAttrition(ctx, latestRun.AsOfDate, indexName, method, latestRun.TotalConstituents, latestRun.Stage1Survivors)
 	if err == nil && len(attReport.Breakdown) > 0 {
-		report.PrimaryBottleneck = fmt.Sprintf("%s (%d stocks, %.1f%%)", attReport.Breakdown[0].Category, attReport.Breakdown[0].Count, attReport.Breakdown[0].PctTotalPool)
+		report.PrimaryBottleneck = fmt.Sprintf("%s (%d stocks, %.1f%% of universe | %.1f%% of eliminations)", attReport.Breakdown[0].Category, attReport.Breakdown[0].Count, attReport.Breakdown[0].PctTotalPool, attReport.Breakdown[0].PctEliminated)
 		report.NearMissCount = attReport.NearMissCount
 		report.MissingDataCount = attReport.MissingDataCount
 	} else {
@@ -309,14 +522,34 @@ func (p *DB) AnalyzeExecutiveSummary(
 	}
 
 	// --- Box 4: Pipeline Watchlist (PEAD & Near-Miss) ---
-	_ = p.db.QueryRowContext(ctx, `
-		SELECT 
-			COUNT(CASE WHEN status = 'TRACKING' THEN 1 END),
-			COUNT(CASE WHEN status = 'GRADUATED' THEN 1 END),
-			COUNT(CASE WHEN status = 'INVALIDATED' THEN 1 END),
-			COUNT(CASE WHEN status = 'EXPIRED' THEN 1 END)
-		FROM pead_episodes;
-	`).Scan(&report.PEADTrackingCount, &report.PEADGraduatedCount, &report.PEADInvalidCount, &report.PEADExpiredCount)
+	prevDateStr := ""
+	if prevRun != nil {
+		prevDateStr = prevRun.AsOfDate
+	}
+	if peadRep, pErr := p.AnalyzePEADWatchlist(ctx, latestRun.AsOfDate, prevDateStr, indexName, method); pErr == nil && peadRep != nil {
+		gradCount := 0
+		trackCount := 0
+		for _, ep := range peadRep.Episodes {
+			if ep.Status == "GRADUATED" {
+				gradCount++
+			} else if ep.Status == "TRACKING" {
+				trackCount++
+			}
+		}
+		report.PEADTrackingCount = len(peadRep.Episodes)
+		report.PEADGraduatedCount = gradCount
+		report.PEADInvalidCount = len(peadRep.Invalidations)
+		report.PEADExpiredCount = len(peadRep.Expirations)
+	} else {
+		_ = p.db.QueryRowContext(ctx, `
+			SELECT 
+				COUNT(CASE WHEN status = 'TRACKING' THEN 1 END),
+				COUNT(CASE WHEN status = 'GRADUATED' THEN 1 END),
+				COUNT(CASE WHEN status = 'INVALIDATED' THEN 1 END),
+				COUNT(CASE WHEN status = 'EXPIRED' THEN 1 END)
+			FROM pead_episodes;
+		`).Scan(&report.PEADTrackingCount, &report.PEADGraduatedCount, &report.PEADInvalidCount, &report.PEADExpiredCount)
+	}
 
 	// Recent Graduate (last 5 sessions)
 	var gradTicker, gradEntryDate, gradDate string
@@ -387,7 +620,7 @@ func (p *DB) AnalyzeExecutiveSummary(
 				(SELECT seq FROM trading_days WHERE d = p.entry_date),
 				DATEDIFF('day', p.entry_date, CAST(? AS DATE))
 		  ) >= 7
-		  AND (sc.vcp_ratio <= 0.80 OR sc.delivery_delta >= 0.03)
+		  AND (sc.vcp_ratio <= 0.80 OR sc.delivery_delta >= 0.04)
 		ORDER BY days_elapsed DESC
 		LIMIT 3;
 	`, latestRun.AsOfDate, latestRun.AsOfDate, latestRun.AsOfDate, indexName, method, latestRun.AsOfDate, latestRun.AsOfDate)
@@ -401,7 +634,7 @@ func (p *DB) AnalyzeExecutiveSummary(
 			var vcp, deliv float64
 			if err := cRows.Scan(&ticker, &days, &vcp, &deliv); err == nil {
 				stage := "Early Coil"
-				if vcp <= 0.80 && deliv >= 0.03 {
+				if vcp <= 0.80 && deliv >= 0.04 {
 					stage = "Coil-Ready"
 				} else if vcp <= 0.80 {
 					stage = "Coiling"
@@ -575,13 +808,34 @@ func (p *DB) AnalyzeExecutiveSummary(
 		}
 	}
 
-	// --- Stale Price Count (Section 6) ---
+	// --- Stale Price, Health Anomaly & Manual Intervention Audit (Section 6 live) ---
+	prevDate := ""
+	if prevRun != nil {
+		prevDate = prevRun.AsOfDate
+	}
+	healthRep, healthErr := p.AuditDataHealth(ctx, latestRun.AsOfDate, prevDate, indexName, method)
 	var staleCount int
-	_ = p.db.QueryRowContext(ctx, `
-		SELECT COALESCE(prices_stale_count, 0)
-		FROM pit_data_health
-		WHERE as_of_date = ? AND index_name = ? AND method = ?;
-	`, latestRun.AsOfDate, indexName, method).Scan(&staleCount)
+	if healthErr == nil && healthRep != nil {
+		staleCount = healthRep.PricesStaleCount
+	} else {
+		_ = p.db.QueryRowContext(ctx, `
+			SELECT COALESCE(prices_stale_count, 0)
+			FROM pit_data_health
+			WHERE as_of_date = ? AND index_name = ? AND method = ?;
+		`, latestRun.AsOfDate, indexName, method).Scan(&staleCount)
+
+		// Even if price/fundamental cache tables are absent (e.g. isolated unit tests),
+		// still surface any persistent open manual interventions.
+		marketScope := "NSE"
+		if stockpicker.IsUSIndex(indexName) {
+			marketScope = "US"
+		}
+		if checks, cErr := cache.ListOpenManualInterventionsForScope(ctx, p.db, "ALL", marketScope, indexName); cErr == nil && len(checks) > 0 {
+			fallbackRep := &DataHealthReport{OpenManualChecks: checks}
+			healthRep = fallbackRep
+			healthRep.PendingManualActions = CollectPendingManualActions(fallbackRep)
+		}
+	}
 	report.PricesStaleCount = staleCount
 
 	// --- Section 7: Launchpad Runway & States ---
@@ -661,23 +915,47 @@ func (p *DB) AnalyzeExecutiveSummary(
 		topTicker,
 		report.ActiveHoldingCount,
 		report.ActiveHoldingsText,
+		latestRun.SelectedCount,
 	)
-	if staleCount == 0 && report.TotalConstituents > 0 {
-		if report.MissingDataCount > 0 {
-			activeCount := report.TotalConstituents - report.MissingDataCount
-			report.Decision.DataWarningNotice = fmt.Sprintf("🟢 Optimal — %d/%d active feeds synchronized (%d upstream drop, 0 phantom bars).", activeCount, report.TotalConstituents, report.MissingDataCount)
-		} else {
-			report.Decision.DataWarningNotice = fmt.Sprintf("🟢 Optimal — All %d upstream price & delivery feeds synchronized (0 phantom bars).", report.TotalConstituents)
+	if healthErr == nil && healthRep != nil {
+		if healthRep.DroppedHoldingsCount > 0 || healthRep.HealthStatus == "CRITICAL_FROZEN" {
+			report.Decision.DataWarningNotice = fmt.Sprintf(
+				"🔴 CRITICAL — %d dropped holding(s), %d stale price, %d unverified spike(s) >40%% (see Sec 6).",
+				healthRep.DroppedHoldingsCount, healthRep.PricesStaleCount, healthRep.PriceSpikeCount,
+			)
+		} else if healthRep.PricesStaleCount > 0 || healthRep.DeliveryStaleCount > 0 || healthRep.PriceSpikeCount > 0 || healthRep.HealthStatus == "DEGRADED" {
+			report.Decision.DataWarningNotice = fmt.Sprintf(
+				"⚠ ATTENTION — %d stale price, %d stale deliv, %d unverified spike(s) >40%% (see Sec 6).",
+				healthRep.PricesStaleCount, healthRep.DeliveryStaleCount, healthRep.PriceSpikeCount,
+			)
+		} else if report.TotalConstituents > 0 {
+			report.Decision.DataWarningNotice = formatOptimalDataNotice(report.TotalConstituents, report.MissingDataCount)
 		}
+	} else if staleCount == 0 && report.TotalConstituents > 0 {
+		report.Decision.DataWarningNotice = formatOptimalDataNotice(report.TotalConstituents, report.MissingDataCount)
+	}
+	if healthRep != nil {
+		report.Decision.ManualCheckLines = healthRep.PendingManualActions
 	}
 
 	return report, nil
 }
 
+func formatOptimalDataNotice(totalConstituents, missingDataCount int) string {
+	if missingDataCount > 0 {
+		activeCount := totalConstituents - missingDataCount
+		return fmt.Sprintf("🟢 Optimal — %d/%d active feeds synced (0 phantom bars | 🚨 %d upstream drop: DATA_FETCH_FAIL)", activeCount, totalConstituents, missingDataCount)
+	}
+	return fmt.Sprintf("🟢 Optimal — All %d active feeds synced (0 phantom bars)", totalConstituents)
+}
+
 // runeVisualWidth returns the monospace terminal display width of rune r (1 or 2 columns).
-// Emojis (such as ✅, 🛑, 🟢, 🚀, ⭐) and East Asian Wide characters occupy 2 terminal columns.
+// Emojis (such as ✅, 🛑, 🟢, 🟡, 🔴, 🚀, ⭐) and East Asian Wide characters occupy 2 terminal columns.
 func runeVisualWidth(r rune) int {
-	if r == 0x2705 || r == 0x2B50 || r == 0x1F6D1 || r == 0x1F7E2 || r == 0x1F680 {
+	if r == 0xFE0F || r == 0xFE0E {
+		return 0
+	}
+	if r == 0x2705 || r == 0x2B50 || r == 0x1F6D1 || r == 0x1F7E1 || r == 0x1F7E2 || r == 0x1F680 {
 		return 2
 	}
 	if (r >= 0x1100 && r <= 0x115F) ||
@@ -784,12 +1062,12 @@ func renderTelemetryBox(title string, lines []string) string {
 	sb.WriteString(strings.Repeat("─", rem))
 	sb.WriteString("┐\n")
 
-	// Body: "  │  " (5 runes) + line (padded to 111 runes) + "  │\n" (3 runes) = 119 runes total
-	innerWidth := totalWidth - 5 - 3
+	// Body: "  │  " (5 display width) + line (padded to 113 display width) + "│\n" (1 char) = 119 display width
+	innerWidth := totalWidth - 5 - 1
 	for _, line := range lines {
 		sb.WriteString("  │  ")
 		sb.WriteString(padVisibleANSI(line, innerWidth))
-		sb.WriteString("  │\n")
+		sb.WriteString("│\n")
 	}
 
 	// Bottom border: "  └" (3 runes) + 115 dashes + "┘\n" (1 rune) = 119 runes total
@@ -799,6 +1077,69 @@ func renderTelemetryBox(title string, lines []string) string {
 	sb.WriteString("┘\n")
 
 	return sb.String()
+}
+
+// formatMatrixRow formats a 3-column Box-3 conveyor row within exact 19/40/46 rune widths.
+func formatMatrixRow(col1, col2, col3 string) string {
+	return padVisibleANSI(col1, 19) + " | " + padVisibleANSI(col2, 40) + " | " + padVisibleANSI(col3, 46)
+}
+
+// formatFlowCell fits a Stage-3 inflow/outflow cell within maxWidth without clipping numbers when possible.
+func formatFlowCell(labelFull, labelShort, items string, maxWidth int) string {
+	if s := labelFull + items; visibleRuneLen(s) <= maxWidth {
+		return s
+	}
+	if s := labelShort + items; visibleRuneLen(s) <= maxWidth {
+		return s
+	}
+	if comma := strings.Index(items, ","); comma != -1 {
+		restCount := strings.Count(items[comma+1:], ",") + 1
+		compact := fmt.Sprintf("%s%s, +%d", labelFull, strings.TrimSpace(items[:comma]), restCount)
+		if visibleRuneLen(compact) <= maxWidth {
+			return compact
+		}
+	}
+	return labelShort + items
+}
+
+// formatCompactAccumWatch keeps a BASE-ACCUM watch summary within maxWidth without mid-ticker clipping.
+func formatCompactAccumWatch(lpAccum string, maxWidth int) string {
+	if visibleRuneLen(lpAccum) <= maxWidth {
+		return lpAccum
+	}
+	openIdx := strings.Index(lpAccum, " (")
+	closeIdx := strings.LastIndex(lpAccum, ")")
+	if openIdx == -1 || closeIdx <= openIdx {
+		return lpAccum
+	}
+	prefix := lpAccum[:openIdx]
+	suffix := strings.TrimSpace(lpAccum[closeIdx+1:])
+	if suffix == "on watch" {
+		suffix = "watch"
+	}
+	tickers := strings.Split(lpAccum[openIdx+2:closeIdx], ",")
+	var kept []string
+	for i, raw := range tickers {
+		tkr := strings.TrimSpace(raw)
+		if tkr == "" {
+			continue
+		}
+		rem := len(tickers) - (i + 1)
+		var candidate string
+		if rem > 0 {
+			candidate = fmt.Sprintf("%s (%s, +%d) %s", prefix, strings.Join(append(kept, tkr), ", "), rem, suffix)
+		} else {
+			candidate = fmt.Sprintf("%s (%s) %s", prefix, strings.Join(append(kept, tkr), ", "), suffix)
+		}
+		if visibleRuneLen(candidate) > maxWidth {
+			if len(kept) > 0 {
+				return fmt.Sprintf("%s (%s, +%d) %s", prefix, strings.Join(kept, ", "), len(tickers)-len(kept), suffix)
+			}
+			break
+		}
+		kept = append(kept, tkr)
+	}
+	return lpAccum
 }
 
 // parseCoilList parses actionable coils into concise "TICKER Xd" items.
@@ -901,7 +1242,7 @@ func RenderExecutiveSummaryReport(w io.Writer, report *ExecutiveSummaryReport) {
 	}
 
 	box1Lines := []string{
-		fmt.Sprintf("R_eff : %.4f  |  Regime : %s  |  Hurdle : %.1f pts  |  3D Velocity : %+.4f/session", report.REff, report.RegimeState, report.HurdlePts, report.RawVelocity),
+		fmt.Sprintf("R_eff : %.4f  |  Regime : %s  |  Hurdle : %.2f pts  |  3D Velocity : %+.4f/session", report.REff, report.RegimeState, report.HurdlePts, report.RawVelocity),
 		activeAllocLine,
 		fmt.Sprintf("Sector & Guards    : %s  |  Hysteresis : %s", secStr, hystStr),
 		shadowLine,
@@ -926,6 +1267,12 @@ func RenderExecutiveSummaryReport(w io.Writer, report *ExecutiveSummaryReport) {
 	cleanT21 := strings.TrimPrefix(report.FactorT21Text, "T+21 Factor IC : ")
 	cleanT21 = strings.TrimPrefix(cleanT21, "T+21 IC : ")
 	cleanT21 = strings.Replace(cleanT21, "Pillar 2 VCP", "VCP", 1)
+	if utf8.RuneCountInString("T+21 Factor IC     : "+cleanT21) > 111 {
+		cleanT21 = strings.Replace(cleanT21, "Pillar 4 Deliv Δ", "P4 Deliv Δ", 1)
+	}
+	if utf8.RuneCountInString("T+21 Factor IC     : "+cleanT21) > 111 {
+		cleanT21 = strings.Replace(cleanT21, "Lead: ", "", 1)
+	}
 
 	cleanT5 := report.FactorT5T10Text
 	if strings.HasPrefix(cleanT5, "T+5/T+10: ") {
@@ -1003,7 +1350,9 @@ func RenderExecutiveSummaryReport(w io.Writer, report *ExecutiveSummaryReport) {
 
 	// Stage 4 telemetry (Section 7 Launchpad states & breakdown)
 	lpStrong := report.LaunchpadStrong
-	if lpStrong == "" {
+	if report.ActiveHoldingCount == 0 || report.CashPct >= 100.0 {
+		lpStrong = fmt.Sprintf("Hurdle: %.2fpt | Active: %s", report.HurdlePts, activeAlloc)
+	} else if lpStrong == "" {
 		if report.TopCandidateGap >= 0 && report.TopCandidateText != "" {
 			candText := report.TopCandidateText
 			if idx := strings.Index(candText, " ("); idx != -1 {
@@ -1032,32 +1381,41 @@ func RenderExecutiveSummaryReport(w io.Writer, report *ExecutiveSummaryReport) {
 	if lpAccum == "" {
 		lpAccum = "Watch mature coils & PEAD graduates"
 	}
+	lpAccum = formatCompactAccumWatch(lpAccum, 46)
 
 	qCount := report.LaunchpadQuarant
-	qLine := fmt.Sprintf("%d Quarantined (momentum/bleed guards)", qCount)
+	qLine := fmt.Sprintf("%d Quarantined (delivery/bleed guards)", qCount)
 	if qCount == 0 {
 		qLine = "Quarantine Sentry: 0 candidates suppressed"
 	}
 
+	inflowsCell := formatFlowCell("Inflows : ", "Inflow: ", inflowsStr, 40)
+	outflowsCell := formatFlowCell("Outflows: ", "Outflow: ", outflowsStr, 40)
+
 	divLine := strings.Repeat("─", 19) + "─┼─" + strings.Repeat("─", 40) + "─┼─" + strings.Repeat("─", 46)
 
+	execActionRuleLegacy := "[Today's Capital] Deploy in Sec 7 BASE-STRONG"
+	if report.ActiveHoldingCount == 0 || report.CashPct >= 100.0 {
+		execActionRuleLegacy = "[Today's Capital] 100% Cash Preservation"
+	}
+
 	matrixLines := []string{
-		fmt.Sprintf("%-19s | %-40s | %-46s", "Stage & Section", fmt.Sprintf("Live Pipeline Pulse (%s)", report.AsOfDate), "Horizon & Daily Workflow Action Rule"),
+		formatMatrixRow("Stage & Section", fmt.Sprintf("Live Pipeline Pulse (%s)", report.AsOfDate), "Horizon & Daily Workflow Action Rule"),
 		divLine,
-		fmt.Sprintf("%-19s | %-40s | %-46s", "1. THE CATALYST", fmt.Sprintf("%d tracking (%d grad: %s, %d invalid)", report.PEADTrackingCount, report.PEADGraduatedCount, gradName, report.PEADInvalidCount), coilRule1),
-		fmt.Sprintf("%-19s | %-40s | %-46s", "   Sec 8C (PEAD)", "Gap >=+8% digesting > 200-SMA", coilRule2),
+		formatMatrixRow("1. THE CATALYST", fmt.Sprintf("%d tracking (%d grad: %s, %d invalid)", report.PEADTrackingCount, report.PEADGraduatedCount, gradName, report.PEADInvalidCount), coilRule1),
+		formatMatrixRow("   Sec 8C (PEAD)", "Gap >=+8% digesting > 200-SMA", coilRule2),
 		divLine,
-		fmt.Sprintf("%-19s | %-40s | %-46s", "2. THE INCUBATION", fmt.Sprintf("%d stealth near-misses accumulating", report.RadarSurfacedCount), blockerRule1),
-		fmt.Sprintf("%-19s | %-40s | %-46s", "   Sec 8A (Radar)", RadarMatrixGateSummary(), blockerRule2),
-		fmt.Sprintf("%-19s | %-40s | %-46s", "", fmt.Sprintf("ROCE gaps: %s", formatCompactROCE(report.NearMissROCEText)), ""),
+		formatMatrixRow("2. THE INCUBATION", fmt.Sprintf("%d stealth near-misses accumulating", report.RadarSurfacedCount), blockerRule1),
+		formatMatrixRow("   Sec 8A (Radar)", RadarMatrixGateSummary(), blockerRule2),
+		formatMatrixRow("", fmt.Sprintf("ROCE gaps: %s", formatCompactROCE(report.NearMissROCEText)), ""),
 		divLine,
-		fmt.Sprintf("%-19s | %-40s | %-46s", "3. VELOCITY SENTRY", fmt.Sprintf("%d kinetic score shifts (|Δ| >= 4.0pt)", report.ScoreShiftCount), "[Daily Risk Guard] Audit Sec 5 decliners"),
-		fmt.Sprintf("%-19s | %-40s | %-46s", "   Sec 5 (Shifts)", fmt.Sprintf("Inflows : %s", inflowsStr), declinersCatch),
-		fmt.Sprintf("%-19s | %-40s | %-46s", "", fmt.Sprintf("Outflows: %s", outflowsStr), "institutional delivery flight in holdings."),
+		formatMatrixRow("3. VELOCITY SENTRY", fmt.Sprintf("%d kinetic score shifts (|Δ| >= 4.0pt)", report.ScoreShiftCount), "[Daily Risk Guard] Audit Sec 5 decliners"),
+		formatMatrixRow("   Sec 5 (Shifts)", inflowsCell, declinersCatch),
+		formatMatrixRow("", outflowsCell, "institutional delivery flight in holdings."),
 		divLine,
-		fmt.Sprintf("%-19s | %-40s | %-46s", "4. EXEC RUNWAY", fmt.Sprintf("%d/%d Stage-1 survivors (%.1f%% pass)", report.Stage1Survivors, report.TotalConstituents, report.PassRate), "[Today's Capital] Deploy in Sec 7 BASE-STRONG"),
-		fmt.Sprintf("%-19s | %-40s | %-46s", "   Sec 7 (Launch)", lpStrong, lpAccum),
-		fmt.Sprintf("%-19s | %-40s | %-46s", "", qLine, "to clear hurdle upon volatility compression."),
+		formatMatrixRow("4. EXEC RUNWAY", fmt.Sprintf("%d/%d Stage-1 survivors (%.1f%% pass)", report.Stage1Survivors, report.TotalConstituents, report.PassRate), execActionRuleLegacy),
+		formatMatrixRow("   Sec 7 (Launch)", lpStrong, lpAccum),
+		formatMatrixRow("", qLine, "to clear hurdle upon volatility compression."),
 	}
 	fmt.Fprint(w, renderTelemetryBox("EMB LIFECYCLE CONVEYOR BELT & WORKFLOW MATRIX", matrixLines))
 
@@ -1066,7 +1424,322 @@ func RenderExecutiveSummaryReport(w io.Writer, report *ExecutiveSummaryReport) {
 		fmt.Sprintf("Core Directive : %s", report.Decision.ExecutionDirective),
 		fmt.Sprintf("Data Health    : %s", report.Decision.DataWarningNotice),
 	}
+	for i, chk := range report.Decision.ManualCheckLines {
+		prefix := "               : "
+		if i == 0 {
+			prefix = "Manual Check   : "
+		}
+		box4Lines = append(box4Lines, prefix+chk)
+	}
 	fmt.Fprint(w, renderTelemetryBox("TODAY'S DIRECTIVE & SYSTEM HEALTH", box4Lines))
+}
+
+// RenderSectionA1 renders Part A1: Command Directive, Macro Regime Posture & System Health.
+func RenderSectionA1(w io.Writer, report *ExecutiveSummaryReport) {
+	if report == nil {
+		return
+	}
+	var activeAllocLine string
+	if report.ActiveHoldingCount == 0 {
+		activeAllocLine = fmt.Sprintf("Active Allocations : 0 holdings  |  Cash : %.1f%%", report.CashPct)
+	} else {
+		cleanHoldings := report.ActiveHoldingsText
+		if strings.HasPrefix(cleanHoldings, "1 holding(s) (") && strings.HasSuffix(cleanHoldings, ")") {
+			cleanHoldings = "1 holding (" + cleanHoldings[len("1 holding(s) ("):]
+		}
+		if report.TopCandidateGap >= 0 && report.ActiveHoldingCount == 1 {
+			cleanH := strings.TrimSuffix(cleanHoldings, ")")
+			raw := report.TopCandidateRaw
+			eff := report.TopCandidateEff
+			if raw > 0 {
+				cleanHoldings = fmt.Sprintf("%s, Raw: %.1f / Eff: %.1f, QUALIFIED)", cleanH, raw, eff)
+			}
+		}
+		activeAllocLine = fmt.Sprintf("Active Allocations : %s  |  Cash : %.1f%%", cleanHoldings, report.CashPct)
+	}
+
+	secStr := report.SectorCapsText
+	if report.ActiveHoldingCount == 0 || strings.Contains(secStr, "No active sector exposure") {
+		secStr = "None (100% Cash)"
+	}
+	hystStr := report.HysteresisText
+	hystStr = strings.Replace(hystStr, "buffer-guarded positions", "", 1)
+	hystStr = strings.Replace(hystStr, "holding(s) maintained via buffer guard", "", 1)
+	hystStr = strings.Replace(hystStr, "guarded", "", 1)
+	hystStr = strings.TrimSpace(hystStr)
+	if hystStr == "" {
+		hystStr = "0"
+	}
+
+	shadowLine := report.ShadowModeText
+	if strings.HasPrefix(shadowLine, "Shadow Mode : ") {
+		shadowLine = "Shadow Mode        : " + strings.TrimPrefix(shadowLine, "Shadow Mode : ")
+	}
+
+	divLine := strings.Repeat("─", 111)
+
+	boxLines := []string{
+		fmt.Sprintf("CORE DIRECTIVE : %s", report.Decision.ExecutionDirective),
+		fmt.Sprintf("DATA HEALTH    : %s", report.Decision.DataWarningNotice),
+		divLine,
+		fmt.Sprintf("R_eff : %.4f  |  Regime : %s  |  Hurdle : %.2f pts  |  3D Velocity : %+.4f/session", report.REff, report.RegimeState, report.HurdlePts, report.RawVelocity),
+		fmt.Sprintf("%s  |  Sector & Guards : %s  |  Hysteresis : %s", activeAllocLine, secStr, hystStr),
+		shadowLine,
+	}
+	for i, chk := range report.Decision.ManualCheckLines {
+		prefix := "               : "
+		if i == 0 {
+			prefix = "Manual Check   : "
+		}
+		boxLines = append(boxLines, prefix+chk)
+	}
+	fmt.Fprint(w, renderTelemetryBox("A1. COMMAND DIRECTIVE, MACRO REGIME POSTURE & SYSTEM HEALTH", boxLines))
+}
+
+// RenderSectionA2 renders Part A2: Re-Entry Horizon Monitor (or Regime Buffer Monitor when invested).
+func RenderSectionA2(w io.Writer, report *ExecutiveSummaryReport) {
+	if report == nil {
+		return
+	}
+	if report.ActiveHoldingCount == 0 && report.ReEntry != nil {
+		re := report.ReEntry
+		effScore := re.TopRawScore * re.CurrentREff
+		hurdleGap := re.TopRawScore - re.CurrentHurdle
+		estHorizonStr := "~7d (Base) | ~14d (Conservative)"
+		if re.BaseSessions > 0 {
+			estHorizonStr = fmt.Sprintf("~%dd (Base) | ~%dd (Conservative)", re.BaseSessions, re.ConservativeSessions)
+		} else if strings.Contains(re.VelocityStatus, "Macro") || re.VelocityStatus == "HURDLE CLEARED" || re.VelocityStatus == "MACRO-CLEARED" {
+			if re.TopEffScore > 0 && re.TopEffScore < 30.0 {
+				estHorizonStr = "~1 session (Smoothing Lag)"
+			} else {
+				estHorizonStr = "0 (CLEAR)"
+			}
+		} else if strings.Contains(re.VelocityStatus, "Smoothing Lag") {
+			estHorizonStr = "~1 session (Smoothing Lag)"
+		} else {
+			estHorizonStr = "INF (Stagnant Velocity)"
+		}
+
+		boxLines := []string{
+			fmt.Sprintf("Top Stage-1 Candidate : %s (Raw Score: %.1f pts | Eff Raw: %.1f pts vs 30.0 pt Base Hurdle)",
+				re.TopCandidate, re.TopRawScore, effScore),
+		}
+		if re.TopSmoothedScore > 0 && re.TopEffScore > 0 {
+			antiWhipsaw := "ACTIVE (Smoothing Lag)"
+			if re.TopEffScore >= 30.0 {
+				antiWhipsaw = "CONFIRMED (Ready)"
+			}
+			boxLines = append(boxLines,
+				fmt.Sprintf("S_smooth (Eff)        : %.1f pts (30/70 Blend) | Deployment Gate: 30.0 pts | Anti-Whipsaw: %s",
+					re.TopEffScore, antiWhipsaw),
+				fmt.Sprintf("T+1 Proj Smoothed     : %.2f pts | Blocker Nature: %s",
+					re.SmoothedEffT1, re.BlockerNature),
+			)
+		}
+		if re.FloorOptimistic > 0 {
+			boxLines = append(boxLines,
+				fmt.Sprintf("Regime Stop-Loss Floor: Optimistic: %.4f | Stress (-15%% Raw): %.4f",
+					re.FloorOptimistic, re.FloorStress),
+				fmt.Sprintf("Fragility Assessment  : %s", re.FragilityNote),
+			)
+		}
+		boxLines = append(boxLines,
+			fmt.Sprintf("Current Hurdle Gap    : %+.2f pts (Top Raw Score %.1f pts - Spot Hurdle %.2f pts)",
+				hurdleGap, re.TopRawScore, re.CurrentHurdle),
+			fmt.Sprintf("Multiplier Required   : R_req = 30.0 / %.1f = %.4f  |  Expansion Needed (ΔR) : %+.4f (from Raw R %.4f)",
+				re.TopRawScore, re.RequiredR, re.ExpansionNeeded, re.RequiredR-re.ExpansionNeeded),
+			fmt.Sprintf("3D Regime Velocity    : %+.4f/session (%s) |  Re-Entry Horizon : %s",
+				re.RawVelocity, re.VelocityStatus, estHorizonStr),
+		)
+		fmt.Fprint(w, renderTelemetryBox("A2. RE-ENTRY HORIZON MONITOR (Macro Regime Gate Clearance Countdown)", boxLines))
+	} else if report.ActiveHoldingCount > 0 {
+		boxLines := []string{
+			fmt.Sprintf("Active Allocations : %s  |  Cash : %.1f%%  |  Hurdle : %.2f pts", report.ActiveHoldingsText, report.CashPct, report.HurdlePts),
+			"Buffer Headroom    : Capital deployed. Active holdings protected by regime and hysteresis buffers.",
+		}
+		fmt.Fprint(w, renderTelemetryBox("A2. REGIME BUFFER MONITOR (Macro Regime Buffer & Degradation Guard)", boxLines))
+	}
+}
+
+// RenderSectionA3 renders Part A3: EMB Lifecycle Conveyor Belt & Daily Workflow Matrix.
+func RenderSectionA3(w io.Writer, report *ExecutiveSummaryReport) {
+	if report == nil {
+		return
+	}
+
+	gradName := "None"
+	if report.RecentGraduateText != "" && !strings.HasPrefix(report.RecentGraduateText, "None") {
+		parts := strings.Split(report.RecentGraduateText, " ")
+		gradName = strings.TrimPrefix(parts[0], "NSE:")
+	}
+
+	activeAlloc := "100.0% Cash"
+	if report.ActiveHoldingCount > 0 {
+		cleanH := report.ActiveHoldingsText
+		if start := strings.LastIndex(cleanH, "("); start != -1 {
+			if end := strings.LastIndex(cleanH, ")"); end > start {
+				cleanH = cleanH[start+1 : end]
+			}
+		}
+		activeAlloc = strings.TrimPrefix(cleanH, "NSE:")
+	}
+
+	// Parse coils for Stage 4
+	coils := parseCoilList(report.ActionableCoils)
+	coilRule1 := "[3-4 Wk Out] Monitor Early Coils"
+	coilRule2 := "tightening > 200-SMA."
+	if len(coils) > 0 {
+		c0 := coils[0]
+		if sp := strings.Index(c0, " "); sp != -1 {
+			coilRule1 = fmt.Sprintf("[3-4 Wk Out] Monitor Early Coils (%s", c0[:sp])
+			var rest []string
+			rest = append(rest, c0[sp+1:])
+			for _, c := range coils[1:] {
+				rest = append(rest, c)
+			}
+			coilRule2 = fmt.Sprintf("%s) tightening > 200-SMA.", strings.Join(rest, ", "))
+		}
+	}
+
+	// Parse blockers for Stage 3
+	radarTop := report.RadarTopTickers
+	if radarTop == "" {
+		radarTop = "OMNI, SMLMAH, WELCORP"
+	}
+	blockers := strings.Split(radarTop, ", ")
+	bFirst := blockers[0]
+	bRest := ""
+	if len(blockers) > 1 {
+		bRest = strings.Join(blockers[1:], ", ")
+	}
+	blockerRule1 := fmt.Sprintf("[1-2 Wk Out] Scan 52W-Base blockers (%s,", bFirst)
+	blockerRule2 := fmt.Sprintf("%s); +8-10%% lift triggers §B1.", bRest)
+
+	// Inflows and Outflows for Stage 2
+	inflowsStr := report.TopInflows
+	if inflowsStr == "" {
+		inflowsStr = "Dynamic inflows"
+	}
+	outflowsStr := report.TopOutflows
+	if outflowsStr == "" {
+		outflowsStr = "Dynamic outflows"
+	}
+	outflowsClean := strings.ReplaceAll(strings.ReplaceAll(outflowsStr, " (", " "), ")", "")
+	declinersCatch := fmt.Sprintf("(%s) to catch", outflowsClean)
+
+	// Stage 1 telemetry (Section 7 Launchpad states & breakdown)
+	lpStrong := report.LaunchpadStrong
+	if report.ActiveHoldingCount == 0 || report.CashPct >= 100.0 {
+		lpStrong = fmt.Sprintf("Hurdle: %.2fpt | Active: %s", report.HurdlePts, activeAlloc)
+	} else if lpStrong == "" {
+		if report.TopCandidateGap >= 0 && report.TopCandidateText != "" {
+			candText := report.TopCandidateText
+			if idx := strings.Index(candText, " ("); idx != -1 {
+				candText = candText[:idx]
+			}
+			raw := report.TopCandidateRaw
+			if raw == 0 {
+				raw = report.HurdlePts + report.TopCandidateGap
+			}
+			eff := report.TopCandidateEff
+			if eff == 0 {
+				eff = raw * report.REff
+			}
+			cleanCand := strings.TrimPrefix(candText, "NSE:")
+			if len(cleanCand) > 6 {
+				lpStrong = fmt.Sprintf("1 BASE-STR: %s (Raw %.1f/Eff %.1f)", cleanCand, raw, eff)
+			} else {
+				lpStrong = fmt.Sprintf("1 BASE-STRONG: %s (Raw %.1f/Eff %.1f)", cleanCand, raw, eff)
+			}
+		} else {
+			lpStrong = fmt.Sprintf("Hurdle: %.1fpt | Active: %s", report.HurdlePts, activeAlloc)
+		}
+	}
+
+	lpAccum := report.LaunchpadAccum
+	if lpAccum == "" {
+		lpAccum = "Watch mature coils & PEAD graduates"
+	}
+	lpAccum = formatCompactAccumWatch(lpAccum, 46)
+
+	qCount := report.LaunchpadQuarant
+	qLine := fmt.Sprintf("%d Quarantined (delivery/bleed guards)", qCount)
+	if qCount == 0 {
+		qLine = "Quarantine Sentry: 0 candidates suppressed"
+	}
+
+	inflowsCell := formatFlowCell("Inflows : ", "Inflow: ", inflowsStr, 40)
+	outflowsCell := formatFlowCell("Outflows: ", "Outflow: ", outflowsStr, 40)
+
+	divLine := strings.Repeat("─", 19) + "─┼─" + strings.Repeat("─", 40) + "─┼─" + strings.Repeat("─", 46)
+
+	execActionRule := "[Today's Capital] Deploy in §B1 BASE-STRONG"
+	if report.ActiveHoldingCount == 0 || report.CashPct >= 100.0 {
+		execActionRule = "[Today's Capital] 100% Cash Preservation"
+	}
+
+	matrixLines := []string{
+		formatMatrixRow("Stage & Section", fmt.Sprintf("Live Pipeline Pulse (%s)", report.AsOfDate), "Horizon & Daily Workflow Action Rule"),
+		divLine,
+		formatMatrixRow("1. EXEC RUNWAY", fmt.Sprintf("%d/%d Stage-1 survivors (%.1f%% pass)", report.Stage1Survivors, report.TotalConstituents, report.PassRate), execActionRule),
+		formatMatrixRow("   §B1 / §B2 (Top5)", lpStrong, lpAccum),
+		formatMatrixRow("", qLine, "to clear hurdle upon volatility compression."),
+		divLine,
+		formatMatrixRow("2. VELOCITY SENTRY", fmt.Sprintf("%d kinetic score shifts (|Δ| >= 4.0pt)", report.ScoreShiftCount), "[Daily Risk Guard] Audit §A5 decliners"),
+		formatMatrixRow("   §A5 (Shifts)", inflowsCell, declinersCatch),
+		formatMatrixRow("", outflowsCell, "institutional delivery flight in holdings."),
+		divLine,
+		formatMatrixRow("3. THE INCUBATION", fmt.Sprintf("%d stealth near-misses accumulating", report.RadarSurfacedCount), blockerRule1),
+		formatMatrixRow("   §B5 (Radar)", RadarMatrixGateSummary(), blockerRule2),
+		formatMatrixRow("", fmt.Sprintf("ROCE gaps: %s", formatCompactROCE(report.NearMissROCEText)), ""),
+		divLine,
+		formatMatrixRow("4. THE CATALYST", fmt.Sprintf("%d tracking (%d grad: %s, %d invalid)", report.PEADTrackingCount, report.PEADGraduatedCount, gradName, report.PEADInvalidCount), coilRule1),
+		formatMatrixRow("   §B6 (PEAD)", "Gap >=+8% digesting > 200-SMA", coilRule2),
+	}
+	fmt.Fprint(w, renderTelemetryBox("A3. EMB LIFECYCLE CONVEYOR BELT & DAILY WORKFLOW MATRIX", matrixLines))
+}
+
+// RenderSectionC1 renders Part C1: Stage-1 Pool Health, Score Compression & Factor IC Summary.
+func RenderSectionC1(w io.Writer, report *ExecutiveSummaryReport) {
+	if report == nil {
+		return
+	}
+	compStatus := report.CompressionStatus
+	if idx := strings.Index(compStatus, " high ~"); idx != -1 {
+		month := compStatus[:idx]
+		rem := compStatus[idx+len(" high ~"):]
+		if arrowIdx := strings.Index(rem, " →"); arrowIdx != -1 {
+			val := rem[:arrowIdx]
+			compStatus = fmt.Sprintf("%s ~%s", month, val)
+		}
+	}
+	compStr := "(Differentiable)"
+	if compStatus != "" {
+		compStr = fmt.Sprintf("(Compressed vs %s)", compStatus)
+	}
+
+	cleanT21 := strings.TrimPrefix(report.FactorT21Text, "T+21 Factor IC : ")
+	cleanT21 = strings.TrimPrefix(cleanT21, "T+21 IC : ")
+	cleanT21 = strings.Replace(cleanT21, "Pillar 2 VCP", "VCP", 1)
+	if utf8.RuneCountInString("T+21 Factor IC     : "+cleanT21) > 111 {
+		cleanT21 = strings.Replace(cleanT21, "Pillar 4 Deliv Δ", "P4 Deliv Δ", 1)
+	}
+	if utf8.RuneCountInString("T+21 Factor IC     : "+cleanT21) > 111 {
+		cleanT21 = strings.Replace(cleanT21, "Lead: ", "", 1)
+	}
+
+	cleanT5 := report.FactorT5T10Text
+	if strings.HasPrefix(cleanT5, "T+5/T+10: ") {
+		cleanT5 = "T+5/T+10 " + cleanT5[len("T+5/T+10: "):]
+	}
+
+	boxLines := []string{
+		fmt.Sprintf("Primary Bottleneck : %s", report.PrimaryBottleneck),
+		fmt.Sprintf("Score Quantiles    : P90: %.1f | P50: %.1f | P25: %.1f  |  P90-P50 Spread: %.1f pts %s", report.P90Score, report.P50Score, report.P25Score, report.P90P50Spread, compStr),
+		fmt.Sprintf("T+21 Factor IC     : %s", cleanT21),
+		fmt.Sprintf("Short-Horizon Risk : %s", cleanT5),
+	}
+	fmt.Fprint(w, renderTelemetryBox("C1. STAGE-1 POOL HEALTH, SCORE COMPRESSION & FACTOR IC SUMMARY", boxLines))
 }
 
 // PrintExecutiveSummarySection runs AnalyzeExecutiveSummary and renders Section 0.

@@ -2,6 +2,7 @@ package stockpicker
 
 import (
 	"context"
+	"time"
 
 	"github.com/raghavkgarg/mycase/pkg/config"
 	"github.com/raghavkgarg/mycase/pkg/marketcal"
@@ -41,6 +42,12 @@ type DataFetcher interface {
 	FundamentalsSource
 }
 
+// TrailingScoreStats holds trailing multi-session Stage-1 spot score statistics for 5D smoothing.
+type TrailingScoreStats struct {
+	Avg5D float64
+	Count int
+}
+
 // Options holds command line configurations.
 type Options struct {
 	DataFetcher                         DataFetcher // optional; if nil, falls back to direct yfinance calls
@@ -61,6 +68,7 @@ type Options struct {
 	CooldownDays                        int
 	CooldownBypassRank                  int
 	AsOfDate                            string         // Target EOD market date (YYYY-MM-DD); if empty, defaults to Clock.SettlementDate(now)
+	AsOf                                time.Time      // Injected explicit market settlement timestamp (e.g. 17:30:00 IST for replay)
 	BasedOn                             string         // Formatted based-on string e.g. "2026-09-11 EOD (Synced: 2026-09-11 21:15:00 IST)"
 	Force                               bool           // Force execution even if snapshot exists
 	DisableSentryGate                   bool           // if true, skips Sentry technical gate (price >= 0.95*SMA200 and DD <= 20%)
@@ -69,8 +77,11 @@ type Options struct {
 	MinHoldingScore                     float64        // minimum score floor for incumbents (e.g. 35.0)
 	MaxStockWeightCap                   float64        // maximum single stock weight cap (e.g. 0.06 / 6%)
 	AllowCashReserve                    bool           // allow excess/unallocated weight to spill into CASH_RESERVE
-	QuarantinedTickers                  map[string]string // tickers quarantined due to momentum collapse, rapid fade, or distribution (ticker -> reason)
-	PriorStage1Survivors                map[string]bool   // tickers that passed Stage-1 in the prior session (grants 82.0% 52W high hysteresis floor)
+	QuarantinedTickers                  map[string]string            // tickers quarantined due to momentum collapse, rapid fade, or distribution (ticker -> reason)
+	PriorStage1Survivors                map[string]bool              // tickers that passed Stage-1 in the prior session (grants 82.0% 52W high hysteresis floor)
+	TrailingStage1Scores                map[string]TrailingScoreStats // trailing 5-session unsmoothed spot raw_score stats per ticker for 5D score smoothing
+	PreMultHistories                    map[string]map[string]float64 // trailing pre-multiplier score history per ticker (ticker -> date -> score)
+	TradingCalendarDesc                 []string                      // descending trading calendar dates [T0, T-1, T-2, ...]
 
 	// Clock is the market settlement/trading calendar used for the run's as-of /
 	// based-on date decisions. It is the single source of truth for "which

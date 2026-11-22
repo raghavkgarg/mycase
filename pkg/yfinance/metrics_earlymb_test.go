@@ -113,6 +113,83 @@ func TestCalculateCompositeRS_ExactWeights(t *testing.T) {
 	}
 }
 
+func TestCalculateCompositeRSAligned(t *testing.T) {
+	baseDay := int64(20000) * 86400 // arbitrary UTC day boundary
+
+	t.Run("IdenticalCalendarMatchesOffset", func(t *testing.T) {
+		n := 260
+		stock := make([]float64, n)
+		bench := make([]float64, n)
+		ts := make([]int64, n)
+		for i := range n {
+			ts[i] = baseDay + int64(i)*86400
+			bench[i] = 100.0 + float64(i)*0.1
+			stock[i] = 100.0 + float64(i)*0.25
+		}
+		c1, m1, m3, m12 := CalculateCompositeRS(stock, bench)
+		c2, a1, a3, a12 := CalculateCompositeRSAligned(stock, ts, bench, ts)
+		if math.Abs(c1-c2) > 1e-9 || math.Abs(m1-a1) > 1e-9 || math.Abs(m3-a3) > 1e-9 || math.Abs(m12-a12) > 1e-9 {
+			t.Errorf("expected exact parity when timestamps match: offset=(%.6f,%.6f,%.6f,%.6f) aligned=(%.6f,%.6f,%.6f,%.6f)",
+				c1, m1, m3, m12, c2, a1, a3, a12)
+		}
+	})
+
+	t.Run("MissingStockSessionPreventsDrift", func(t *testing.T) {
+		// Benchmark has 260 daily bars from day 0..259 climbing linearly by +1/day (100 -> 359).
+		nBench := 260
+		bench := make([]float64, nBench)
+		benchTS := make([]int64, nBench)
+		for i := range nBench {
+			benchTS[i] = baseDay + int64(i)*86400
+			bench[i] = 100.0 + float64(i)
+		}
+
+		// Stock is identical EXCEPT 5 sessions around day 30..34 were missing (halted), so
+		// array offset stock[len-1-252] shifts back 5 extra days vs bench[len-1-252].
+		var stock []float64
+		var stockTS []int64
+		for i := range nBench {
+			if i >= 30 && i < 35 {
+				continue
+			}
+			stockTS = append(stockTS, benchTS[i])
+			stock = append(stock, 100.0+float64(i))
+		}
+		// Because stock[t] == bench[t] on every shared date, true excess return MUST be ~0.0% across all horizons!
+		compAligned, _, _, rs12Aligned := CalculateCompositeRSAligned(stock, stockTS, bench, benchTS)
+		if math.Abs(rs12Aligned) > 1e-9 || math.Abs(compAligned) > 1e-9 {
+			t.Errorf("expected ~0.0 excess RS when stock tracks benchmark identically on matching dates; got comp=%.4f, rs12m=%.4f",
+				compAligned, rs12Aligned)
+		}
+
+		// Verify legacy array-offset version actually suffered drift here
+		compLegacy, _, _, _ := CalculateCompositeRS(stock, bench)
+		if math.Abs(compLegacy) < 0.005 {
+			t.Errorf("expected legacy array-offset RS to drift under missing bars, got %.6f", compLegacy)
+		}
+	})
+
+	t.Run("RecentListingMatchedWindow", func(t *testing.T) {
+		// Benchmark trades 260 days doubling from 100 -> 360 (+260%).
+		// Stock IPOs at day 160 (only 100 bars) tracking benchmark 1:1 from day 160..259.
+		nBench := 260
+		bench := make([]float64, nBench)
+		benchTS := make([]int64, nBench)
+		for i := range nBench {
+			benchTS[i] = baseDay + int64(i)*86400
+			bench[i] = 100.0 + float64(i)
+		}
+		stock := append([]float64(nil), bench[160:]...)
+		stockTS := append([]int64(nil), benchTS[160:]...)
+
+		compAligned, rs1m, rs3m, rs12m := CalculateCompositeRSAligned(stock, stockTS, bench, benchTS)
+		if math.Abs(compAligned) > 1e-9 || math.Abs(rs1m) > 1e-9 || math.Abs(rs3m) > 1e-9 || math.Abs(rs12m) > 1e-9 {
+			t.Errorf("expected 0.0 matched-window excess RS for recent IPO tracking benchmark 1:1, got comp=%.4f (1m=%.4f,3m=%.4f,12m=%.4f)",
+				compAligned, rs1m, rs3m, rs12m)
+		}
+	})
+}
+
 func TestCalculateVCPTightness_ExactRatio(t *testing.T) {
 	// 70 trading days
 	n := 70
@@ -140,6 +217,27 @@ func TestCalculateVCPTightness_ExactRatio(t *testing.T) {
 	}
 	if !isTight {
 		t.Errorf("expected isTight=true for ratio 0.3925 (< 0.50), got %t", isTight)
+	}
+}
+
+func TestCalculateVCPTightness_OutlierCap(t *testing.T) {
+	// 70 trading days with steady 5% daily range, interrupted by a 400% corporate-action/holiday spike on day 30.
+	n := 70
+	closes := make([]float64, n)
+	opens := make([]float64, n)
+	for i := range n {
+		opens[i] = 95.0
+		closes[i] = 100.0
+	}
+	// Single outlier spike (e.g., unadjusted split/holiday bar)
+	opens[30] = 500.0
+	closes[30] = 500.0
+
+	ratio, isTight := CalculateVCPTightness(closes, opens)
+	// Without the 20% TR cap, day 30 + day 31 produce huge TR (~4.0x), blowing up ATR60 and crushing VCP < 0.30.
+	// With the 20% cap, ATR60 stays bounded and VCP remains > 0.85 (non-tight).
+	if ratio <= 0.85 || isTight {
+		t.Errorf("expected outlier spike to be capped so steady volatility stays non-tight (>0.85), got ratio=%.4f isTight=%t", ratio, isTight)
 	}
 }
 

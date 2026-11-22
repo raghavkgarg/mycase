@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 )
 
@@ -91,6 +92,7 @@ dedupped_fp AS (
     FROM pit_fairprice_scores
     GROUP BY ticker, as_of_date, index_name
 ),
+%s,
 survivor_scores AS (
     SELECT 
         s.ticker,
@@ -101,6 +103,7 @@ survivor_scores AS (
         s.vcp_ratio,
         s.delivery_delta,
         s.composite_rs,
+        COALESCE(s.rvol_z_score, 0.0) AS rvol_z_score,
         s.passed_stage1,
         COALESCE(s.data_fetch_failed, false) AS data_fetch_failed
     FROM pit_candidate_scores s
@@ -120,6 +123,7 @@ aligned_trajectories AS (
         s0.vcp_ratio,
         s0.delivery_delta,
         s0.composite_rs,
+        s0.rvol_z_score,
         COALESCE(ss.score_cv, 0.0) AS score_cv,
         CASE 
             WHEN s1.raw_score > 0 AND s1.passed_stage1 AND NOT s1.data_fetch_failed 
@@ -151,7 +155,8 @@ aligned_trajectories AS (
         END AS was_armed_t2,
         fp.fair_price_ensemble,
         fp.upside_pct,
-        fp.verdict
+        fp.verdict,
+        piv.vol_ratio_t1
     FROM survivor_scores s0
     CROSS JOIN t_dates d
     LEFT JOIN survivor_scores s1 ON s0.ticker = s1.ticker AND s1.as_of_date = d.d_t1
@@ -159,6 +164,7 @@ aligned_trajectories AS (
     LEFT JOIN survivor_scores s3 ON s0.ticker = s3.ticker AND s3.as_of_date = d.d_t3
     LEFT JOIN score_stats ss ON s0.ticker = ss.ticker
     LEFT JOIN dedupped_fp fp ON s0.ticker = fp.ticker AND s0.as_of_date = fp.as_of_date AND fp.index_name = ?
+    LEFT JOIN pre_ignition_vol piv ON s0.ticker = piv.ticker AND s0.as_of_date = piv.as_of_date
     WHERE s0.as_of_date = d.d_t0 
       AND s0.passed_stage1 = true 
       AND NOT s0.data_fetch_failed
@@ -188,7 +194,8 @@ SELECT
     launchpad_state,
     fair_price_ensemble,
     upside_pct,
-    verdict
+    verdict,
+    COALESCE(rvol_z_score, 0.0) AS rvol_z
 FROM classified_runway
 WHERE (hurdle_gap >= -120.0)
    OR (delta_1d >= 3.0)
@@ -209,7 +216,7 @@ ORDER BY
     effective_score DESC,
     s_t0 DESC
 LIMIT 20;
-`, SQLTrajectoryDatesCTE(), SQLLaunchpadClassificationCaseWithSector("delta_1d", "delta_3d", "vcp_ratio", "delivery_delta", "composite_rs", "score_cv", "s_t0", "s_t1", "s_t2", "sector"))
+`, SQLTrajectoryDatesCTE(), SQLPreIgnitionVolDryUpCTE(), SQLLaunchpadClassificationCaseFull("delta_1d", "delta_3d", "vcp_ratio", "delivery_delta", "composite_rs", "score_cv", "s_t0", "s_t1", "s_t2", "sector", "vol_ratio_t1"))
 
 	lRows, err := p.db.QueryContext(ctx, launchpadQuery,
 		indexName, method, latestRun.AsOfDate, // date_ranks
@@ -231,7 +238,8 @@ LIMIT 20;
 		var wasArmedT1, wasArmedT2 int
 		var fpPricePtr, upsidePctPtr *float64
 		var verdictPtr *string
-		if err := lRows.Scan(&ticker, &sec, &effScore, &hurdleGap, &vcpRatio, &delivDelta, &compRS, &scoreCV, &sT0, &sT1, &sT2, &delta1DPtr, &delta3DPtr, &wasArmedT1, &wasArmedT2, &launchpadState, &fpPricePtr, &upsidePctPtr, &verdictPtr); err == nil {
+		var rvolZ float64
+		if err := lRows.Scan(&ticker, &sec, &effScore, &hurdleGap, &vcpRatio, &delivDelta, &compRS, &scoreCV, &sT0, &sT1, &sT2, &delta1DPtr, &delta3DPtr, &wasArmedT1, &wasArmedT2, &launchpadState, &fpPricePtr, &upsidePctPtr, &verdictPtr, &rvolZ); err == nil {
 			isSec5Decliner := false
 			if sec5DeclinerMap != nil {
 				isSec5Decliner = sec5DeclinerMap[ticker]
@@ -241,6 +249,9 @@ LIMIT 20;
 			if isSec5Decliner || velPattern == "FADE-SHARP" || launchpadState == "QUARANTINE" {
 				launchpadState = "QUARANTINE"
 			}
+
+			trajTag, trajClass := ClassifyLaunchpadTrajectory(delta1DPtr, delta3DPtr)
+			pillarTag := ClassifyLoadBearingPillar(vcpRatio, delivDelta, compRS, rvolZ)
 
 			diagnostic := FormatDiagnosticFootprint(launchpadState, velPattern, vcpRatio, delivDelta, compRS, scoreCV, isSec5Decliner, delta1DPtr, delta3DPtr)
 
@@ -280,6 +291,10 @@ LIMIT 20;
 				IsFirstTrigger:      isFirstTrigger,
 				State:               launchpadState,
 				VelocityPattern:     velPattern,
+				TrajectoryTag:       trajTag,
+				TrajectoryClass:     trajClass,
+				PillarTag:           pillarTag,
+				RVOLZ:               rvolZ,
 				DiagnosticFootprint: diagnostic,
 				FairPrice:           fpPricePtr,
 				UpsidePct:           upsidePctPtr,
@@ -412,7 +427,11 @@ WHERE %s;
 // and 10D MFE/MAE excursions across all historical runs by Launchpad state tier.
 func (p *DB) AnalyzeLaunchpadAlphaAudit(ctx context.Context, indexName, method string) (*LaunchpadAlphaAuditReport, error) {
 	indexName = NormalizeIndexName(indexName)
-	query := `
+	armedPred := SQLArmedPredicate(
+		"s0.vcp_ratio", "s0.delivery_delta", "s0.composite_rs", "s0.sector", "piv.vol_ratio_t1",
+		"(s1.passed_stage1 AND s0.raw_score - s1.raw_score >= 3.0) OR (s1.passed_stage1 AND s2.passed_stage1 AND s0.raw_score > s1.raw_score + 0.5 AND s1.raw_score > s2.raw_score + 0.5)",
+	)
+	query := fmt.Sprintf(`
 WITH ranked_runs AS (
     SELECT DISTINCT as_of_date
     FROM pit_candidate_scores
@@ -426,6 +445,7 @@ run_lags AS (
            LAG(as_of_date, 3) OVER (ORDER BY as_of_date) AS d_t3
     FROM ranked_runs
 ),
+%s,
 classified_history AS (
     SELECT 
         s0.as_of_date,
@@ -442,23 +462,8 @@ classified_history AS (
                   OR (s0.raw_score - s3.raw_score <= -8.0 AND NOT (s0.raw_score - s1.raw_score >= 3.0 AND s0.vcp_ratio <= 0.75 AND s0.delivery_delta > 0)))
                   OR s0.delivery_delta <= -0.08)
                 THEN 'QUARANTINE'
-            -- Refined Two-Lane Quality Gate
-            WHEN (
-                -- Lane 1: Standard Coils (VCP <= 0.60 and RS >= 20 pct)
-                (s0.vcp_ratio <= 0.60 AND (
-                    ((LOWER(COALESCE(s0.sector, '')) LIKE '%health%' OR LOWER(COALESCE(s0.sector, '')) LIKE '%pharma%' OR LOWER(COALESCE(s0.sector, '')) LIKE '%defensive%')
-                     AND s0.delivery_delta >= 0.08 AND s0.composite_rs >= 0.20)
-                    OR
-                    (NOT (LOWER(COALESCE(s0.sector, '')) LIKE '%health%' OR LOWER(COALESCE(s0.sector, '')) LIKE '%pharma%' OR LOWER(COALESCE(s0.sector, '')) LIKE '%defensive%')
-                     AND s0.delivery_delta >= 0.06 AND s0.composite_rs >= 0.20)
-                ))
-                OR
-                -- Lane 2: Heavy Institutional Delivery Compensatory (Deliv >= 10 pct, VCP <= 0.65, RS >= 12 pct)
-                (s0.delivery_delta >= 0.10 AND s0.vcp_ratio <= 0.65 AND s0.composite_rs >= 0.12)
-            ) AND (
-                (s1.passed_stage1 AND s0.raw_score - s1.raw_score >= 3.0)
-                OR (s1.passed_stage1 AND s2.passed_stage1 AND s0.raw_score > s1.raw_score + 0.5 AND s1.raw_score > s2.raw_score + 0.5)
-            ) THEN 
+            -- Refined Two-Lane Quality Gate + Pre-Ignition Volume Dry-Up
+            WHEN %s THEN 
                 CASE 
                     WHEN r0.regime_multiplier >= 0.50 THEN 'ARMED-ACTIVE'
                     ELSE 'ARMED-GUARDED'
@@ -480,11 +485,12 @@ classified_history AS (
     FROM pit_candidate_scores s0
     JOIN run_lags rl ON s0.as_of_date = rl.as_of_date
     JOIN pit_runs r0 ON s0.as_of_date = r0.as_of_date AND s0.index_name = r0.index_name AND s0.method = r0.method
+    LEFT JOIN pre_ignition_vol piv ON s0.ticker = piv.ticker AND s0.as_of_date = piv.as_of_date
     LEFT JOIN pit_candidate_scores s1 ON s0.ticker = s1.ticker AND s1.as_of_date = rl.d_t1 AND s1.index_name = s0.index_name AND s1.method = s0.method
     LEFT JOIN pit_candidate_scores s2 ON s0.ticker = s2.ticker AND s2.as_of_date = rl.d_t2 AND s2.index_name = s0.index_name AND s2.method = s0.method
     LEFT JOIN pit_candidate_scores s3 ON s0.ticker = s3.ticker AND s3.as_of_date = rl.d_t3 AND s3.index_name = s0.index_name AND s3.method = s0.method
     WHERE s0.index_name = ? AND s0.method = ? AND s0.passed_stage1 = true AND NOT COALESCE(s0.data_fetch_failed, false)
-),
+),`, SQLPreIgnitionVolDryUpCTE(), armedPred) + `
 entry_prices AS (
     SELECT c.as_of_date, c.ticker, c.tier, td.seq AS seq0, p.close AS p0
     FROM classified_history c
@@ -560,10 +566,73 @@ ORDER BY
 	return report, nil
 }
 
+// ClassifyLaunchpadTrajectory categorizes the kinetic trajectory into mathematically defined classes:
+// [B-SURGE ⚠] : 3D Δ > (3 * 1D Δ * 1.5) OR (1D Δ <= 0 with 3D Δ > 0)
+// [C-DEAD-CAT] : 1D Δ > 0 and 3D Δ < 0
+// [A-STEADY] : |3D Δ / 3 - 1D Δ| / max(|1D Δ|, 0.5) < 0.40
+func ClassifyLaunchpadTrajectory(delta1DPtr, delta3DPtr *float64) (string, string) {
+	if delta1DPtr == nil && delta3DPtr == nil {
+		return "", "UNDEFINED"
+	}
+	var d1, d3 float64
+	hasD1 := delta1DPtr != nil
+	hasD3 := delta3DPtr != nil
+	if hasD1 {
+		d1 = *delta1DPtr
+	}
+	if hasD3 {
+		d3 = *delta3DPtr
+	}
+
+	if (hasD1 && hasD3 && d3 > (3.0*d1*1.5)) || (hasD1 && hasD3 && d1 <= 0.0 && d3 > 0.0) {
+		return "[B-SURGE ⚠]", "B_FRONT_LOADED_SURGE"
+	}
+	if hasD1 && hasD3 && d1 > 0.0 && d3 < 0.0 {
+		return "[C-DEAD-CAT]", "C_DEAD_CAT"
+	}
+	if hasD1 && hasD3 {
+		denom := math.Max(math.Abs(d1), 0.5)
+		if math.Abs((d3/3.0)-d1)/denom < 0.40 {
+			return "[A-STEADY]", "A_STEADY"
+		}
+	}
+	if hasD3 && d3 > 0 {
+		return "[A-STEADY]", "A_STEADY"
+	}
+	return "[A-STEADY]", "A_STEADY"
+}
+
+// ClassifyLoadBearingPillar determines the primary alpha pillar in strict precedence:
+// P4-LEAD: VCP <= 0.65 AND DelivΔ >= +6.0% (P4 takes top precedence)
+// P2-LEAD: VCP <= 0.65 AND DelivΔ >= +2.0% AND DelivΔ < +6.0%
+// P1-LEAD: CompRS >= +30.0% AND DelivΔ < +4.0%
+// P3-LEAD: RVOL Z >= +0.5 AND DelivΔ < +2.0% AND VCP > 0.85
+func ClassifyLoadBearingPillar(vcpRatio, delivDelta, compRS, rvolZ float64) string {
+	if vcpRatio <= 0.65 && delivDelta >= 0.06 {
+		return "P4-LEAD"
+	}
+	if vcpRatio <= 0.65 && delivDelta >= 0.02 && delivDelta < 0.06 {
+		return "P2-LEAD"
+	}
+	if compRS >= 0.30 && delivDelta < 0.04 {
+		return "P1-LEAD"
+	}
+	if rvolZ >= 0.5 && delivDelta < 0.02 && vcpRatio > 0.85 {
+		return "P3-LEAD"
+	}
+	if delivDelta >= 0.04 {
+		return "P4-LEAD"
+	}
+	if compRS >= 0.20 {
+		return "P1-LEAD"
+	}
+	return "P2-LEAD"
+}
+
 // RenderLaunchpadRunwayReport formats Section 7 output to an io.Writer.
 func RenderLaunchpadRunwayReport(w io.Writer, report *LaunchpadRunwayReport, sec5DeclinerMap map[string]bool) {
 	fmt.Fprintf(w, "\n--- 7. PRE-BREAKOUT LAUNCHPAD: RUNWAY & ACCUMULATION VELOCITY (%s) ---\n", report.AsOfDate)
-	fmt.Fprintf(w, "Macro Regime Multiplier: %.4f | Current Hurdle: %.1f pts (Stage-1 Survivors Active Runway & Multi-Run Trajectory)\n",
+	fmt.Fprintf(w, "Macro Regime Multiplier: %.4f | Current Hurdle: %.2f pts (Stage-1 Survivors Active Runway & Multi-Run Trajectory)\n",
 		report.MacroMultiplier, report.CurrentHurdle)
 
 	if vc := report.ValuationCushion; vc != nil {
@@ -582,7 +651,7 @@ func RenderLaunchpadRunwayReport(w io.Writer, report *LaunchpadRunwayReport, sec
 	}
 
 	fmt.Fprintln(w, "  Launchpad Classification Taxonomy & State Rules:")
-	fmt.Fprintln(w, "  • LAUNCHPAD-ARMED : VCP <= 0.70 & Deliv Δ >= +6.0% (Defensive Healthcare: Deliv Δ >= +8.0% & RS >= 20%) & (1D Δ >= 3.0pt OR 2-day rising score)")
+	fmt.Fprintln(w, "  • LAUNCHPAD-ARMED : VCP <= 0.60/0.65 & Deliv Δ >= +6.0% (+8% Def, +10% L2) & Pre-Vol <= 0.85 & (1D Δ >= 3.0pt OR 2-day rising score)")
 	fmt.Fprintln(w, "  • COIL-COMPRESS   : VCP <= 0.45 & |1D Δ| <= 2.5pt (extreme volatility compression)")
 	fmt.Fprintln(w, "  • STEALTH-HIGH    : Deliv Δ >= +8.0% & VCP <= 0.85 & Score CV <= 0.08 (quiet institutional accumulation)")
 	fmt.Fprintln(w, "  • STEALTH-LOW     : Deliv Δ >= +8.0% & VCP <= 0.85 & Score CV > 0.08 (higher variance accumulation)")
@@ -594,11 +663,11 @@ func RenderLaunchpadRunwayReport(w io.Writer, report *LaunchpadRunwayReport, sec
 	fmt.Fprintln(w, "  • UNFORMED        : VCP > 0.85 without momentum")
 	fmt.Fprintln(w)
 
-	fmt.Fprintf(w, "  %-15s | %-12s | %5s | %9s | %5s | %-7s | %-7s | %5s | %5s | %-8s | %-15s | %-17s | %-24s\n",
-		"Ticker", "Sector", "Eff", "Hurdle", "VCP", "Deliv", "Comp", "1D Δ", "3D Δ", "Ignition", "Launchpad", "Velocity", "Diagnostic Footprint")
-	fmt.Fprintf(w, "  %-15s | %-12s | %5s | %9s | %5s | %-7s | %-7s | %5s | %5s | %-8s | %-15s | %-17s | %-24s\n",
-		"", "", "Score", "Gap", "Ratio", "Delta", "RS", "(pt)", "(pt)", "Streak", "State", "Pattern", "")
-	fmt.Fprintln(w, "  -----------------------------------------------------------------------------------------------------------------------------------------------------------")
+	fmt.Fprintf(w, "  %-15s | %-12s | %5s | %-24s | %5s | %-7s | %-7s | %5s | %5s | %-8s | %-15s | %-32s | %-24s\n",
+		"Ticker", "Sector", "Eff", "Hurdle Gap / Dual Gate", "VCP", "Deliv", "Comp", "1D Δ", "3D Δ", "Ignition", "Launchpad", "Velocity Pattern", "Diagnostic Footprint")
+	fmt.Fprintf(w, "  %-15s | %-12s | %5s | %-24s | %5s | %-7s | %-7s | %5s | %5s | %-8s | %-15s | %-32s | %-24s\n",
+		"", "", "Score", "Status (37.97pt Hurdle)", "Ratio", "Delta", "RS", "(pt)", "(pt)", "Streak", "State", "(Trajectory + Pillar)", "")
+	fmt.Fprintln(w, "  --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------")
 
 	for _, c := range report.Candidates {
 		delta1DStr := "    -"
@@ -610,11 +679,14 @@ func RenderLaunchpadRunwayReport(w io.Writer, report *LaunchpadRunwayReport, sec
 			delta3DStr = fmt.Sprintf("%+5.1f", *c.Delta3D)
 		}
 
-		gapStr := fmt.Sprintf("%+6.1fpt", c.HurdleGap)
+		gapStr := fmt.Sprintf("%+6.1fpt (DEFICIT)", c.HurdleGap)
 		if c.HurdleGap >= 0 {
-			gapStr = "QUALIFIED"
-		}
-		if c.State == "QUARANTINE" {
+			if c.EffectiveScore >= 30.0 {
+				gapStr = "QUALIFIED"
+			} else {
+				gapStr = "SPOT-CLEAR / EFF-DEFICIT"
+			}
+		} else if c.State == "QUARANTINE" {
 			gapStr = "QUARANTINE"
 		}
 
@@ -639,7 +711,14 @@ func RenderLaunchpadRunwayReport(w io.Writer, report *LaunchpadRunwayReport, sec
 		}
 
 		coloredState := ColorizeLaunchpadState(c.State, 15)
-		coloredPattern := ColorizeTrajectoryPattern(c.VelocityPattern, 17)
+		patternFull := c.VelocityPattern
+		if c.TrajectoryTag != "" {
+			patternFull += " " + c.TrajectoryTag
+		}
+		if c.PillarTag != "" {
+			patternFull += " " + c.PillarTag
+		}
+		coloredPattern := PadVisible(patternFull, 32)
 
 		fmt.Fprintf(w, "  %s | %-12s | %5.1f | %9s | %5.2f | %+6.1f%% | %+6.1f%% | %5s | %5s | %s | %s | %s | %-24s\n",
 			PadVisible(displayTicker, 15), formatLaunchpadSector(c.Sector), c.EffectiveScore, gapStr, c.VCPRatio, c.DeliveryDelta*100.0, c.CompositeRS*100.0,
@@ -666,6 +745,193 @@ func RenderLaunchpadRunwayReport(w io.Writer, report *LaunchpadRunwayReport, sec
 
 	if report.AlphaAudit != nil && len(report.AlphaAudit.Rows) > 0 {
 		RenderLaunchpadAlphaAuditReport(w, report.AlphaAudit)
+	}
+}
+
+// RenderLaunchpadSectionB1 renders Part B1 with compact legend footer.
+func RenderLaunchpadSectionB1(w io.Writer, report *LaunchpadRunwayReport, sec5DeclinerMap map[string]bool, isAudit ...bool) map[string]string {
+	stateMap := make(map[string]string)
+	if report == nil {
+		return stateMap
+	}
+	fmt.Fprintf(w, "\n--- B1. PRE-BREAKOUT LAUNCHPAD: ACTIVE RUNWAY & ACCUMULATION VELOCITY (Horizon: T+0 Execution) ---\n")
+	fmt.Fprintf(w, "Macro Regime Multiplier: %.4f | Current Hurdle: %.2f pts | Quarantine Sentry: %d quarantined (%d >= 30.0pt suppressed)\n",
+		report.MacroMultiplier, report.CurrentHurdle, report.QuarantinedCount, report.HighQuarantinedCount)
+
+	if vc := report.ValuationCushion; vc != nil {
+		medUpStr := "0.0%"
+		if vc.MedianUpside != nil {
+			medUpStr = fmt.Sprintf("%+.1f%%", *vc.MedianUpside)
+		}
+		univStr := "n/a"
+		if vc.UniverseMedianUpside != nil {
+			univStr = fmt.Sprintf("%+.1f%%", *vc.UniverseMedianUpside)
+		}
+		fmt.Fprintf(w, "Stage-1 Valuation Cushion: %d Undervalued, %d Fairly Valued, %d Overvalued | Cohort Median: %s vs Universe: %s\n\n",
+			vc.UndervaluedCount, vc.FairlyValuedCount, vc.OvervaluedCount, medUpStr, univStr)
+	} else {
+		fmt.Fprintln(w)
+	}
+
+	fmt.Fprintf(w, "  %-15s | %-12s | %5s | %-24s | %5s | %-7s | %-7s | %5s | %5s | %-8s | %-15s | %-32s | %-24s\n",
+		"Ticker", "Sector", "Eff", "Hurdle Gap / Dual Gate", "VCP", "Deliv", "Comp", "1D Δ", "3D Δ", "Ignition", "Launchpad", "Velocity Pattern", "Diagnostic Footprint")
+	fmt.Fprintf(w, "  %-15s | %-12s | %5s | %-24s | %5s | %-7s | %-7s | %5s | %5s | %-8s | %-15s | %-32s | %-24s\n",
+		"", "", "Score", "Status (37.97pt Hurdle)", "Ratio", "Delta", "RS", "(pt)", "(pt)", "Streak", "State", "(Trajectory + Pillar)", "")
+	fmt.Fprintln(w, "  --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------")
+
+	for _, c := range report.Candidates {
+		stateMap[c.Ticker] = c.State
+		delta1DStr := "    -"
+		if c.Delta1D != nil {
+			delta1DStr = fmt.Sprintf("%+5.1f", *c.Delta1D)
+		}
+		delta3DStr := "    -"
+		if c.Delta3D != nil {
+			delta3DStr = fmt.Sprintf("%+5.1f", *c.Delta3D)
+		}
+
+		gapStr := fmt.Sprintf("%+6.1fpt (DEFICIT)", c.HurdleGap)
+		if c.HurdleGap >= 0 {
+			if c.EffectiveScore >= 30.0 {
+				gapStr = "QUALIFIED"
+			} else {
+				gapStr = "SPOT-CLEAR / EFF-DEFICIT"
+			}
+		} else if c.State == "QUARANTINE" {
+			gapStr = "QUARANTINE"
+		}
+
+		displayTicker := c.Ticker
+		isDecliner := false
+		if sec5DeclinerMap != nil {
+			isDecliner = sec5DeclinerMap[c.Ticker]
+		}
+		if isDecliner || c.VelocityPattern == "FADE-SHARP" {
+			displayTicker += " ⚠"
+		}
+
+		ignStr := "   -"
+		if c.State == StateLaunchpadArmed {
+			if c.IsFirstTrigger || c.IgnitionStreak == 1 {
+				ignStr = " 1d ⚡"
+			} else if c.IgnitionStreak == 2 {
+				ignStr = " 2d  "
+			} else if c.IgnitionStreak >= 3 {
+				ignStr = " 3d+ "
+			}
+		}
+
+		coloredState := ColorizeLaunchpadState(c.State, 15)
+		patternFull := c.VelocityPattern
+		if c.TrajectoryTag != "" {
+			patternFull += " " + c.TrajectoryTag
+		}
+		if c.PillarTag != "" {
+			patternFull += " " + c.PillarTag
+		}
+		coloredPattern := PadVisible(patternFull, 32)
+
+		fmt.Fprintf(w, "  %s | %-12s | %5.1f | %-24s | %5.2f | %+6.1f%% | %+6.1f%% | %5s | %5s | %s | %s | %s | %-24s\n",
+			PadVisible(displayTicker, 15), formatLaunchpadSector(c.Sector), c.EffectiveScore, gapStr, c.VCPRatio, c.DeliveryDelta*100.0, c.CompositeRS*100.0,
+			delta1DStr, delta3DStr, PadVisible(ignStr, 8), coloredState, coloredPattern, c.DiagnosticFootprint)
+	}
+
+	// PEAD graduates lines
+	if len(report.PEADGraduations) > 0 {
+		fmt.Fprintln(w)
+	}
+	var notQualifiedGrads []string
+	for _, pg := range report.PEADGraduations {
+		if pg.InStage1Pool {
+			if pg.DaysSinceGrad == 0 {
+				fmt.Fprintf(w, "  ↑ PEAD Graduations entering Stage-1 today: %s (entry %s, gap %+.1f%%, %dd digestion → graduated score %.1f)\n",
+					pg.Ticker, pg.EntryDate, pg.GapPct, pg.DaysElapsed, pg.GraduatedScore)
+			} else {
+				entryShort := pg.EntryDate
+				if len(entryShort) >= 10 {
+					entryShort = entryShort[5:10]
+				}
+				gradShort := pg.GraduatedDate
+				if len(gradShort) >= 10 {
+					gradShort = gradShort[5:10]
+				}
+				fmt.Fprintf(w, "  ↑ Recent PEAD Graduate in Stage-1 runway (T+%dd): %s (entry %s, gap %+.1f%%, graduated %s)\n",
+					pg.DaysSinceGrad, pg.Ticker, entryShort, pg.GapPct, gradShort)
+			}
+		} else {
+			entryShort := pg.EntryDate
+			if len(entryShort) >= 10 {
+				entryShort = entryShort[5:10]
+			}
+			notQualifiedGrads = append(notQualifiedGrads, fmt.Sprintf("%s (%s, gap %+.1f%%)", pg.Ticker, entryShort, pg.GapPct))
+		}
+	}
+	if len(notQualifiedGrads) > 0 {
+		fmt.Fprintf(w, "  ↑ PEAD Graduated (not yet Stage-1 qualified): %s\n", strings.Join(notQualifiedGrads, " | "))
+	}
+
+	if len(isAudit) > 0 && isAudit[0] {
+		fmt.Fprintln(w, "  Launchpad Classification Taxonomy & State Rules:")
+		fmt.Fprintln(w, "  • LAUNCHPAD-ARMED : VCP <= 0.60/0.65 & Deliv Δ >= +6.0% (+8% Def, +10% L2) & Pre-Vol <= 0.85 & (1D Δ >= 3.0pt OR 2-day rising score)")
+		fmt.Fprintln(w, "  • COIL-COMPRESS   : VCP <= 0.45 & |1D Δ| <= 2.5pt (extreme volatility compression)")
+		fmt.Fprintln(w, "  • STEALTH-HIGH    : Deliv Δ >= +8.0% & VCP <= 0.85 & Score CV <= 0.08 (quiet institutional accumulation)")
+		fmt.Fprintln(w, "  • STEALTH-LOW     : Deliv Δ >= +8.0% & VCP <= 0.85 & Score CV > 0.08 (higher variance accumulation)")
+		fmt.Fprintln(w, "  • BASE-STRONG     : Comp RS >= +30.0% & VCP <= 0.85 (established momentum with tight base)")
+		fmt.Fprintln(w, "  • MOM-LOOSE       : Comp RS >= +30.0% & VCP > 0.85 (high RS but base expanding/loose)")
+		fmt.Fprintln(w, "  • VELOCITY-POP    : 1D Δ >= 4.0pt & (VCP > 0.85 OR Deliv Δ < +2.0%) (score pop without base tightness)")
+		fmt.Fprintln(w, "  • BASE-ACCUM      : VCP <= 0.85 (developing structure)")
+		fmt.Fprintln(w, "  • QUARANTINE      : Score drop <= -4.0pt in 1D or <= -8.0pt in 3D (suppressed from selection)")
+		fmt.Fprintln(w, "  • UNFORMED        : VCP > 0.85 without momentum")
+	} else {
+		// Compact Taxonomy Footer
+		fmt.Fprintln(w, "  * State Taxonomy: ARMED (VCP<=0.60/0.65, Deliv>=+6%, PreVol<=0.85, rising) | COIL-COMPRESS (VCP<=0.45) | STEALTH (Deliv>=+8%, VCP<=0.85) |")
+		fmt.Fprintln(w, "    BASE-STRONG (RS>=+30%, VCP<=0.85) | MOM-LOOSE (RS>=+30%, VCP>0.85) | BASE-ACCUM (VCP<=0.85) | QUARANTINE (1D<=-4pt or 3D<=-8pt).")
+	}
+
+	return stateMap
+}
+
+// RenderArmedHistorySectionB3 renders Part B3.
+func RenderArmedHistorySectionB3(w io.Writer, candidates []ArmedHistoryCandidate, method string, rawCount int) {
+	if method == "" {
+		method = "earlymb"
+	}
+	fmt.Fprintf(w, "\n--- B3. HISTORICAL LAUNCHPAD ARMED IGNITION TRACKER (Active Runners & Prior Triggers) ---\n")
+	fmt.Fprintf(w, "Curated high-conviction LAUNCHPAD-ARMED trigger events across point-in-time history:\n")
+	if len(candidates) == 0 {
+		fmt.Fprintf(w, "  No curated historical LAUNCHPAD-ARMED ignitions found.\n")
+		return
+	}
+	renderArmedCuratedTable(w, candidates, true, "  ", "--armed --raw", rawCount)
+}
+
+// RenderLaunchpadAlphaAuditD2 renders Part D2.
+func RenderLaunchpadAlphaAuditD2(w io.Writer, audit *LaunchpadAlphaAuditReport) {
+	if audit == nil || len(audit.Rows) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "\n--- D2. HISTORICAL LAUNCHPAD & TIER ALPHA AUDIT (T+5 / T+10 / T+21 Event Study) ---\n")
+	fmt.Fprintf(w, "  %-16s | %7s | %9s | %9s | %9s | %9s | %9s | %21s | %22s\n",
+		"Launchpad Tier", "Samples", "T+5 Med", "T+5 Win%", "T+10 Med", "T+10 Win%", "T+21 Med", "10D MFE (Max Runup)", "10D MAE (Max Drawdown)")
+	fmt.Fprintln(w, "  ---------------------------------------------------------------------------------------------------------------------------------------------------")
+
+	for _, r := range audit.Rows {
+		tierLabel := r.Tier
+		if r.Tier == "ARMED (1d)" {
+			tierLabel = "ARMED (1d) ⚡"
+		}
+		coloredTier := ColorizeLaunchpadState(tierLabel, 16)
+
+		ret5Str := formatAuditPercent(r.MedRet5D, 9)
+		win5Str := formatAuditWinRate(r.WinRate5D, 9)
+		ret10Str := formatAuditPercent(r.MedRet10D, 9)
+		win10Str := formatAuditWinRate(r.WinRate10D, 9)
+		ret21Str := formatAuditPercent(r.MedRet21D, 9)
+		mfe10Str := formatAuditPercent(r.MedMFE10D, 21)
+		mae10Str := formatAuditPercent(r.MedMAE10D, 22)
+
+		fmt.Fprintf(w, "  %s | %7d | %s | %s | %s | %s | %s | %s | %s\n",
+			coloredTier, r.TotalSamples, ret5Str, win5Str, ret10Str, win10Str, ret21Str, mfe10Str, mae10Str)
 	}
 }
 
@@ -911,7 +1177,11 @@ ORDER BY as_of_date DESC, raw_score DESC;
 		return result, rows.Err()
 	}
 
-	// Refined, high-conviction two-lane query with 10D MFE/MAE excursions and macro radar states
+	// Refined, high-conviction two-lane query with pre-ignition volume dry-up, 10D MFE/MAE excursions, and macro radar states
+	armedPred := SQLArmedPredicate(
+		"s0.vcp_ratio", "s0.delivery_delta", "s0.composite_rs", "s0.sector", "piv.vol_ratio_t1",
+		"(s1.passed_stage1 AND s0.raw_score - s1.raw_score >= 3.0) OR (s1.passed_stage1 AND s2.passed_stage1 AND s0.raw_score > s1.raw_score + 0.5 AND s1.raw_score > s2.raw_score + 0.5)",
+	)
 	refinedQuery := fmt.Sprintf(`
 WITH ranked_runs AS (
     SELECT DISTINCT as_of_date
@@ -926,6 +1196,7 @@ run_lags AS (
            LAG(as_of_date, 3) OVER (ORDER BY as_of_date) AS d_t3
     FROM ranked_runs
 ),
+%s,
 classified_history AS (
     SELECT 
         s0.as_of_date,
@@ -945,24 +1216,8 @@ classified_history AS (
                   OR (s0.raw_score - s3.raw_score <= -8.0 AND NOT (s0.raw_score - s1.raw_score >= 3.0 AND s0.vcp_ratio <= 0.75 AND s0.delivery_delta > 0)))
                   OR s0.delivery_delta <= -0.08)
                 THEN 'QUARANTINE'
-            -- Refined Two-Lane Quality Gate
-            WHEN (
-                -- Lane 1: Standard Coils (VCP <= 0.60 and RS >= 20 pct)
-                (s0.vcp_ratio <= 0.60 AND (
-                    ((LOWER(COALESCE(s0.sector, '')) LIKE '%%%%health%%%%' OR LOWER(COALESCE(s0.sector, '')) LIKE '%%%%pharma%%%%' OR LOWER(COALESCE(s0.sector, '')) LIKE '%%%%defensive%%%%')
-                     AND s0.delivery_delta >= 0.08 AND s0.composite_rs >= 0.20)
-                    OR
-                    (NOT (LOWER(COALESCE(s0.sector, '')) LIKE '%%%%health%%%%' OR LOWER(COALESCE(s0.sector, '')) LIKE '%%%%pharma%%%%' OR LOWER(COALESCE(s0.sector, '')) LIKE '%%%%defensive%%%%')
-                     AND s0.delivery_delta >= 0.06 AND s0.composite_rs >= 0.20)
-                ))
-                OR
-                -- Lane 2: Heavy Institutional Delivery Compensatory (Deliv >= 10 pct, VCP <= 0.65, RS >= 12 pct)
-                (s0.delivery_delta >= 0.10 AND s0.vcp_ratio <= 0.65 AND s0.composite_rs >= 0.12)
-            ) AND (
-                -- Ghost velocity guard: requires verified s1_passed for 1D delta, or verified multi-day rising score
-                (s1.passed_stage1 AND s0.raw_score - s1.raw_score >= 3.0)
-                OR (s1.passed_stage1 AND s2.passed_stage1 AND s0.raw_score > s1.raw_score + 0.5 AND s1.raw_score > s2.raw_score + 0.5)
-            ) THEN 
+            -- Refined Two-Lane Quality Gate + Pre-Ignition Volume Dry-Up
+            WHEN %s THEN 
                 CASE 
                     WHEN r0.regime_multiplier >= 0.50 THEN 'ARMED-ACTIVE'
                     ELSE 'ARMED-GUARDED'
@@ -985,6 +1240,7 @@ classified_history AS (
     FROM pit_candidate_scores s0
     JOIN run_lags rl ON s0.as_of_date = rl.as_of_date
     JOIN pit_runs r0 ON s0.as_of_date = r0.as_of_date AND s0.index_name = r0.index_name AND s0.method = r0.method
+    LEFT JOIN pre_ignition_vol piv ON s0.ticker = piv.ticker AND s0.as_of_date = piv.as_of_date
     LEFT JOIN pit_candidate_scores s1 ON s0.ticker = s1.ticker AND s1.as_of_date = rl.d_t1 AND s1.index_name = s0.index_name AND s1.method = s0.method
     LEFT JOIN pit_candidate_scores s2 ON s0.ticker = s2.ticker AND s2.as_of_date = rl.d_t2 AND s2.index_name = s0.index_name AND s2.method = s0.method
     LEFT JOIN pit_candidate_scores s3 ON s0.ticker = s3.ticker AND s3.as_of_date = rl.d_t3 AND s3.index_name = s0.index_name AND s3.method = s0.method
@@ -1046,7 +1302,7 @@ SELECT
     return_10d
 FROM forward_horizons
 ORDER BY as_of_date DESC, raw_score DESC;
-`, filterClause)
+`, SQLPreIgnitionVolDryUpCTE(), armedPred, filterClause)
 
 	rows, err := p.db.QueryContext(ctx, refinedQuery, indexName, method, indexName, method)
 	if err != nil {
@@ -1108,6 +1364,56 @@ ORDER BY as_of_date DESC, raw_score DESC;
 		result = append(result, c)
 	}
 	return result, rows.Err()
+}
+
+// PrintArmedHistory queries historical LAUNCHPAD-ARMED ignitions and renders the standalone --armed view.
+func (p *DB) PrintArmedHistory(ctx context.Context, indexName, method string, uniqueOnly, rawMode bool, w io.Writer) error {
+	candidates, err := p.GetArmedHistory(ctx, indexName, method, uniqueOnly, rawMode)
+	if err != nil {
+		return err
+	}
+	if rawMode || len(candidates) == 0 || !uniqueOnly {
+		RenderArmedHistoryTable(w, candidates, uniqueOnly, rawMode)
+		return nil
+	}
+	rawCount := 0
+	if rawCandidates, rErr := p.GetArmedHistory(ctx, indexName, method, true, true); rErr == nil {
+		rawCount = len(rawCandidates)
+	}
+	fmt.Fprintf(w, "\nExecuting the query across your current database yields the following historical ignitions (Unique Stocks):\n\n")
+	renderArmedCuratedTable(w, candidates, uniqueOnly, "", "--raw", rawCount)
+	return nil
+}
+
+// PrintArmedHistorySection queries curated unique LAUNCHPAD-ARMED ignitions and renders Section 7C.
+func (p *DB) PrintArmedHistorySection(ctx context.Context, indexName, method string, w io.Writer) ([]ArmedHistoryCandidate, error) {
+	candidates, err := p.GetArmedHistory(ctx, indexName, method, true, false)
+	if err != nil {
+		return nil, err
+	}
+	rawCount := 0
+	if rawCandidates, rErr := p.GetArmedHistory(ctx, indexName, method, true, true); rErr == nil {
+		rawCount = len(rawCandidates)
+	}
+	RenderArmedHistorySection(w, candidates, method, rawCount)
+	return candidates, nil
+}
+
+// RenderArmedHistorySection formats Section 7C (Historical Launchpad Armed Ignition Audit) for the main PIT report.
+func RenderArmedHistorySection(w io.Writer, candidates []ArmedHistoryCandidate, method string, rawCount int) {
+	if method == "" {
+		method = "earlymb"
+	}
+	fmt.Fprintf(w, "\n--- 7C. HISTORICAL LAUNCHPAD ARMED IGNITION AUDIT (Strategy: %s | --armed) ---\n", method)
+	fmt.Fprintf(w, "Curated high-conviction LAUNCHPAD-ARMED trigger events across point-in-time history:\n\n")
+	if len(candidates) == 0 {
+		fmt.Fprintf(w, "  No curated historical LAUNCHPAD-ARMED ignitions found.\n")
+		if rawCount > 0 {
+			fmt.Fprintf(w, "  (Pass '--armed --raw' to view all %d uncurated historical triggers without quality/ghost filters)\n", rawCount)
+		}
+		return
+	}
+	renderArmedCuratedTable(w, candidates, true, "  ", "--armed --raw", rawCount)
 }
 
 // RenderArmedHistoryTable formats the historical LAUNCHPAD-ARMED ignitions into a clean terminal table.
@@ -1183,11 +1489,20 @@ func RenderArmedHistoryTable(w io.Writer, candidates []ArmedHistoryCandidate, un
 		return
 	}
 
+	renderArmedCuratedTable(w, candidates, uniqueOnly, "", "--raw", 0)
+}
+
+func renderArmedCuratedTable(w io.Writer, candidates []ArmedHistoryCandidate, uniqueOnly bool, indent, rawFlagHint string, rawCount int) {
+	dateColName := "Date"
+	if uniqueOnly {
+		dateColName = "First Date"
+	}
+
 	// Refined, Modernized Table Layout
 	header := fmt.Sprintf("%-10s  %-14s  %-18s  %8s  %5s  %4s  %7s  %7s  %6s  %10s  %10s  %9s  %18s  %-22s",
 		dateColName, "Ticker", "Radar State", "Regime R", "Score", "VCP", "Deliv Δ", "RS %", "1D Δ", "Armed Px", "10D MFE", "T+10 Ret", "Latest Px (Net%)", "Trade Lifecycle")
-	fmt.Fprintln(w, header)
-	fmt.Fprintln(w, strings.Repeat("-", VisibleWidth(header)))
+	fmt.Fprintln(w, indent+header)
+	fmt.Fprintln(w, indent+strings.Repeat("-", VisibleWidth(header)))
 
 	var targetHitCount, runnerActiveCount int
 	var totalMFE float64
@@ -1278,8 +1593,12 @@ func RenderArmedHistoryTable(w io.Writer, candidates []ArmedHistoryCandidate, un
 		}
 		badgePadded := PadRightVisible(badge, 22)
 
-		fmt.Fprintf(w, "%-10s  %-14s  %s  %s  %5.1f  %4.2f  %7s  %7s  %6s  %10s  %s  %s  %s  %s\n",
-			c.Date[:10], c.Ticker, radarPadded, regPadded, c.RawScore, c.VCPRatio, delivStr, rsStr, d1Str,
+		dateStr := c.Date
+		if len(dateStr) > 10 {
+			dateStr = dateStr[:10]
+		}
+		fmt.Fprintf(w, "%s%-10s  %-14s  %s  %s  %5.1f  %4.2f  %7s  %7s  %6s  %10s  %s  %s  %s  %s\n",
+			indent, dateStr, c.Ticker, radarPadded, regPadded, c.RawScore, c.VCPRatio, delivStr, rsStr, d1Str,
 			armedPriceStr, mfePadded, ret10Padded, latPadded, badgePadded)
 	}
 
@@ -1289,9 +1608,18 @@ func RenderArmedHistoryTable(w io.Writer, candidates []ArmedHistoryCandidate, un
 	}
 
 	if uniqueOnly {
-		fmt.Fprintf(w, "\n  Total: %d unique high-conviction ignitions | Avg 10D MFE: %s | Target Hits: %d | Active Runners: %d\n",
-			len(candidates), avgMFEStr, targetHitCount, runnerActiveCount)
-		fmt.Fprintf(w, "  (Pass --raw to view all %s uncurated historical triggers without quality/ghost filters)\n\n", "15")
+		if rawFlagHint == "" {
+			fmt.Fprintf(w, "  Total: %d unique high-conviction ignitions | Avg 10D MFE: %s | Target Hits: %d | Active Runners: %d\n",
+				len(candidates), avgMFEStr, targetHitCount, runnerActiveCount)
+		} else {
+			fmt.Fprintf(w, "\n  Total: %d unique high-conviction ignitions | Avg 10D MFE: %s | Target Hits: %d | Active Runners: %d\n",
+				len(candidates), avgMFEStr, targetHitCount, runnerActiveCount)
+			if rawCount > 0 {
+				fmt.Fprintf(w, "  (Pass %s to view all %d uncurated historical triggers without quality/ghost filters)\n\n", rawFlagHint, rawCount)
+			} else {
+				fmt.Fprintf(w, "  (Pass %s to view uncurated historical triggers without quality/ghost filters)\n\n", rawFlagHint)
+			}
+		}
 	} else {
 		fmt.Fprintf(w, "\n  Total: %d high-conviction ignition occurrences recorded.\n\n", len(candidates))
 	}

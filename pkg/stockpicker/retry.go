@@ -70,8 +70,12 @@ func RetryFailedSnapshotCandidates(ctx context.Context, indexName, method, asOfD
 	fmt.Printf("\n=== RETRYING DATA RETRIEVAL FOR %d FAILED TICKERS (%s, As-Of: %s) ===\n",
 		len(failedTickers), snap.IndexName, snap.AsOfDate)
 
-	// 2. Fetch prices with retry and backoff
-	fullHistory, activeKeys, stillFailed := FetchHistoricalPrices(ctx, failedTickers)
+	// 2. Fetch prices with retry and backoff, sliced strictly at snap.AsOfDate
+	fetchRange := effectiveHistoryRange("1y", snap.AsOfDate, time.Now())
+	fullHistory, activeKeys, stillFailed := fetchHistoricalPricesWithFetcherRange(ctx, nil, failedTickers, fetchRange)
+	if snap.AsOfDate != "" {
+		activeKeys, stillFailed = sliceHistoryMapAsOf(fullHistory, activeKeys, stillFailed, snap.AsOfDate, nil)
+	}
 
 	// 3. Fetch fundamentals for recovered active tickers
 	fundamentals := make(map[string]yfinance.Fundamentals)
@@ -106,12 +110,17 @@ func RetryFailedSnapshotCandidates(ctx context.Context, indexName, method, asOfD
 		survivorSet[s] = true
 	}
 
-	// 5. Fetch Benchmark prices for scoring
+	// 5. Fetch Benchmark prices for scoring, sliced strictly at snap.AsOfDate
 	benchSym := GetBenchmarkSymbolForIndex(snap.IndexName, activeKeys)
-	benchHist, _ := yfinance.FetchHistoricalDataWithTimestamps(ctx, benchSym, "1y")
+	benchHist, _ := yfinance.FetchHistoricalDataWithTimestamps(ctx, benchSym, fetchRange)
+	if snap.AsOfDate != "" && benchHist != nil {
+		benchHist = benchHist.SliceAsOfDate(snap.AsOfDate, nil)
+	}
 	var benchCloses []float64
+	var benchTS []int64
 	if benchHist != nil {
 		benchCloses = benchHist.Closes
+		benchTS = benchHist.Timestamps
 	}
 
 	// 6. Update candidate details
@@ -137,7 +146,7 @@ func RetryFailedSnapshotCandidates(ctx context.Context, indexName, method, asOfD
 				hist := fullHistory[t]
 				f := fundamentals[t]
 
-				compRS, _, _, _ := yfinance.CalculateCompositeRS(hist.Closes, benchCloses, t)
+				compRS, _, _, _ := yfinance.CalculateCompositeRSAligned(hist.Closes, hist.Timestamps, benchCloses, benchTS, t)
 				vcpRatio, _ := yfinance.CalculateVCPTightness(hist.Closes, hist.Opens)
 				rvolZ := yfinance.CalculateWinsorizedRVOLZScore(hist.Volumes, 5, 50, 4.0)
 				ppScore, _ := yfinance.CalculateDecayedPocketPivot(hist.Closes, hist.Opens, hist.Volumes, 10, 0.25)
@@ -218,6 +227,7 @@ func RetryFailedSnapshotCandidates(ctx context.Context, indexName, method, asOfD
 					DataFetchFailed:            false,
 					Pillar4InsufficientHistory: (dErr != nil),
 					RawScore:                   rawScore,
+					SmoothedScore:              rawScore,
 					EffectiveScore:             effScore,
 					CompositeRS:                compRS,
 					VCPRatio:                   vcpRatio,

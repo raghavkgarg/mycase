@@ -682,6 +682,33 @@ func CalculateEarningsBeatRate(f *Fundamentals) (beats int, total int, ok bool) 
 	return beats, total, true
 }
 
+// warnCompositeRSExtreme emits a deduplicated warning when |CompositeRS| exceeds 100%.
+func warnCompositeRSExtreme(compositeRS, rs1m, rs3m, rs12m float64, tickerOpt ...string) {
+	if math.Abs(compositeRS) <= 1.0 {
+		return
+	}
+	tickerLabel := ""
+	if len(tickerOpt) > 0 && tickerOpt[0] != "" {
+		tickerLabel = fmt.Sprintf(" [%s]", tickerOpt[0])
+	}
+
+	dedupKey := fmt.Sprintf("%s_%.1f", tickerLabel, compositeRS)
+	sanityNoticeMu.Lock()
+	alreadyReported := sanityNoticeSet[dedupKey]
+	if !alreadyReported {
+		sanityNoticeSet[dedupKey] = true
+	}
+	sanityNoticeMu.Unlock()
+
+	if !alreadyReported {
+		slog.Warn("metrics.composite_rs_extreme",
+			"ticker", strings.TrimSpace(tickerLabel),
+			"composite_rs_pct", compositeRS*100.0,
+			"rs_1m_pct", rs1m*100.0, "rs_3m_pct", rs3m*100.0, "rs_12m_pct", rs12m*100.0,
+			"note", "verify for unadjusted corporate actions / splits")
+	}
+}
+
 // CalculateCompositeRS calculates multi-timeframe relative strength (1M, 3M, 12M) vs benchmark.
 func CalculateCompositeRS(stockCloses, benchCloses []float64, tickerOpt ...string) (compositeRS, rs1m, rs3m, rs12m float64) {
 	nStock := len(stockCloses)
@@ -706,48 +733,110 @@ func CalculateCompositeRS(stockCloses, benchCloses []float64, tickerOpt ...strin
 		return (endVal - startVal) / startVal
 	}
 
-	stock1m := calcReturn(stockCloses, 21)
-	stock3m := calcReturn(stockCloses, 63)
-	stock12m := calcReturn(stockCloses, 252)
-
-	bench1m, bench3m, bench12m := 0.0, 0.0, 0.0
-	if nBench >= 2 {
-		bench1m = calcReturn(benchCloses, 21)
-		bench3m = calcReturn(benchCloses, 63)
-		bench12m = calcReturn(benchCloses, 252)
+	// Keep stock and benchmark lookback windows matched when stock history is shorter (e.g. IPO < 252 bars).
+	calcHorizonRS := func(days int) float64 {
+		stockRet := calcReturn(stockCloses, days)
+		if nBench < 2 {
+			return stockRet
+		}
+		benchDays := days
+		if benchDays >= nStock {
+			benchDays = nStock - 1
+		}
+		return stockRet - calcReturn(benchCloses, benchDays)
 	}
 
-	rs1m = stock1m - bench1m
-	rs3m = stock3m - bench3m
-	rs12m = stock12m - bench12m
+	rs1m = calcHorizonRS(21)
+	rs3m = calcHorizonRS(63)
+	rs12m = calcHorizonRS(252)
 
 	// Weighted composite: 40% 1-Month, 30% 3-Month, 30% 12-Month
 	compositeRS = (0.40 * rs1m) + (0.30 * rs3m) + (0.30 * rs12m)
+	warnCompositeRSExtreme(compositeRS, rs1m, rs3m, rs12m, tickerOpt...)
+	return compositeRS, rs1m, rs3m, rs12m
+}
 
-	// Sanity Bound Guardrail: Flag extreme outlier readings (|CompositeRS| > 1.0 or 100%)
-	if math.Abs(compositeRS) > 1.0 {
-		tickerLabel := ""
-		if len(tickerOpt) > 0 && tickerOpt[0] != "" {
-			tickerLabel = fmt.Sprintf(" [%s]", tickerOpt[0])
-		}
-
-		dedupKey := fmt.Sprintf("%s_%.1f", tickerLabel, compositeRS)
-		sanityNoticeMu.Lock()
-		alreadyReported := sanityNoticeSet[dedupKey]
-		if !alreadyReported {
-			sanityNoticeSet[dedupKey] = true
-		}
-		sanityNoticeMu.Unlock()
-
-		if !alreadyReported {
-			slog.Warn("metrics.composite_rs_extreme",
-				"ticker", strings.TrimSpace(tickerLabel),
-				"composite_rs_pct", compositeRS*100.0,
-				"rs_1m_pct", rs1m*100.0, "rs_3m_pct", rs3m*100.0, "rs_12m_pct", rs12m*100.0,
-				"note", "verify for unadjusted corporate actions / splits")
-		}
+// CalculateCompositeRSAligned calculates multi-timeframe relative strength (1M, 3M, 12M) vs benchmark
+// with timestamp-aligned start and end calendar dates so missing bars, holidays, or partial listings
+// (< 252 sessions) compare stock and benchmark over matching windows.
+// Falls back cleanly to CalculateCompositeRS when timestamps or benchmark series are unavailable.
+func CalculateCompositeRSAligned(
+	stockCloses []float64, stockTS []int64,
+	benchCloses []float64, benchTS []int64,
+	tickerOpt ...string,
+) (compositeRS, rs1m, rs3m, rs12m float64) {
+	nStock := len(stockCloses)
+	nBench := len(benchCloses)
+	if nStock < 2 {
+		return 0, 0, 0, 0
+	}
+	if nBench < 2 || len(stockTS) != nStock || len(benchTS) != nBench ||
+		stockTS[nStock-1] <= 0 || benchTS[nBench-1] <= 0 {
+		return CalculateCompositeRS(stockCloses, benchCloses, tickerOpt...)
 	}
 
+	sEnd := nStock - 1
+	sEndDay := stockTS[sEnd] / 86400
+	sEndPx := stockCloses[sEnd]
+	if sEndPx <= 0 {
+		return 0, 0, 0, 0
+	}
+
+	// Align benchmark end bar to stock's latest bar date (handles halted/stale tickers or ahead benchmarks).
+	bEnd := -1
+	for i := nBench - 1; i >= 0; i-- {
+		if benchTS[i]/86400 <= sEndDay {
+			bEnd = i
+			break
+		}
+	}
+	if bEnd < 1 || benchCloses[bEnd] <= 0 {
+		return CalculateCompositeRS(stockCloses, benchCloses, tickerOpt...)
+	}
+	bEndPx := benchCloses[bEnd]
+
+	calcAlignedHorizon := func(days int) float64 {
+		bTargetIdx := bEnd - days
+		if bTargetIdx < 0 {
+			bTargetIdx = 0
+		}
+		targetDay := benchTS[bTargetIdx] / 86400
+
+		// Locate latest stock bar on or before targetDay; fall back to earliest bar (si=0) for recent listings.
+		si := 0
+		for i := sEnd - 1; i >= 0; i-- {
+			if stockTS[i]/86400 <= targetDay {
+				si = i
+				break
+			}
+		}
+		if si >= sEnd || stockCloses[si] <= 0 {
+			return 0.0
+		}
+		stockRet := (sEndPx - stockCloses[si]) / stockCloses[si]
+
+		// Match benchmark start bar to the exact same start calendar date as stockCloses[si].
+		sStartDay := stockTS[si] / 86400
+		bi := 0
+		for i := bEnd - 1; i >= 0; i-- {
+			if benchTS[i]/86400 <= sStartDay {
+				bi = i
+				break
+			}
+		}
+		if bi >= bEnd || benchCloses[bi] <= 0 {
+			return stockRet
+		}
+		benchRet := (bEndPx - benchCloses[bi]) / benchCloses[bi]
+		return stockRet - benchRet
+	}
+
+	rs1m = calcAlignedHorizon(21)
+	rs3m = calcAlignedHorizon(63)
+	rs12m = calcAlignedHorizon(252)
+
+	compositeRS = (0.40 * rs1m) + (0.30 * rs3m) + (0.30 * rs12m)
+	warnCompositeRSExtreme(compositeRS, rs1m, rs3m, rs12m, tickerOpt...)
 	return compositeRS, rs1m, rs3m, rs12m
 }
 
@@ -773,7 +862,13 @@ func CalculateVCPTightness(closes, opens []float64) (vcpRatio float64, isTight b
 		}
 
 		tr := math.Max(math.Abs(c-o), math.Max(math.Abs(c-prevC), math.Abs(o-prevC)))
-		return tr / c
+		normTR := tr / c
+		// Cap single-day normalized TR at 20% so corporate-action or holiday price spikes
+		// do not inflate ATR60 and fabricate phantom tight VCP scores.
+		if normTR > 0.20 {
+			normTR = 0.20
+		}
+		return normTR
 	}
 
 	// 10-day short-term ATR

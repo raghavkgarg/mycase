@@ -266,8 +266,12 @@ func RunEarlyMBCalibration(
 
 		// Slice benchmark data up to evalTS
 		var benchClosesUpTo []float64
+		var benchTSUpTo []int64
 		for k := 0; k <= bIdx; k++ {
 			benchClosesUpTo = append(benchClosesUpTo, benchData.Closes[k])
+			if k < len(benchData.Timestamps) {
+				benchTSUpTo = append(benchTSUpTo, benchData.Timestamps[k])
+			}
 		}
 		rRegime := yfinance.CalculateSmoothedBenchmarkRegime(benchClosesUpTo, 50, 0.20)
 
@@ -317,6 +321,10 @@ func RunEarlyMBCalibration(
 
 			// Slice historical prices strictly up to stockIdx
 			closesSlice := pd.Closes[:stockIdx+1]
+			var tsSlice []int64
+			if len(pd.Timestamps) >= stockIdx+1 {
+				tsSlice = pd.Timestamps[:stockIdx+1]
+			}
 			opensSlice := pd.Opens[:stockIdx+1]
 			volsSlice := pd.Volumes[:stockIdx+1]
 
@@ -347,7 +355,7 @@ func RunEarlyMBCalibration(
 			}
 
 			// Compute Stage 2 Pillar Metrics
-			compRS, _, _, _ := yfinance.CalculateCompositeRS(closesSlice, benchClosesUpTo)
+			compRS, _, _, _ := yfinance.CalculateCompositeRSAligned(closesSlice, tsSlice, benchClosesUpTo, benchTSUpTo)
 			vcpRatio, _ := yfinance.CalculateVCPTightness(closesSlice, opensSlice)
 			rvolZ := yfinance.CalculateWinsorizedRVOLZScore(volsSlice, 5, 50, 4.0)
 			decayedPP, _ := yfinance.CalculateDecayedPocketPivot(closesSlice, opensSlice, volsSlice, 10, 0.25)

@@ -110,7 +110,7 @@ func (c *Cache) StorePrices(ctx context.Context, ticker, rangeKey string, record
 // isFreshToday reports whether a cache entry fetched at fetchedAt already
 // includes the most recent settled EOD for the ticker's market. US tickers
 // (US:/NYSE:/NASDAQ:) are judged against the NYSE clock (16:00 ET); everything
-// else against the NSE clock (21:00 IST). See pkg/marketcal.
+// else against the NSE clock (17:00 IST). See pkg/marketcal.
 func isFreshToday(ticker string, fetchedAt time.Time) bool {
 	return marketcal.ClockForTicker(ticker).IsFreshEOD(fetchedAt, time.Now())
 }

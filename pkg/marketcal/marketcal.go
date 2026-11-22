@@ -7,7 +7,7 @@
 // and "when will the next EOD file be available?". Both live markets are
 // supported:
 //
-//   - NSE  (India-Path) — Asia/Kolkata, 21:00 IST cutoff.
+//   - NSE  (India-Path) — Asia/Kolkata, 17:00 IST cutoff.
 //   - NYSE (US-Path)     — America/New_York, 16:00 ET regular close.
 //
 // Design notes:
@@ -95,9 +95,9 @@ func mustLoad(name string, fallbackOffsetSec int) *time.Location {
 	return time.FixedZone(abbrev, fallbackOffsetSec)
 }
 
-// NSE is the India (NSE) settlement clock: Asia/Kolkata, 21:00 IST cutoff.
-// This preserves the exact behavior of the legacy marketdata IST helpers.
-var NSE = Clock{Loc: mustLoad("Asia/Kolkata", 5*3600+30*60), CutoffHour: 21}
+// NSE is the India (NSE) settlement clock: Asia/Kolkata, 17:00 IST cutoff.
+// Official NSE Price Bhavcopy (16:33 IST) and Delivery MTO (16:53 IST) are published by ~17:00 IST.
+var NSE = Clock{Loc: mustLoad("Asia/Kolkata", 5*3600+30*60), CutoffHour: 17}
 
 // NYSE is the US settlement clock: America/New_York, 16:00 ET regular close.
 var NYSE = Clock{Loc: mustLoad("America/New_York", -5*3600), CutoffHour: 16}

@@ -1031,13 +1031,68 @@ func ApplyHysteresisSelection(
 // as well as Sentry technical gate enforcement.
 type SmartHysteresisConfig struct {
 	Scores                    map[string]float64
+	RawScores                 map[string]float64 // Un-smoothed spot scores for dual-gate evaluation
+	AllowMissingRawScores     bool               // Explicit opt-in for legacy unit tests; production defaults to false (fail-closed)
+	RegimeMultiplier          float64            // Optional explicit regime multiplier override (e.g. for testing or external sentry)
 	Fundamentals              map[string]yfinance.Fundamentals
 	FullHistory               map[string]*yfinance.HistoricalData
 	MinScoreDelta             float64 // min score advantage for a top-N candidate to displace a buffer holding (default: 3.0)
 	RequireGrowthAcceleration bool    // if true, buffer grace is forfeited if sales growth decelerates (TTM < 3Y CAGR)
 	EnableSentryGate          bool    // if true, enforces Sentry Level-3 technical health gate (price >= 0.95*SMA200 and DD <= 20%)
 	AsOfDate                  string  // target market settlement date (YYYY-MM-DD)
+	AsOf                      time.Time // explicit settlement timestamp (e.g. 17:30 IST session close)
 	QuarantinedTickers        map[string]string // tickers quarantined due to momentum collapse, rapid fade, or distribution (ticker -> reason)
+	PreMultScores             map[string]float64            // Pre-multiplier raw scores (T0)
+	TradingCalendarDesc       []string                      // Descending trading calendar dates [T0, T-1, T-2, T-3, ...]
+	PreMultHistories          map[string]map[string]float64 // Ticker -> Date -> pre-multiplier score
+	BaseMultsT0               map[string]float64            // Base duration multipliers at T0
+	BaseMultsT1               map[string]float64            // Base duration multipliers at T-1
+}
+
+// DualGateResult holds the individual and composite verdicts of the dual-gate evaluation.
+type DualGateResult struct {
+	PassesEff     bool    `json:"passes_eff"`
+	PassesSpot    bool    `json:"passes_spot"`
+	PassesBoth    bool    `json:"passes_both"`
+	SpotHurdlePts float64 `json:"spot_hurdle_pts"`
+	SpotGapPts    float64 `json:"spot_gap_pts"`
+	DisqualReason string  `json:"disqual_reason,omitempty"`
+}
+
+// PassesDualGate evaluates whether a candidate satisfies both the smoothed effective gate
+// and the spot raw hurdle.
+func PassesDualGate(
+	rawScore float64,
+	smoothedScore float64,
+	rEff float64,
+	effGateCutoff float64,
+) DualGateResult {
+	var res DualGateResult
+
+	if rEff <= 0 {
+		res.DisqualReason = "REGIME-ZERO"
+		return res
+	}
+
+	hurdle := effGateCutoff / rEff
+	res.SpotHurdlePts = math.Round(hurdle*10000) / 10000
+
+	res.PassesEff = (smoothedScore*rEff >= effGateCutoff-1e-9)
+	res.PassesSpot = (rawScore >= hurdle-1e-9)
+	res.PassesBoth = res.PassesEff && res.PassesSpot
+	res.SpotGapPts = rawScore - hurdle
+
+	if !res.PassesBoth {
+		if !res.PassesEff && !res.PassesSpot {
+			res.DisqualReason = "DUAL-DEFICIT"
+		} else if !res.PassesEff {
+			res.DisqualReason = "EFF-DEFICIT"
+		} else {
+			res.DisqualReason = "SPOT-DEFICIT"
+		}
+	}
+
+	return res
 }
 
 func resolveSmartHysteresis(scores map[string]float64, fundamentals map[string]yfinance.Fundamentals, smartHysteresis []SmartHysteresisConfig) SmartHysteresisConfig {
@@ -1066,6 +1121,19 @@ func resolveSmartHysteresis(scores map[string]float64, fundamentals map[string]y
 		cfg.EnableSentryGate = custom.EnableSentryGate
 		if custom.QuarantinedTickers != nil {
 			cfg.QuarantinedTickers = custom.QuarantinedTickers
+		}
+		if custom.AsOfDate != "" {
+			cfg.AsOfDate = custom.AsOfDate
+		}
+		if !custom.AsOf.IsZero() {
+			cfg.AsOf = custom.AsOf
+		}
+		if custom.RawScores != nil {
+			cfg.RawScores = custom.RawScores
+		}
+		cfg.AllowMissingRawScores = custom.AllowMissingRawScores
+		if custom.RegimeMultiplier > 0 {
+			cfg.RegimeMultiplier = custom.RegimeMultiplier
 		}
 	}
 	return cfg
@@ -1097,6 +1165,15 @@ func ApplyHysteresisSelectionSmart(
 	bypassRank int,
 	smartCfg SmartHysteresisConfig,
 ) []string {
+	asOf := smartCfg.AsOf
+	if asOf.IsZero() && smartCfg.AsOfDate != "" {
+		if pt, err := marketdata.SessionCloseTime(smartCfg.AsOfDate); err == nil {
+			asOf = pt
+		} else if pt, err := time.Parse("2006-01-02", smartCfg.AsOfDate); err == nil {
+			asOf = pt
+		}
+	}
+
 	if len(sortedKeys) <= topN {
 		var filteredSelected []string
 		for rankIdx, ticker := range sortedKeys {
@@ -1109,7 +1186,7 @@ func ApplyHysteresisSelectionSmart(
 				if tracker != nil && tracker.RawRanks != nil && tracker.RawRanks[ticker] > 0 {
 					evalRank = tracker.RawRanks[ticker]
 				}
-				if onCd, cdReason := IsOnCooldown(ticker, recentExits, evalRank, bypassRank, time.Now(), cooldownDays); onCd {
+				if onCd, cdReason := IsOnCooldown(ticker, recentExits, evalRank, bypassRank, asOf, cooldownDays); onCd {
 					tracker.RecordCooldownDrop(ticker, cdReason)
 					continue
 				}
@@ -1230,7 +1307,7 @@ func ApplyHysteresisSelectionSmart(
 				if tracker != nil && tracker.RawRanks != nil && tracker.RawRanks[ticker] > 0 {
 					evalRank = tracker.RawRanks[ticker]
 				}
-				if onCd, cdReason := IsOnCooldown(ticker, recentExits, evalRank, bypassRank, time.Now(), cooldownDays); onCd {
+				if onCd, cdReason := IsOnCooldown(ticker, recentExits, evalRank, bypassRank, asOf, cooldownDays); onCd {
 					tracker.RecordCooldownDrop(ticker, cdReason)
 					continue
 				}
@@ -1272,7 +1349,7 @@ func ApplyHysteresisSelectionSmart(
 			if tracker != nil && tracker.RawRanks != nil && tracker.RawRanks[ticker] > 0 {
 				evalRank = tracker.RawRanks[ticker]
 			}
-			if onCd, cdReason := IsOnCooldown(ticker, recentExits, evalRank, bypassRank, time.Now(), cooldownDays); onCd {
+			if onCd, cdReason := IsOnCooldown(ticker, recentExits, evalRank, bypassRank, asOf, cooldownDays); onCd {
 				tracker.RecordCooldownDrop(ticker, cdReason)
 				continue
 			}
@@ -1405,11 +1482,27 @@ func ScoreEarlyMultibagger(
 	hardFilters *config.HardFilters,
 	asOfDate ...string,
 ) map[string]float64 {
+	scores, _, _, _ := ScoreEarlyMultibaggerWithDetails(ctx, activeKeys, fundamentals, fullHistory, hardFilters, asOfDate...)
+	return scores
+}
+
+// ScoreEarlyMultibaggerWithDetails computes a 100-point invariant reference-bounded scoring matrix alongside
+// pre-multiplier scores, base duration multipliers, and DSO multipliers.
+func ScoreEarlyMultibaggerWithDetails(
+	ctx context.Context,
+	activeKeys []string,
+	fundamentals map[string]yfinance.Fundamentals,
+	fullHistory map[string]*yfinance.HistoricalData,
+	hardFilters *config.HardFilters,
+	asOfDate ...string,
+) (scores, preMultScores, baseMults, dsoMults map[string]float64) {
 	slog.InfoContext(ctx, "score.earlymb_start", "candidates", len(activeKeys))
 
-	settledDate := marketdata.EODSettlementDate(time.Now())
+	var settledDate time.Time
 	if len(asOfDate) > 0 && asOfDate[0] != "" {
-		if pt, err := time.Parse("2006-01-02", asOfDate[0]); err == nil {
+		if pt, err := marketdata.SessionCloseTime(asOfDate[0]); err == nil {
+			settledDate = pt
+		} else if pt, err := time.Parse("2006-01-02", asOfDate[0]); err == nil {
 			settledDate = pt
 		}
 	}
@@ -1418,11 +1511,16 @@ func ScoreEarlyMultibagger(
 	benchSym := GetBenchmarkSymbolForIndex("", activeKeys)
 	benchHist, bErr := yfinance.FetchHistoricalDataWithTimestamps(ctx, benchSym, "1y")
 	var benchCloses []float64
+	var benchTS []int64
 	if bErr == nil && benchHist != nil {
 		benchCloses = benchHist.Closes
+		benchTS = benchHist.Timestamps
 	}
 
-	scores := make(map[string]float64)
+	scores = make(map[string]float64)
+	preMultScores = make(map[string]float64)
+	baseMults = make(map[string]float64)
+	dsoMults = make(map[string]float64)
 	for _, t := range activeKeys {
 		f := fundamentals[t]
 		hist := fullHistory[t]
@@ -1447,8 +1545,8 @@ func ScoreEarlyMultibagger(
 			}
 		}
 
-		// Pillar 1: Idiosyncratic Momentum (Composite RS in [-30%, +70%])
-		compRS, _, _, _ := yfinance.CalculateCompositeRS(hist.Closes, benchCloses, t)
+		// Pillar 1: Idiosyncratic Momentum (Composite RS in [-30%, +70%], date-aligned vs benchmark)
+		compRS, _, _, _ := yfinance.CalculateCompositeRSAligned(hist.Closes, hist.Timestamps, benchCloses, benchTS, t)
 		p1 := NormScore(compRS, CompositeRSBounds, wIdioRS, false)
 
 		// Pillar 2: Pure Volatility Contraction Tightness (VCP ATR Ratio in [0.25, 0.75])
@@ -1528,6 +1626,9 @@ func ScoreEarlyMultibagger(
 			}
 		}
 
+		preMultScores[t] = finalRawScore
+		baseMults[t] = baseMult
+		dsoMults[t] = dsoMult
 		scores[t] = finalRawScore * baseMult * dsoMult
 	}
 
@@ -1550,7 +1651,69 @@ func ScoreEarlyMultibagger(
 		slog.InfoContext(ctx, "score.earlymb_distribution", "survivors", nSurv, "p90", p90, "p75", p75, "p50", p50, "p40", p40, "p25", p25)
 	}
 
-	return scores
+	return scores, preMultScores, baseMults, dsoMults
+}
+
+func lookupTrailingScoreStats(m map[string]TrailingScoreStats, ticker string) (TrailingScoreStats, bool) {
+	if len(m) == 0 {
+		return TrailingScoreStats{}, false
+	}
+	if ts, ok := m[ticker]; ok {
+		return ts, true
+	}
+	cleanSym := strings.TrimPrefix(strings.TrimPrefix(ticker, "NSE:"), "BSE:")
+	if ts, ok := m[cleanSym]; ok {
+		return ts, true
+	}
+	if ts, ok := m["NSE:"+cleanSym]; ok {
+		return ts, true
+	}
+	return TrailingScoreStats{}, false
+}
+
+// ApplyEarlyMB5DSmoothing applies 5-day score smoothing (0.30*spot + 0.70*5D_avg when >=3 trailing
+// Stage-1 sessions exist, else spot) across activeKeys, re-sorts activeKeys by the smoothed score,
+// and returns smoothed scores alongside trailing 5D averages, ScoreAccel, and pool sigma.
+func ApplyEarlyMB5DSmoothing(
+	activeKeys []string,
+	spotScores map[string]float64,
+	trailing map[string]TrailingScoreStats,
+	fundamentals map[string]yfinance.Fundamentals,
+) (smoothed map[string]float64, avg5D map[string]float64, accel map[string]float64, poolSigma float64) {
+	smoothed = make(map[string]float64, len(spotScores))
+	avg5D = make(map[string]float64, len(spotScores))
+	accel = make(map[string]float64, len(spotScores))
+
+	spotVals := make([]float64, 0, len(activeKeys))
+	for _, k := range activeKeys {
+		if s := spotScores[k]; s > 0 {
+			spotVals = append(spotVals, s)
+		}
+	}
+	poolSigma = yfinance.CalculatePoolSigma(spotVals, 1.0)
+
+	for _, t := range activeKeys {
+		spot := spotScores[t]
+		ts, ok := lookupTrailingScoreStats(trailing, t)
+		if ok && ts.Count > 0 {
+			avg5D[t] = ts.Avg5D
+		}
+		smoothed[t] = yfinance.SmoothScore5D(spot, ts.Avg5D, ts.Count)
+		if ok && ts.Count >= yfinance.ScoreSmoothingMinSessions && ts.Avg5D > 0 {
+			accel[t] = (spot - ts.Avg5D) / poolSigma
+		}
+	}
+
+	sort.Slice(activeKeys, func(i, j int) bool {
+		si := smoothed[activeKeys[i]]
+		sj := smoothed[activeKeys[j]]
+		if math.Abs(si-sj) < 1e-9 {
+			return fundamentals[activeKeys[i]].MarketCap < fundamentals[activeKeys[j]].MarketCap
+		}
+		return si > sj
+	})
+
+	return smoothed, avg5D, accel, poolSigma
 }
 
 // SelectTopNEarlyMultibagger filters top N constituents applying market regime scaling, score cutoffs, and sector caps.
@@ -1607,6 +1770,10 @@ func SelectTopNEarlyMultibaggerWithCooldown(
 		benchCloses = benchHist.Closes
 	}
 	rRaw, rRegime := yfinance.CalculateSmoothedBenchmarkRegimeWithRaw(benchCloses, regimePeriod, regimeFloor)
+	if len(smartHysteresis) > 0 && smartHysteresis[0].RegimeMultiplier > 0 {
+		rRegime = smartHysteresis[0].RegimeMultiplier
+		rRaw = rRegime
+	}
 	slog.Info("select.earlymb_regime_sentry", "r_raw", rRaw, "r_regime", rRegime, "min_effective_score", minEffectiveScore)
 
 	maxPerSector := hardFilters.MaxStocksPerSector
@@ -1621,14 +1788,52 @@ func SelectTopNEarlyMultibaggerWithCooldown(
 
 	tracker.RegimeMultiplier = rRegime
 	tracker.RawRegimeMultiplier = rRaw
+
+	var rawScores map[string]float64
+	if len(smartHysteresis) > 0 && len(smartHysteresis[0].RawScores) > 0 {
+		rawScores = smartHysteresis[0].RawScores
+	}
+
 	for rankIdx, t := range activeKeys {
 		rank := rankIdx + 1
-		rawScore := scores[t]
-		effectiveScore := rawScore * rRegime
+		smoothedScore := scores[t]
+		isExistingHolding := existingHoldings != nil && existingHoldings[t] > 0
+
+		var rawScore float64
+		hasRaw := false
+		if rawScores != nil {
+			if rVal, ok := rawScores[t]; ok {
+				rawScore = rVal
+				hasRaw = true
+			}
+		}
+
+		if !hasRaw {
+			allowMissing := len(smartHysteresis) == 0 || smartHysteresis[0].AllowMissingRawScores
+			if isExistingHolding || allowMissing {
+				rawScore = smoothedScore
+				if !isExistingHolding {
+					slog.Warn("select.earlymb_dual_gate_fallback_allowed", "ticker", t,
+						"msg", "RawScores missing; falling back to smoothedScore under AllowMissingRawScores option")
+				}
+			} else {
+				tracker.RecordScoreThresholdDrop(t, "Dual Gate Deficit: MISSING-RAW-SCORE (Un-smoothed spot score unavailable)")
+				continue
+			}
+		}
+		effectiveScore := smoothedScore * rRegime
 		tracker.RecordScore(t, rawScore, effectiveScore, rank)
 
-		// Hard Filter: Minimum Effective Score Sentry
-		if effectiveScore < minEffectiveScore {
+		// Dual Gate: Only applies to new entry candidates; existing holdings are governed by regime stop-loss / trailing exits
+		if !isExistingHolding {
+			gateRes := PassesDualGate(rawScore, smoothedScore, rRegime, minEffectiveScore)
+			if !gateRes.PassesBoth {
+				tracker.RecordScoreThresholdDrop(t, fmt.Sprintf("Dual Gate Deficit: %s (Spot Gap: %.2f pt, Hurdle: %.2f) [Raw Score: %.1f, Smoothed: %.1f, R_regime: %.4f]",
+					gateRes.DisqualReason, gateRes.SpotGapPts, gateRes.SpotHurdlePts, rawScore, smoothedScore, rRegime))
+				continue
+			}
+		} else if effectiveScore < minEffectiveScore {
+			// Existing holding failing baseline effective gate
 			tracker.RecordScoreThresholdDrop(t, fmt.Sprintf("Effective Score (%.1f) below Regime Minimum Threshold (%.1f) [Raw Score: %.1f, R_regime: %.4f]",
 				effectiveScore, minEffectiveScore, rawScore, rRegime))
 			continue
@@ -1651,10 +1856,16 @@ func SelectTopNEarlyMultibaggerWithCooldown(
 			weeksInBase, _ = yfinance.CalculateBaseDurationWeeks(hist.Closes, hardFilters.MinProximity52WHigh)
 			rvolZ = yfinance.CalculateWinsorizedRVOLZScore(hist.Volumes, 5, 50, 4.0)
 		}
-		settledDate := marketdata.EODSettlementDate(time.Now())
-		if len(smartHysteresis) > 0 && smartHysteresis[0].AsOfDate != "" {
-			if pt, err := time.Parse("2006-01-02", smartHysteresis[0].AsOfDate); err == nil {
-				settledDate = pt
+		var settledDate time.Time
+		if len(smartHysteresis) > 0 {
+			if !smartHysteresis[0].AsOf.IsZero() {
+				settledDate = smartHysteresis[0].AsOf
+			} else if smartHysteresis[0].AsOfDate != "" {
+				if pt, err := marketdata.SessionCloseTime(smartHysteresis[0].AsOfDate); err == nil {
+					settledDate = pt
+				} else if pt, err := time.Parse("2006-01-02", smartHysteresis[0].AsOfDate); err == nil {
+					settledDate = pt
+				}
 			}
 		}
 		delivDelta, delivAvg5D, delivBase20D, delivErr := yfinance.GetDeliveryDelta(f.DeliveryHistory, settledDate, 0)
@@ -1674,27 +1885,66 @@ func SelectTopNEarlyMultibaggerWithCooldown(
 		}
 		tracker.RecordAdditionDriver(t, driverStr)
 
-		// Automated Institutional Distribution Quarantine:
-		// Stocks experiencing severe delivery outflow (delivDelta <= -0.08) are barred from new selection
-		if (existingHoldings == nil || existingHoldings[t] <= 0) && delivDelta <= -0.08 {
-			tracker.RecordCooldownDrop(t, fmt.Sprintf("Quarantined: Institutional delivery distribution (Deliv Δ %+.1f%% <= -8.0%%)", delivDelta*100.0))
-			continue
+		// Canonical Quarantine Evaluation (T0):
+		// New entrants undergo spot delivery flight (<= -8.0%), 1D factor drop (<= -4.0pt), and 3D factor bleed (<= -8.0pt).
+		// Existing portfolio holdings remain strictly exempt.
+		if !isExistingHolding {
+			if len(smartHysteresis) > 0 && len(smartHysteresis[0].PreMultHistories) > 0 && len(smartHysteresis[0].TradingCalendarDesc) >= 2 {
+				cfg := smartHysteresis[0]
+				preMult := rawScore
+				if pVal, ok := cfg.PreMultScores[t]; ok && pVal > 0 {
+					preMult = pVal
+				}
+				bT0 := 1.0
+				if bVal, ok := cfg.BaseMultsT0[t]; ok && bVal > 0 {
+					bT0 = bVal
+				}
+				bT1 := 1.0
+				if bVal, ok := cfg.BaseMultsT1[t]; ok && bVal > 0 {
+					bT1 = bVal
+				}
+				qStatus := IsCandidateQuarantined(preMult, delivDelta, cfg.TradingCalendarDesc, cfg.PreMultHistories[t], vcpRatio, bT0, bT1)
+				if qStatus.Verdict == VerdictQuarantined {
+					tracker.RecordCooldownDrop(t, fmt.Sprintf("Quarantined: %s", qStatus.Reason))
+					continue
+				}
+			} else {
+				// Fallback when pre-multiplier history is not supplied (e.g. standalone test calls or simple scoring):
+				if delivDelta <= -0.08 {
+					tracker.RecordCooldownDrop(t, fmt.Sprintf("Quarantined: Institutional delivery distribution (Deliv Δ %+.1f%% <= -8.0%%)", delivDelta*100.0))
+					continue
+				}
+				if len(smartHysteresis) > 0 && smartHysteresis[0].QuarantinedTickers != nil {
+					cleanSym := strings.TrimPrefix(t, "NSE:")
+					cleanSym = strings.TrimPrefix(cleanSym, "BSE:")
+					qReason, isQuar := smartHysteresis[0].QuarantinedTickers[t]
+					if !isQuar {
+						qReason, isQuar = smartHysteresis[0].QuarantinedTickers[cleanSym]
+					}
+					if !isQuar {
+						qReason, isQuar = smartHysteresis[0].QuarantinedTickers["NSE:"+cleanSym]
+					}
+					if isQuar {
+						tracker.RecordCooldownDrop(t, fmt.Sprintf("Quarantined: %s", qReason))
+						continue
+					}
+				}
+			}
 		}
 
-		// Automated FADE-SHARP / Momentum Quarantine:
-		// Stocks experiencing sharp score collapse (1D <= -4.0pt or 3D <= -8.0pt) are barred from new selection
-		if (existingHoldings == nil || existingHoldings[t] <= 0) && len(smartHysteresis) > 0 && smartHysteresis[0].QuarantinedTickers != nil {
-			cleanSym := strings.TrimPrefix(t, "NSE:")
-			cleanSym = strings.TrimPrefix(cleanSym, "BSE:")
-			qReason, isQuar := smartHysteresis[0].QuarantinedTickers[t]
-			if !isQuar {
-				qReason, isQuar = smartHysteresis[0].QuarantinedTickers[cleanSym]
+		// Structural Launchpad Gate: Bar UNFORMED setups (VCP > 0.85 without momentum) from new selection.
+		// Table D2 empirical validation proves UNFORMED setups carry negative forward alpha (-3.68% at T+21,
+		// 38.1% win rate at T+10 across N=2,901 observations).
+		if (existingHoldings == nil || existingHoldings[t] <= 0) && vcpRatio > 0.85 {
+			var compRS float64
+			if hist != nil && benchHist != nil && len(hist.Closes) >= 60 {
+				compRS, _, _, _ = yfinance.CalculateCompositeRSAligned(hist.Closes, hist.Timestamps, benchHist.Closes, benchHist.Timestamps, t)
 			}
-			if !isQuar {
-				qReason, isQuar = smartHysteresis[0].QuarantinedTickers["NSE:"+cleanSym]
-			}
-			if isQuar {
-				tracker.RecordCooldownDrop(t, fmt.Sprintf("Quarantined: %s", qReason))
+			// In Launchpad taxonomy, VCP > 0.85 is UNFORMED unless it has established momentum (MOM-LOOSE: Comp RS >= +30.0%)
+			// or sudden velocity pop (VELOCITY-POP: 1D Delta >= 4.0pt).
+			if compRS < 0.30 {
+				tracker.RecordScoreThresholdDrop(t, fmt.Sprintf("Disqualified: UNFORMED setup (VCP %.2f > 0.85, Comp RS %+.1f%% < +30.0%%)",
+					vcpRatio, compRS*100.0))
 				continue
 			}
 		}

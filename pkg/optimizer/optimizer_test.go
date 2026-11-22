@@ -228,3 +228,24 @@ func TestOptimizeFreshBuy_ProportionalAllocation(t *testing.T) {
 		t.Errorf("cheap stock should receive at least 1 share, got %d", finalQtys[1])
 	}
 }
+
+func TestOptimizeFreshBuy_CashReserve(t *testing.T) {
+	// EarlyMB basket with 20% target weight in 1 stock and 80% Cash Reserve.
+	// Total portfolio capital: ₹50,000.
+	// Only 20% (₹10,000) should be deployed into the stock, leaving 80% (₹40,000) in cash.
+	basketKeys := []string{"NSE:SHRIPISTON"}
+	basket := map[string]float64{
+		"NSE:SHRIPISTON": 0.20,
+	}
+	quoteData := map[string]float64{
+		"NSE:SHRIPISTON": 4348.70,
+	}
+	currentHoldings := map[string]int{
+		"SHRIPISTON": 0,
+	}
+
+	finalQtys := OptimizeFreshBuy(basketKeys, basket, quoteData, currentHoldings, 50000.0)
+	if finalQtys[0] != 2 {
+		t.Errorf("expected 2 shares (2 * 4348.70 = 8697.40, <= 10000 budget), got %d", finalQtys[0])
+	}
+}

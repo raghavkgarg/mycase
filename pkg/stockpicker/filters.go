@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/raghavkgarg/mycase/pkg/config"
+	"github.com/raghavkgarg/mycase/pkg/marketdata"
 	"github.com/raghavkgarg/mycase/pkg/marketfmt"
 	"github.com/raghavkgarg/mycase/pkg/optimizer"
 	"github.com/raghavkgarg/mycase/pkg/selectiontracker"
@@ -109,13 +110,13 @@ func getEffectiveFinancialROE(f *yfinance.Fundamentals) float64 {
 // getLatestROCE calculates the latest Return on Capital Employed (ROCE).
 // GetLatestROCE calculates the latest Return on Capital Employed (ROCE) using default 45-day filing lag.
 func GetLatestROCE(f *yfinance.Fundamentals) (float64, bool) {
-	return getLatestROCE(f, time.Now(), 45)
+	return getLatestROCE(f, time.Time{}, 45)
 }
 
 // filterMetricsBeforeDate returns only annual metrics whose reporting date is at least lagDays before asOf.
 func filterMetricsBeforeDate(metrics []yfinance.AnnualMetric, asOf time.Time, lagDays int) []yfinance.AnnualMetric {
 	if asOf.IsZero() {
-		asOf = time.Now()
+		return nil // Fail-closed: cannot verify filing lag without asOf timestamp (prevents lookahead)
 	}
 	cutoff := asOf.AddDate(0, 0, -lagDays)
 	var filtered []yfinance.AnnualMetric
@@ -508,12 +509,21 @@ func isEligible(
 ) (bool, string) {
 	rEff := 1.0
 	isPriorSurvivor := isExisting
+	var asOf time.Time
 	for _, opt := range opts {
 		switch v := opt.(type) {
 		case float64:
 			rEff = v
 		case bool:
 			isPriorSurvivor = v
+		case time.Time:
+			asOf = v
+		case string:
+			if pt, err := marketdata.SessionCloseTime(v); err == nil {
+				asOf = pt
+			} else if pt, err := time.Parse("2006-01-02", v); err == nil {
+				asOf = pt
+			}
 		}
 	}
 	if method == "fairprice" {
@@ -590,11 +600,11 @@ func isEligible(
 			}
 			if f.OperatingCashflow <= 0 || fcfFailed || !cfoPatPassed {
 				// Check Sector CFO Relief condition before eliminating
-				if passedRelief, channel := ApplySectorCFORelief(&f, closes, opens, t, rEff); passedRelief {
+				if passedRelief, channel, reasonCode := ApplySectorCFORelief(&f, closes, opens, t, rEff, asOf); passedRelief {
 					_ = channel
 				} else {
 					stats.EliminatedCashFlow++
-					return false, "Cash Flow Quality check failed (Operating/Free Cash Flow <= 0, or CFO/PAT ratio low)"
+					return false, fmt.Sprintf("Sector Relief Rejected: %s (CFO/PAT Quality failed)", reasonCode)
 				}
 			}
 		}
@@ -683,7 +693,7 @@ func isEligible(
 				lagDays = hardFilters.FundamentalsLagDays
 			}
 
-			if !checkROCE(&f, roceFloor, time.Now(), lagDays) {
+			if !checkROCE(&f, roceFloor, asOf, lagDays) {
 				stats.EliminatedROCE++
 				return false, fmt.Sprintf("Low Capital Efficiency (ROCE < %.1f%%)", roceFloor*100.0)
 			}
@@ -779,7 +789,7 @@ func isEligible(
 		if hardFilters.FundamentalsLagDays > 0 {
 			lagDays = hardFilters.FundamentalsLagDays
 		}
-		passed, croicVal, ok := checkCROIC(&f, minCROIC, time.Now(), lagDays)
+		passed, croicVal, ok := checkCROIC(&f, minCROIC, asOf, lagDays)
 		if ok && !passed {
 			stats.EliminatedCROIC++
 			return false, fmt.Sprintf("Low CROIC (%.1f%% < %.1f%% limit)", croicVal*100.0, minCROIC*100.0)
@@ -981,13 +991,25 @@ func ApplySafetyFilters(
 	fullHistory map[string]*yfinance.HistoricalData,
 	tracker *selectiontracker.Tracker,
 	existingHoldings map[string]float64,
-	priorSurvivorsOpt ...map[string]bool,
+	opts ...any,
 ) []string {
 	var filteredKeys []string
 	var stats FilterStats
 	var priorSurvivors map[string]bool
-	if len(priorSurvivorsOpt) > 0 {
-		priorSurvivors = priorSurvivorsOpt[0]
+	var asOf time.Time
+	for _, opt := range opts {
+		switch v := opt.(type) {
+		case map[string]bool:
+			priorSurvivors = v
+		case time.Time:
+			asOf = v
+		case string:
+			if pt, err := marketdata.SessionCloseTime(v); err == nil {
+				asOf = pt
+			} else if pt, err := time.Parse("2006-01-02", v); err == nil {
+				asOf = pt
+			}
+		}
 	}
 
 	mkt := marketFromTickers(activeKeys)
@@ -1057,7 +1079,7 @@ func ApplySafetyFilters(
 				rEff = tracker.RawRegimeMultiplier
 			}
 		}
-		eligible, reason := isEligible(t, f, method, hardFilters, hist.Closes, hist.Opens, hist.Volumes, rsPercentiles, &stats, isExisting, mkt, rEff, isPriorSurvivor)
+		eligible, reason := isEligible(t, f, method, hardFilters, hist.Closes, hist.Opens, hist.Volumes, rsPercentiles, &stats, isExisting, mkt, rEff, isPriorSurvivor, asOf)
 		if eligible {
 			filteredKeys = append(filteredKeys, t)
 		} else {
@@ -1296,42 +1318,85 @@ func CheckSMABoundaryFlickerCooldown(closes []float64, minRatio float64) (bool, 
 }
 
 // MatchesSectorReliefSignature verifies whether a candidate qualifies for Sector CFO Relief
-// (Financial Services / Real Estate with Comp RS >= 0.0, VCP <= 1.25, and healthy ROE / positive Net Income).
-func MatchesSectorReliefSignature(f *yfinance.Fundamentals, closes, opens []float64, ticker string) bool {
+// (Financial Services / Real Estate with Comp RS > 0.0, 0.0 < VCP <= 1.25, Deliv Delta >= 0.0, and healthy ROE / positive Net Income).
+func MatchesSectorReliefSignature(f *yfinance.Fundamentals, closes, opens []float64, ticker string, asOf time.Time) (bool, string) {
 	if f.Sector != "Financial Services" && f.Sector != "Real Estate" {
-		return false
+		return false, "NOT-FINANCIAL"
 	}
 	if len(closes) < 20 {
-		return false
+		return false, "INSUFFICIENT-HISTORY"
 	}
 	compRS, _, _, _ := yfinance.CalculateCompositeRS(closes, nil, ticker)
-	if compRS < 0.0 {
-		return false
+	if compRS <= 0.0 {
+		return false, "RS-NEGATIVE"
 	}
 	vcpRatio, _ := yfinance.CalculateVCPTightness(closes, opens)
-	if vcpRatio > 1.25 {
-		return false
+	if vcpRatio > 1.25 || vcpRatio <= 0.0 {
+		return false, "VCP-LOOSE"
 	}
+
+	// Fail-closed delivery check using DeliverySettlementDate
+	// Third argument lagDays = 0 because delivDate is already resolved to settled exchange day.
+	delivDate, isProvisional := marketdata.DeliverySettlementDate(asOf)
+	if len(f.DeliveryHistory) == 0 {
+		return false, "DELIVERY-MISSING"
+	}
+
+	// Fail-closed record date check: verify delivery history actually contains a record
+	// for the expected settled date. Clock reaching 17:00 / 17:30 alone is not trusted.
+	latestRecordDate := ""
+	for _, r := range f.DeliveryHistory {
+		if r.Date > latestRecordDate {
+			latestRecordDate = r.Date
+		}
+	}
+	expectedDateStr := delivDate.Format("2006-01-02")
+	if latestRecordDate < expectedDateStr {
+		if isProvisional {
+			return false, "DELIVERY-PROVISIONAL-UNAVAILABLE"
+		}
+		return false, "DELIVERY-STALE"
+	}
+
+	delivDelta, _, _, dErr := yfinance.GetDeliveryDelta(f.DeliveryHistory, delivDate, 0)
+	if dErr != nil {
+		if isProvisional {
+			return false, "DELIVERY-PROVISIONAL-UNAVAILABLE"
+		}
+		return false, "DELIVERY-STALE"
+	}
+	if delivDelta < 0.0 {
+		if isProvisional {
+			return false, "DELIV-NEGATIVE-PROVISIONAL"
+		}
+		return false, "DELIV-NEGATIVE"
+	}
+
 	if f.Sector == "Financial Services" {
 		effROE := getEffectiveFinancialROE(f)
 		if effROE < 0.12 {
-			return false
+			return false, "ROE-WEAK"
 		}
 	} else if f.Sector == "Real Estate" {
 		if f.NetIncome <= 0 {
-			return false
+			return false, "NET-INCOME-NEGATIVE"
 		}
 	}
-	return true
+
+	if isProvisional {
+		return true, "RELIEF-GRANTED-PROVISIONAL"
+	}
+	return true, "RELIEF-GRANTED"
 }
 
 // ApplySectorCFORelief evaluates cash conversion with macro regime gating.
-func ApplySectorCFORelief(f *yfinance.Fundamentals, closes, opens []float64, ticker string, rEff float64) (passed bool, channel string) {
-	if MatchesSectorReliefSignature(f, closes, opens, ticker) {
+func ApplySectorCFORelief(f *yfinance.Fundamentals, closes, opens []float64, ticker string, rEff float64, asOf time.Time) (passed bool, channel string, reasonCode string) {
+	passedSig, reason := MatchesSectorReliefSignature(f, closes, opens, ticker, asOf)
+	if passedSig {
 		if rEff >= 0.50 {
-			return true, "sector_cfo_relief_live"
+			return true, "sector_cfo_relief_live", reason
 		}
-		return false, "sector_cfo_relief_shadow"
+		return false, "sector_cfo_relief_shadow", "REGIME-GATE"
 	}
-	return false, ""
+	return false, "", reason
 }

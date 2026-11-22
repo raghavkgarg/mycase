@@ -29,6 +29,8 @@ cross-strategy consensus with `multibagger`.
 | ↳ [6E](#e-gate-churn-rate--pool-stability-oscillator) | Gate Churn Rate & Pool Stability Oscillator | 🔴 New Proposal |
 | ↳ [6F](#f-score-stability-coefficient-of-variation) | Score Stability Coefficient of Variation | 🔴 New Proposal |
 | ↳ [6G](#g-regime-conditional-forward-return-stratification) | Regime-Conditional Forward Returns | 🔴 New Proposal |
+| ↳ [6H](#h-reverse-causality--same-day-gate-qualifiers-sdq) | Reverse-Causality & Same-Day Gate Qualifiers | ✅ Live |
+| ↳ [6I](#i-part-e-second-order-quantitative-synthesis--telemetry-sidecar) | Part E Synthesis & Machine Telemetry Sidecar | ✅ Live |
 | [7](#7-cross-strategy-consensus--dual-conviction-engine) | Cross-Strategy Consensus & Dual-Conviction Engine | ✅ Live |
 | ↳ [7A–7C](#7-cross-strategy-consensus--dual-conviction-engine) | Consensus Scoring, 4-Quadrant Matrix, DuckDB View | ✅ Live |
 | ↳ [7D](#d-live--staged-basket-overlap-audit) | Live & Staged Basket Overlap Audit | 🔴 New Proposal |
@@ -145,6 +147,7 @@ Every candidate that clears Stage-1 hard gates is evaluated across four mathemat
 
 2. **Pillar 2: Volatility Contraction Pattern (25 Points)**
    $$\text{VCP Ratio} = \frac{\text{ATR}_{10}}{\text{ATR}_{60}}$$
+   - Each daily normalized True Range $\text{normTR}_t = \frac{\max(|C_t - O_t|, |C_t - C_{t-1}|, |O_t - C_{t-1}|)}{C_t}$ is capped at **`0.20` (`20%`)** in `CalculateVCPTightness` (`pkg/yfinance/metrics.go`) so corporate-action, split, or holiday jumps cannot inflate $\text{ATR}_{60}$ and fabricate phantom tight VCP scores.
    - Lower ratio = tighter base = higher score (inverted scoring).
    - **Production Reference Bounds**: $[0.25, \, 0.75]$.
    - **Empirical Calibration (OOS)**: Mean IC = $+0.081$, IR = $+0.55$, Hit Rate = $55.6\%$ — **strongest standalone predictor of 21-day forward returns**.
@@ -297,7 +300,7 @@ When an active holding in `data/microsmall.csv` triggers a Level 3 Trend Rupture
 
 ## 6. Longitudinal PIT Research & Deductions (DuckDB)
 
-With multi-week continuous PIT data (August 28, 2026 $\rightarrow$ Present), the system executes longitudinal institutional deductions across 14 sections (Sections 0–13 in `pkg/pithistory`).
+With multi-week continuous PIT data (August 28, 2026 $\rightarrow$ Present), the system executes longitudinal institutional deductions across 15 sections (Sections 0–13 + Part E in `pkg/pithistory`).
 
 ### 0. Section 0: Executive Action Dashboard & Daily Decision Playbook
 The terminal deduction pipeline begins with an auto-generated command dashboard (`eval_summary.go`) structuring daily state across 4 modular, rule-driven Unicode telemetry boxes:
@@ -307,7 +310,7 @@ The terminal deduction pipeline begins with an auto-generated command dashboard 
    - **Stage 1: The Catalyst (Sec 8C — PEAD Fast-Track)**: Post-earnings gap digestion ($\ge +8.0\%$) and 200-SMA trend holding. Tracks active tracking count, recent graduates, and top coiled names. *Horizon: 1–21 sessions. Action: Audit digestion daily; flag `Coil-Ready` for Stage-1 entry.*
    - **Stage 2: The Incubation (Sec 8A — Stealth Radar)**: Blocked near-misses accumulating institutional delivery. Governed by centralized dual-trigger logic: discrete spring ($\Delta\text{Deliv} \ge +8.0\%$) or tight-base coil ($\Delta\text{Deliv} \ge +6.0\% \land \text{VCP} \le 0.85 \land \text{RS} \ge 0$). *Horizon: 1–15 sessions. Action: Track gate clearance; pre-screen for Stage-1 graduation.*
    - **Stage 3: The Velocity (Sec 5 — Trajectory Shifts)**: Multi-session score kinematics ($|\Delta| \ge 4.0\text{ pt}$). Inflow surges vs. outflow degradation. *Horizon: 1–3 sessions. Action: Fast-track rising velocity into Launchpad; auto-quarantine decliners.*
-   - **Stage 4: The Execution (Sec 7 — Launchpad Runway)**: Multi-session survivor state breakdown (`BASE-STRONG`, `BASE-ACCUM`, `QUARANTINE`, etc.). Verifies dynamic hurdle qualification and position sizing. *Horizon: Intraday to T+1. Action: Deploy capital if hurdle cleared; enforce risk caps.*
+   - **Stage 4: The Execution (Sec 7 — Launchpad Runway)**: Multi-session survivor state breakdown (`LAUNCHPAD-ARMED` gated by the Two-Lane VCP/Delivery/RS rule and `Pre-Vol <= 0.85` pre-ignition volume dry-up, `BASE-STRONG`, `BASE-ACCUM`, `QUARANTINE`, etc.). Verifies dynamic hurdle qualification and position sizing. *Horizon: Intraday to T+1. Action: Deploy capital if hurdle cleared; enforce risk caps.*
 4. **Today's Directive & System Health**: Deterministic capital deployment execution directives (`EvaluateDailyDecision`) combined with upstream data feed health synchronization (`751/752 active feeds synchronized (1 upstream drop, 0 phantom bars)`).
 
 All box borders enforce strict 119-character visible-width ANSI padding (`renderTelemetryBox`, `padVisibleANSI`, `truncateVisible`) with inner content width $\le 111$ runes, ensuring zero terminal border blowouts or truncated lines across platforms.
@@ -338,7 +341,7 @@ Tracks the daily count and percentage of Stage-1 survivors by sector:
 Since historical snapshots are now older than 21 days, `pit_candidate_scores.forward_return_21d` is backfilled from realized prices:
 - **P90 vs P25 Quantile Spread**: Proves whether top decile scores deliver excess returns over lower quartiles.
 - **Section 8B (Radar Alpha Audit)**: Evaluates the realized performance of stealth accumulation candidates relative to NIFTY benchmark returns.
-- **Section 8C (PEAD Fast-Track Watchlist)**: Bridges corporate earnings announcement gaps ($\ge +8.0\%$) into technical digestion tracking (200-SMA floor, VCP compression $\le 0.80$, delivery accumulation $\ge +3.0\%$) over a 21-session runway without contaminating core scoring.
+- **Section 8C (PEAD Fast-Track Watchlist)**: Bridges corporate earnings announcement gaps ($\ge +8.0\%$) into technical digestion tracking (200-SMA floor, VCP compression $\le 0.80$, delivery accumulation $\ge +4.0\%$) over a 21-session runway without contaminating core scoring.
 - **Section 8D (Longitudinal PEAD Alpha Audit)**: Event study validating post-earnings drift across frozen historical cohorts at $T+5, T+10, T+21$ against the equal-weight universe benchmark. Includes 95% block cluster bootstrap CIs, small-sample reliability guards ($n < 5$ marked with `†` to guard against single-observation $\Delta \ge 20\%$ swings), ascending surprise tier ordering (`8%-12%`, `12%-20%`, `>20%`), and exchange calendar/holiday-aware forward maturity projections.
 
 ### E. Gate Churn Rate & Pool Stability Oscillator
@@ -448,6 +451,32 @@ To enforce strict attribution integrity, Section 10 (`Daily Top Price Gainers`) 
 | **`ACTIVE RADAR`** | Disqualified by Stage-1 on session $T$, but currently exhibiting stealth accumulation ($\text{Deliv }\Delta \ge +8.0\%$). | **Active Surveillance**: On near-miss watch for potential gate resolution. |
 | **`COINCIDENT POP`** | Disqualified on $T-1$; had no prior radar tracking on $T-1$; surged on session $T$ ($\ge 10\%$ or $\text{Deliv }\Delta \ge +6\%$), clearing Stage-1 on the surge itself. | **Reverse-Causality Event**: Same-day unseeded catalyst. Explicitly barred from predictive credit. |
 | **`-`** | Standard gainer with no prior incubation, no radar tracking, and no institutional delivery confirmation. | **Noise / Baseline**. |
+
+### I. Part E: Second-Order Quantitative Synthesis & Telemetry Sidecar
+
+To prevent execution ambiguity, false breakouts, and hallucinated AI commentary, the pipeline deterministically executes an 8-stage second-order synthesis at the end of every PIT run (`eval_synthesis.go`), emitting both human-readable Part E ASCII blocks and the machine-readable sidecar (`report/payload/synthesis_facts_MMDDYY_HHMMSS.json` & stable symlink `report/payload/synthesis_facts.json`):
+
+1. **E1 (Execution Math, Stop-Loss Floors & Blocker Sentry)**:
+   - Computes T+1 projected smoothed score: $\text{Smoothed}_{T+1} = 0.30 \times (\text{Raw} \times R_{\text{eff}}) + 0.70 \times \text{Smoothed}_{\text{eff}}$.
+   - Calculates optimistic and stress (-15% Raw) regime stop-loss floors. If stress floor is within 0.05 of $R_{\text{eff}}$, fires `🟡 STRESS BOUNDARY NEAR`.
+   - Distinguishes `LAG-ONLY` (smoothing delay) from `REGIME-INSUFFICIENT` (requires macro expansion).
+   - Identifies lag-peak risk when 1D delta $\le 0$ while 3D delta $> 0$, warning against capital entrapment as score fades into clearance.
+2. **E2 (Trajectory, ScoreAccel Drag & Displacement Defense)**:
+   - Enforces mathematical trajectory classification: `[B-SURGE ⚠]` carries $-0.0716$ ScoreAccel drag, disqualifying nominal clearance.
+   - Logs candidate disqualification reasons and enumerates eliminated candidates with exact binding constraints.
+3. **E3 (Sector Clustering & RVOL Exhaustion)**:
+   - Groups distribution names by sector; fires alerts if count $\ge 3$. Penalizes candidates sharing sector distribution risk or RVOL $Z > 0.5$ without base tightness.
+4. **E4 (Tape Conviction & Attribution Inversion)**:
+   - Evaluates multi-band tape conviction across 4 states (`MAXIMUM_SEVERITY_BETA_BOUNCE`, `MODERATE_CAUTION`, `HIGH_CONVICTION`, `BALANCED_PARTICIPATION`).
+   - Tracks pool breadth compression ($P90 - P50$ spread) and Stage-1 average composite RS cycles.
+5. **E5 (Empirical Alpha & Factor IC Audit)**:
+   - Cross-references factor IC significance ($|t_{\text{NW}}| \ge 1.96$), regime effective sample boundary ($N_{\text{eff}} \ge 5$), and PEAD hit rates.
+6. **E6 (Historical Runners & Precedent Sentry)**:
+   - Audits historical return-to-cash velocity under similar macro regimes ($R_{\text{eff}} \ge 0.50$ returned to cash within 2 sessions).
+7. **E7 (Valuation Asymmetry)**:
+   - Computes Margin of Safety (MoS) vs universe median to flag unanchored momentum lacking fundamental cushion.
+8. **E8 (Pre-Open Execution Directive)**:
+   - Issues unequivocal capital deployment verdict. Cites nearest candidate with compact metrics, exact binding constraint, and operative sessions to confirmation.
 
 ---
 

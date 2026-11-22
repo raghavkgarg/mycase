@@ -775,7 +775,7 @@ func ColorizeTrajectoryPattern(pattern string, width int) string {
 	var color string
 	switch pattern {
 	case "VELOCITY-BREAKOUT", "CONSEC-SURGE":
-		color = "\033[1;32m" // Bold Green (strongest bullish pulse)
+		color = "\033[1;33m" // Bold Yellow (fast velocity warning — requires 5D confirmation)
 	case "RECOVERY-ACCUM", "STEADY-ACCUM":
 		color = "\033[1;33m" // Bold Yellow (orderly accumulation)
 	case "COILING":

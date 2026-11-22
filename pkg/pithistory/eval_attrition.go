@@ -24,7 +24,13 @@ func (p *DB) AnalyzeAttrition(ctx context.Context, asOfDate, indexName, method s
 		ElimRate:          elimPct,
 	}
 
-	radarReport, _, rErr := p.AnalyzeNearMissRadar(ctx, asOfDate, "", indexName, method)
+	var prevDate string
+	_ = p.db.QueryRowContext(ctx, `
+SELECT d::VARCHAR FROM trading_days 
+WHERE seq = (SELECT seq FROM trading_days WHERE d = ?) - 1;
+`, asOfDate).Scan(&prevDate)
+
+	radarReport, _, rErr := p.AnalyzeNearMissRadar(ctx, asOfDate, prevDate, indexName, method)
 	if rErr == nil && radarReport != nil {
 		report.NearMissCount = len(radarReport.Candidates)
 	} else {
@@ -42,7 +48,9 @@ WHERE as_of_date = ? AND index_name = ? AND method = ?
 	rejectionQuery := `
 SELECT 
     CASE 
-        WHEN data_fetch_failed = true OR rejection_reason LIKE 'DATA_FETCH_FAILED%' OR rejection_reason LIKE '%Missing fundamental%' OR rejection_reason IS NULL OR rejection_reason = '' THEN 'Data Fetch Failed (Upstream Drop)'
+        WHEN (data_fetch_failed = true OR rejection_reason LIKE 'DATA_FETCH_FAILED%' OR rejection_reason LIKE '%Missing fundamental%' OR rejection_reason IS NULL OR rejection_reason = '')
+             AND ticker NOT IN (` + StructuralREITExemptionsSQL + `) THEN 'Data Fetch Failed (Upstream Drop)'
+        WHEN ticker IN (` + StructuralREITExemptionsSQL + `) THEN 'Structural Exemption (REIT / InvIT)'
         WHEN rejection_reason LIKE 'Below 200-Day SMA%' OR rejection_reason LIKE '%Downtrend%' THEN 'Downtrend (< 200-Day SMA)'
         WHEN rejection_reason LIKE 'Low ROCE%' OR rejection_reason LIKE '%ROCE%' OR rejection_reason LIKE '%Capital Efficiency%' THEN 'Low ROCE (< 12%)'
         WHEN rejection_reason LIKE '%52-Week High%' THEN 'Far from 52W High (< 85%)'
@@ -64,7 +72,13 @@ SELECT
 FROM v_pit_candidate_scores
 WHERE as_of_date = ? AND index_name = ? AND method = ? AND passed_stage1 = false
 GROUP BY cat
-ORDER BY cnt DESC;
+ORDER BY cnt DESC, CASE cat 
+    WHEN 'Financial Services Gated (ROE/RS)' THEN 1 
+    WHEN 'Low Promoter Stake (< 25%)' THEN 2 
+    WHEN 'Low Interest Coverage (< 3.0)' THEN 3 
+    WHEN 'High Debt/Equity (>= 1.5)' THEN 4 
+    ELSE 5 
+END ASC;
 `
 	rejectionRows, err := p.db.QueryContext(ctx, rejectionQuery, asOfDate, indexName, method)
 	if err != nil {
@@ -99,7 +113,7 @@ ORDER BY cnt DESC;
 	return report, nil
 }
 
-// RenderAttritionReport formats and renders the attrition analysis to an io.Writer.
+// RenderAttritionReport formats and renders the attrition analysis to an io.Writer (legacy Section 1).
 func RenderAttritionReport(w io.Writer, r *AttritionReport) {
 	fmt.Fprintf(w, "\n--- 1. STAGE-1 HARD FILTER ATTRITION & ELIMINATION BOTTLENECKS (%s) ---\n", r.AsOfDate)
 	fmt.Fprintf(w, "  * Total Constituents Processed: %d\n", r.TotalConstituents)
@@ -113,6 +127,25 @@ func RenderAttritionReport(w io.Writer, r *AttritionReport) {
 		fmt.Fprintln(w, "  (Primary bottleneck shown; pipeline short-circuits at first hard gate failure)")
 		for _, item := range r.Breakdown {
 			fmt.Fprintf(w, "  %-40s | %8d | %14.1f%% | %11.1f%%\n", item.Category, item.Count, item.PctEliminated, item.PctTotalPool)
+		}
+		if r.MissingDataCount > 0 {
+			fmt.Fprintf(w, "\n  🚨 [DATA WARNING] %d tickers failed upstream data fetch (DATA_FETCH_FAILED) and were excluded from Stage 1 evaluation.\n", r.MissingDataCount)
+		}
+	}
+}
+
+// RenderAttritionSectionC2 renders Part C2 with restructured compaction.
+func RenderAttritionSectionC2(w io.Writer, r *AttritionReport) {
+	fmt.Fprintf(w, "\n--- C2. STAGE-1 HARD FILTER ATTRITION & ELIMINATION BOTTLENECKS (%s) ---\n", r.AsOfDate)
+	fmt.Fprintf(w, "  * Total Constituents Processed: %d | Stage-1 Survivors: %d (%.1f%%) | Eliminated: %d (%.1f%%) | Near-Miss Cohort: %d\n\n",
+		r.TotalConstituents, r.Stage1Survivors, r.PassRate, r.EliminatedTotal, r.ElimRate, r.NearMissCount)
+
+	if len(r.Breakdown) > 0 {
+		fmt.Fprintf(w, "  %-53s | %-8s | %-15s | %-12s\n", "Disqualification Category", "Count", "% of Eliminated", "% Total Pool")
+		fmt.Fprintln(w, "  --------------------------------------------------------------------------------------------------")
+		fmt.Fprintln(w, "  (Primary bottleneck shown; pipeline short-circuits at first hard gate failure)")
+		for _, item := range r.Breakdown {
+			fmt.Fprintf(w, "  %-53s | %8d | %14.1f%% | %11.1f%%\n", item.Category, item.Count, item.PctEliminated, item.PctTotalPool)
 		}
 		if r.MissingDataCount > 0 {
 			fmt.Fprintf(w, "\n  🚨 [DATA WARNING] %d tickers failed upstream data fetch (DATA_FETCH_FAILED) and were excluded from Stage 1 evaluation.\n", r.MissingDataCount)

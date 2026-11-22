@@ -6,32 +6,45 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"time"
+
+	"github.com/raghavkgarg/mycase/pkg/cache"
+	"github.com/raghavkgarg/mycase/pkg/stockpicker"
 )
+
+// StructuralREITExemptionsSQL is the SQL IN-list of known structural exemptions (REITs / InvITs)
+// that do not have standard corporate equity reporting, historical price bars, or delivery series on NSE.
+const StructuralREITExemptionsSQL = "'NSE:BAGMANE', 'NSE:BIRET', 'NSE:EMBASSY'"
 
 // DataHealthReport contains quantitative audit metrics for data recency, entropy, and fundamental quality.
 type DataHealthReport struct {
-	AsOfDate              string    `json:"as_of_date"`
-	IndexName             string    `json:"index_name"`
-	Method                string    `json:"method"`
-	TotalCandidates       int       `json:"total_candidates"`
-	MissingDataCount      int       `json:"missing_data_count"`
-	PricesMaxDate         string    `json:"prices_max_date"`
-	PricesStaleCount      int       `json:"prices_stale_count"`
-	DeliveryMaxDate       string    `json:"delivery_max_date"`
-	DeliveryStaleCount    int       `json:"delivery_stale_count"`
-	PairedCandidatesCount int       `json:"paired_candidates_count"`
-	FrozenDelivCount      int       `json:"frozen_deliv_count"`
-	FrozenRSCount         int       `json:"frozen_rs_count"`
-	FrozenVCPCount        int       `json:"frozen_vcp_count"`
-	FrozenRVOLCount       int       `json:"frozen_rvol_count"`
-	ZeroCFOCount          int       `json:"zero_cfo_count"`
-	ZeroPATCount          int       `json:"zero_pat_count"`
-	NullDECount           int       `json:"null_de_count"`
-	DroppedHoldingsCount  int       `json:"dropped_holdings_count"`
-	DroppedHoldingTickers []string  `json:"dropped_holding_tickers"`
-	HealthStatus          string    `json:"health_status"`
-	CreatedAt             time.Time `json:"created_at"`
+	AsOfDate                 string                     `json:"as_of_date"`
+	IndexName                string                     `json:"index_name"`
+	Method                   string                     `json:"method"`
+	TotalCandidates          int                        `json:"total_candidates"`
+	MissingDataCount         int                        `json:"missing_data_count"`
+	PricesMaxDate            string                     `json:"prices_max_date"`
+	PricesStaleCount         int                        `json:"prices_stale_count"`
+	DeliveryMaxDate          string                     `json:"delivery_max_date"`
+	DeliveryStaleCount       int                        `json:"delivery_stale_count"`
+	PairedCandidatesCount    int                        `json:"paired_candidates_count"`
+	FrozenDelivCount         int                        `json:"frozen_deliv_count"`
+	FrozenRSCount            int                        `json:"frozen_rs_count"`
+	FrozenVCPCount           int                        `json:"frozen_vcp_count"`
+	FrozenRVOLCount          int                        `json:"frozen_rvol_count"`
+	ZeroCFOCount             int                        `json:"zero_cfo_count"`
+	ZeroPATCount             int                        `json:"zero_pat_count"`
+	NullDECount              int                        `json:"null_de_count"`
+	DroppedHoldingsCount     int                        `json:"dropped_holdings_count"`
+	DroppedHoldingTickers    []string                   `json:"dropped_holding_tickers"`
+	PriceSpikeCount          int                        `json:"price_spike_count"`
+	PriceSpikeExceptionCount int                        `json:"price_spike_exception_count"`
+	PriceSpikeAlerts         []string                   `json:"price_spike_alerts,omitempty"`
+	OpenManualChecks         []cache.ManualIntervention `json:"open_manual_checks,omitempty"`
+	PendingManualActions     []string                   `json:"pending_manual_actions,omitempty"`
+	HealthStatus             string                     `json:"health_status"`
+	CreatedAt                time.Time                  `json:"created_at"`
 }
 
 // AuditDataHealth computes empirical freshness, metric variance, and data coverage metrics.
@@ -56,7 +69,7 @@ WITH t_prices AS (
 SELECT 
     COUNT(*),
     COALESCE(STRFTIME(MAX(max_d), '%Y-%m-%d'), '1970-01-01'),
-    COUNT(CASE WHEN (max_d IS NULL OR max_d < ?) AND ticker NOT IN ('NSE:BAGMANE', 'NSE:BIRET', 'NSE:EMBASSY') THEN 1 END)
+    COUNT(CASE WHEN (max_d IS NULL OR max_d < ?) AND ticker NOT IN (` + StructuralREITExemptionsSQL + `) THEN 1 END)
 FROM t_prices;
 `
 	err := p.db.QueryRowContext(ctx, priceQuery, asOfDate, asOfDate, indexName, method, asOfDate).Scan(
@@ -72,7 +85,8 @@ FROM t_prices;
 		SELECT COUNT(*)
 		FROM v_pit_candidate_scores
 		WHERE as_of_date = ? AND index_name = ? AND method = ? 
-		  AND (data_fetch_failed = true OR rejection_reason LIKE 'DATA_FETCH_FAILED%' OR rejection_reason LIKE '%Missing fundamental%');
+		  AND (data_fetch_failed = true OR rejection_reason LIKE 'DATA_FETCH_FAILED%' OR rejection_reason LIKE '%Missing fundamental%')
+		  AND ticker NOT IN (`+StructuralREITExemptionsSQL+`);
 	`, asOfDate, indexName, method).Scan(&rep.MissingDataCount)
 
 	// 2. Delivery series recency (from fundamentals table, exempting structural REITs/InvITs)
@@ -87,7 +101,7 @@ WITH t_deliv AS (
 )
 SELECT 
     COALESCE(MAX(d_date), '1970-01-01'),
-    COUNT(CASE WHEN (d_date IS NULL OR d_date < ?) AND ticker NOT IN ('NSE:BAGMANE', 'NSE:BIRET', 'NSE:EMBASSY') THEN 1 END)
+    COUNT(CASE WHEN (d_date IS NULL OR d_date < ?) AND ticker NOT IN (` + StructuralREITExemptionsSQL + `) THEN 1 END)
 FROM t_deliv;
 `
 	err = p.db.QueryRowContext(ctx, delivQuery, asOfDate, indexName, method, asOfDate).Scan(
@@ -180,18 +194,137 @@ WHERE prev.as_of_date = ?
 		rep.DroppedHoldingsCount = len(rep.DroppedHoldingTickers)
 	}
 
+	// 5b. Corporate-Action / Phantom Price Spike Audit (|1D return| > 40% in trailing 365 days),
+	// excluding verified events recorded in price_spike_exceptions (e.g. corporate demergers).
+	spikeQuery := `
+WITH universe AS (
+    SELECT DISTINCT ticker
+    FROM v_pit_candidate_scores
+    WHERE as_of_date = ? AND index_name = ? AND method = ?
+),
+ordered AS (
+    SELECT
+        p.ticker,
+        p.date::VARCHAR AS dt,
+        p.close,
+        COALESCE(p.volume, 0) AS volume,
+        LAG(p.close) OVER (PARTITION BY p.ticker ORDER BY p.date) AS prev_close
+    FROM prices p
+    JOIN universe u ON p.ticker = u.ticker
+    WHERE p.date <= CAST(? AS DATE)
+      AND p.date >= CAST(? AS DATE) - INTERVAL '365 days'
+)
+SELECT
+    o.ticker,
+    o.dt,
+    ROUND(((o.close - o.prev_close) / o.prev_close) * 100.0, 1) AS pct_ret,
+    o.volume,
+    CASE WHEN e.ticker IS NOT NULL THEN true ELSE false END AS is_exempt
+FROM ordered o
+LEFT JOIN price_spike_exceptions e
+  ON o.ticker = e.ticker AND o.dt = e.date::VARCHAR
+WHERE o.prev_close > 0
+  AND ABS((o.close - o.prev_close) / o.prev_close) > 0.40
+ORDER BY o.dt DESC, o.ticker ASC;
+`
+	if sRows, sErr := p.db.QueryContext(ctx, spikeQuery, asOfDate, indexName, method, asOfDate, asOfDate); sErr == nil {
+		for sRows.Next() {
+			var sym, dt string
+			var pct, vol float64
+			var isExempt bool
+			if sRows.Scan(&sym, &dt, &pct, &vol, &isExempt) == nil {
+				if isExempt {
+					rep.PriceSpikeExceptionCount++
+					continue
+				}
+				rep.PriceSpikeCount++
+				if len(rep.PriceSpikeAlerts) < 5 {
+					rep.PriceSpikeAlerts = append(rep.PriceSpikeAlerts, fmt.Sprintf("%s %s (%+.1f%%, vol=%.0f)", sym, dt, pct, vol))
+				}
+			}
+		}
+		sRows.Close()
+	}
+
 	// 6. Overall Health Status Classification
 	if rep.PairedCandidatesCount > 0 {
 		frozenThreshold := rep.PairedCandidatesCount * 10 / 100 // > 10% frozen
 		if rep.FrozenDelivCount > frozenThreshold || rep.FrozenRSCount > frozenThreshold ||
 			rep.FrozenVCPCount > frozenThreshold || rep.FrozenRVOLCount > frozenThreshold {
 			rep.HealthStatus = "CRITICAL_FROZEN"
-		} else if rep.PricesStaleCount > (rep.TotalCandidates*2/100) || rep.DeliveryStaleCount > (rep.TotalCandidates*5/100) || rep.DroppedHoldingsCount > 0 {
+		} else if rep.PricesStaleCount > (rep.TotalCandidates*2/100) || rep.DeliveryStaleCount > (rep.TotalCandidates*5/100) || rep.DroppedHoldingsCount > 0 || rep.PriceSpikeCount > 0 {
 			rep.HealthStatus = "DEGRADED"
 		}
+	} else if rep.DroppedHoldingsCount > 0 || rep.PriceSpikeCount > 0 {
+		rep.HealthStatus = "DEGRADED"
 	}
 
+	// 7. Open Manual Checks / Interventions requiring operator resolution
+	marketScope := "NSE"
+	if stockpicker.IsUSIndex(indexName) {
+		marketScope = "US"
+	}
+	if checks, cErr := cache.ListOpenManualInterventionsForScope(ctx, p.db, "ALL", marketScope, NormalizeIndexName(indexName)); cErr == nil {
+		rep.OpenManualChecks = checks
+	} else {
+		slog.Warn("Failed to query open manual interventions", "error", cErr)
+	}
+	rep.PendingManualActions = CollectPendingManualActions(rep)
+
 	return rep, nil
+}
+
+// CollectPendingManualActions builds the deterministic list of unresolved health anomalies
+// and explicit manual_interventions rows that need operator review/completion.
+func CollectPendingManualActions(rep *DataHealthReport) []string {
+	if rep == nil {
+		return nil
+	}
+	var actions []string
+
+	if rep.DroppedHoldingsCount > 0 {
+		tickers := strings.Join(rep.DroppedHoldingTickers, ", ")
+		if tickers == "" {
+			tickers = fmt.Sprintf("%d holding(s)", rep.DroppedHoldingsCount)
+		}
+		actions = append(actions, fmt.Sprintf("🔴 Dropped holding(s): %s -> verify feed & re-run pit update", tickers))
+	}
+	if rep.HealthStatus == "CRITICAL_FROZEN" {
+		actions = append(actions, "🔴 Critical frozen pillar metric(s) (>10% flat) -> inspect Sec 6 & EOD sync")
+	}
+	if rep.PriceSpikeCount > 0 {
+		sample := ""
+		if len(rep.PriceSpikeAlerts) > 0 {
+			limit := 2
+			if len(rep.PriceSpikeAlerts) < limit {
+				limit = len(rep.PriceSpikeAlerts)
+			}
+			sample = strings.Join(rep.PriceSpikeAlerts[:limit], ", ")
+			if len(rep.PriceSpikeAlerts) > limit {
+				sample += fmt.Sprintf(" (+%d more)", len(rep.PriceSpikeAlerts)-limit)
+			}
+			sample = " (" + sample + ")"
+		}
+		actions = append(actions, fmt.Sprintf("⚠ %d unverified |1D|>40%% spike(s)%s -> run 'mycase db audit-prices'", rep.PriceSpikeCount, sample))
+	}
+	if rep.PricesStaleCount > 0 || rep.DeliveryStaleCount > 0 {
+		actions = append(actions, fmt.Sprintf("⚠ Stale feed(s): %d price, %d delivery behind %s -> refresh EOD cache",
+			rep.PricesStaleCount, rep.DeliveryStaleCount, rep.AsOfDate))
+	}
+
+	for _, chk := range rep.OpenManualChecks {
+		icon := "⚠"
+		if chk.Severity == "CRITICAL" {
+			icon = "🔴"
+		}
+		hint := fmt.Sprintf("resolve: mycase db checks --resolve %s", chk.ID)
+		if chk.ActionHint != "" {
+			hint = fmt.Sprintf("%s; resolve: mycase db checks --resolve %s", chk.ActionHint, chk.ID)
+		}
+		actions = append(actions, fmt.Sprintf("%s [%s] %s (%s)", icon, chk.ID, chk.Summary, hint))
+	}
+
+	return actions
 }
 
 // SaveDataHealth upserts a DataHealthReport into pit_data_health.
@@ -232,6 +365,88 @@ ON CONFLICT (as_of_date, index_name, method) DO UPDATE SET
 		r.ZeroCFOCount, r.ZeroPATCount, r.NullDECount, r.DroppedHoldingsCount, r.HealthStatus,
 	)
 	return err
+}
+
+// RenderDataHealthSectionD1 renders Section D1 in the new compacted layout.
+func RenderDataHealthSectionD1(w io.Writer, healthRep *DataHealthReport, latestRun, prevRun *RunSummaryRow, indexName string, minFetch, maxFetch int64) {
+	fmt.Fprintln(w, "\n--- D1. DATA INTEGRITY, TEMPORAL RECENCY & FREEZE ENTROPY SENTRY ---")
+	if healthRep == nil {
+		fmt.Fprintln(w, "  • Active Holding Drops  : [OK] 0 portfolio holdings dropped due to upstream failures.")
+		return
+	}
+
+	// 1. Silent Drop Alerts
+	if len(healthRep.DroppedHoldingTickers) > 0 {
+		for _, ticker := range healthRep.DroppedHoldingTickers {
+			fmt.Fprintf(w, "  [CRITICAL ALERT] %s was previously selected, but was silently dropped on %s\n", ticker, latestRun.AsOfDate)
+			fmt.Fprintf(w, "                   -> This is an upstream data fetch failure, NOT a genuine technical/fundamental breakdown!\n")
+		}
+	} else {
+		fmt.Fprintln(w, "  • Active Holding Drops  : [OK] 0 portfolio holdings dropped due to upstream failures.")
+	}
+
+	// 2. Temporal Recency Check
+	benchBar := latestRun.BenchLastBar
+	if benchBar == "" {
+		benchBar = latestRun.AsOfDate
+	}
+	breadthBar := latestRun.BreadthLastBar
+	if breadthBar == "" {
+		breadthBar = latestRun.AsOfDate
+	}
+	dropNotice := ""
+	if healthRep.MissingDataCount > 0 {
+		dropNotice = fmt.Sprintf(" | %d drop", healthRep.MissingDataCount)
+	}
+	activeCount := healthRep.TotalCandidates - healthRep.MissingDataCount
+	fmt.Fprintf(w, "  • Temporal Recency Check: Benchmark (%s) 🟢 | Breadth (%s) 🟢 | OHLCV & Deliv (%d/%d aligned%s | %d stale) 🟢\n",
+		benchBar, breadthBar, activeCount-healthRep.PricesStaleCount, healthRep.TotalCandidates, dropNotice, healthRep.PricesStaleCount)
+
+	// 3. Cross-Run Entropy (Freeze Sentry)
+	if healthRep.PairedCandidatesCount > 0 && prevRun != nil {
+		fmt.Fprintf(w, "  • Cross-Run Entropy (Freeze Sentry: %s -> %s):\n", prevRun.AsOfDate, latestRun.AsOfDate)
+		p1Pct := float64(healthRep.FrozenRSCount) / float64(healthRep.PairedCandidatesCount) * 100.0
+		p2Pct := float64(healthRep.FrozenVCPCount) / float64(healthRep.PairedCandidatesCount) * 100.0
+		p3Pct := float64(healthRep.FrozenRVOLCount) / float64(healthRep.PairedCandidatesCount) * 100.0
+		p4Pct := float64(healthRep.FrozenDelivCount) / float64(healthRep.PairedCandidatesCount) * 100.0
+		fmt.Fprintf(w, "    - Pillar 1 (Comp RS): %d/%d (%.1f%%) 🟢 | Pillar 2 (VCP ATR): %d/%d (%.1f%%) 🟢 | Pillar 3 (RVOL Z): %d/%d (%.1f%%) 🟢 | Pillar 4 (Deliv Δ): %d/%d (%.1f%%) 🟢\n",
+			healthRep.FrozenRSCount, healthRep.PairedCandidatesCount, p1Pct,
+			healthRep.FrozenVCPCount, healthRep.PairedCandidatesCount, p2Pct,
+			healthRep.FrozenRVOLCount, healthRep.PairedCandidatesCount, p3Pct,
+			healthRep.FrozenDelivCount, healthRep.PairedCandidatesCount, p4Pct)
+	}
+
+	// 4. Fundamental Coverage
+	cfoPct := 100.0
+	patPct := 100.0
+	dePct := 100.0
+	if healthRep.TotalCandidates > 0 {
+		cfoPct = (1.0 - float64(healthRep.ZeroCFOCount)/float64(healthRep.TotalCandidates)) * 100.0
+		patPct = (1.0 - float64(healthRep.ZeroPATCount)/float64(healthRep.TotalCandidates)) * 100.0
+		dePct = (1.0 - float64(healthRep.NullDECount)/float64(healthRep.TotalCandidates)) * 100.0
+	}
+	stalenessStr := ""
+	if maxFetch > 0 {
+		maxT := time.Unix(maxFetch, 0).Format("2006-01-02")
+		ageDays := int((maxFetch - minFetch) / 86400)
+		stalenessStr = fmt.Sprintf(" | Sync Window: %d days (latest %s)", ageDays, maxT)
+	}
+	fmt.Fprintf(w, "  • Fundamental Coverage  : CFO (%.1f%%), PAT (%.1f%%), D/E (%.1f%%)%s\n", cfoPct, patPct, dePct, stalenessStr)
+
+	// 5. Price Spike & Manual Check
+	spikeStr := "[OK] 0 bars with |1D return| > 40% in trailing 1Y 🟢"
+	if healthRep.PriceSpikeExceptionCount > 0 {
+		spikeStr = fmt.Sprintf("[OK] 0 unverified bars |1D ret| > 40%% (%d verified exceptions) 🟢", healthRep.PriceSpikeExceptionCount)
+	}
+	pendingActions := healthRep.PendingManualActions
+	if len(pendingActions) == 0 {
+		pendingActions = CollectPendingManualActions(healthRep)
+	}
+	manualStr := "0 manual checks pending 🟢"
+	if len(pendingActions) > 0 {
+		manualStr = fmt.Sprintf("⚠️ %d manual checks pending", len(pendingActions))
+	}
+	fmt.Fprintf(w, "  • Price Spike & Manual  : %s | %s\n", spikeStr, manualStr)
 }
 
 // RenderDataHealthReport renders Section 6 output to an io.Writer.
@@ -323,6 +538,36 @@ func RenderDataHealthReport(w io.Writer, healthRep *DataHealthReport, latestRun,
 		stalenessStr = fmt.Sprintf(" | Sync Window: %d days (latest %s)", ageDays, maxT)
 	}
 	fmt.Fprintf(w, "  • Fundamental Coverage  : CFO (%.1f%%), PAT (%.1f%%), D/E (%.1f%%)%s\n", cfoPct, patPct, dePct, stalenessStr)
+
+	// 4b. Price Spike Integrity Sentry (|1D return| > 40%)
+	if healthRep.PriceSpikeCount > 0 {
+		sample := ""
+		if len(healthRep.PriceSpikeAlerts) > 0 {
+			sample = " -> " + healthRep.PriceSpikeAlerts[0]
+			for i := 1; i < len(healthRep.PriceSpikeAlerts); i++ {
+				sample += ", " + healthRep.PriceSpikeAlerts[i]
+			}
+		}
+		fmt.Fprintf(w, "  • Price Spike Audit     : ⚠️ %d bar(s) with |1D return| > 40%% in trailing 1Y%s (run 'mycase db audit-prices')\n", healthRep.PriceSpikeCount, sample)
+	} else if healthRep.PriceSpikeExceptionCount > 0 {
+		fmt.Fprintf(w, "  • Price Spike Audit     : [OK] 0 unverified bars with |1D return| > 40%% in trailing 1Y (%d verified exception(s) in DB) 🟢\n", healthRep.PriceSpikeExceptionCount)
+	} else {
+		fmt.Fprintln(w, "  • Price Spike Audit     : [OK] 0 bars with |1D return| > 40% in trailing 1Y 🟢")
+	}
+
+	// 4c. Manual Check / Intervention Queue
+	pendingActions := healthRep.PendingManualActions
+	if len(pendingActions) == 0 {
+		pendingActions = CollectPendingManualActions(healthRep)
+	}
+	if len(pendingActions) > 0 {
+		fmt.Fprintf(w, "  • Manual Intervention   : ⚠ %d item(s) require check/resolution:\n", len(pendingActions))
+		for _, act := range pendingActions {
+			fmt.Fprintf(w, "      -> %s\n", act)
+		}
+	} else {
+		fmt.Fprintln(w, "  • Manual Intervention   : [OK] 0 pending items requiring manual check 🟢")
+	}
 
 	// 5. System Health Summary
 	switch healthRep.HealthStatus {

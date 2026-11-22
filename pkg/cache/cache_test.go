@@ -496,15 +496,15 @@ func TestIsFreshToday(t *testing.T) {
 	nowIST := time.Now().In(ist)
 	lastCutoff := marketdata.LastSettledEODTime(time.Now())
 
-	wantStartOfDay := (nowIST.Hour() < 21)
+	wantStartOfDay := (nowIST.Hour() < 17)
 	tests := []struct {
 		name      string
 		ticker    string
 		fetchedAt time.Time
 		want      bool
 	}{
-		// Unprefixed ticker resolves to the NSE clock (India, 21:00 IST) — the
-		// historical default behavior.
+		// Unprefixed ticker resolves to the NSE clock (India, 17:00 IST) — the
+		// default behavior.
 		{"NSE just now", "RELIANCE", time.Now(), true},
 		{"NSE start of today IST", "RELIANCE", time.Date(nowIST.Year(), nowIST.Month(), nowIST.Day(), 0, 0, 0, 0, ist), wantStartOfDay},
 		{"NSE before last settlement cutoff", "RELIANCE", lastCutoff.Add(-1 * time.Hour), false},

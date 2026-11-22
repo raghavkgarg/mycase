@@ -35,6 +35,7 @@ var PipelineCommand = &cli.Command{
 		&cli.StringFlag{Name: "index", Aliases: []string{"index-name", "i"}, Usage: "Index to pick stocks from (e.g. nifty50, smallcap250, sp500)"},
 		&cli.StringFlag{Name: "file", Aliases: []string{"f"}, Usage: "Path to custom CSV/XLSX file"},
 		&cli.StringFlag{Name: "strategy", Aliases: []string{"method", "m"}, Usage: "Scoring strategy (multibagger, earlymb, value, us_quality_momentum)"},
+		&cli.StringFlag{Name: "range", Usage: "Historical data range: 3mo, 6mo, 1y (default: 1y for earlymb, 3mo for others)"},
 		&cli.IntFlag{Name: "top", Aliases: []string{"top-n", "n"}, Usage: "Number of top stocks to pick"},
 		&cli.StringFlag{Name: "golden", Aliases: []string{"golden-copy"}, Usage: "Path to golden copy CSV for hysteresis and rebalancing band"},
 		&cli.IntFlag{Name: "capital", Usage: "Initial capital for performance simulation"},
@@ -46,6 +47,7 @@ var PipelineCommand = &cli.Command{
 		&cli.BoolFlag{Name: "no-sentry", Usage: "Disable Tier-3 Holding Sentry defense overlay"},
 		&cli.StringFlag{Name: "staged", Aliases: []string{"s"}, Usage: "Path to pre-production staged candidates CSV (default: data/pre_<golden>.csv)"},
 		&cli.BoolFlag{Name: "strict-sector", Usage: "Enforce strict sector caps in Sentry candidate substitution"},
+		&cli.BoolFlag{Name: "force", Aliases: []string{"F"}, Usage: "Force re-running stock pick calculation even if snapshot already exists"},
 	},
 	Action: runPipeline,
 	Commands: []*cli.Command{
@@ -106,6 +108,10 @@ func runPipeline(ctx context.Context, c *cli.Command) error {
 
 	if c.IsSet("strategy") {
 		cfg.Strategy = c.String("strategy")
+	}
+
+	if c.IsSet("range") {
+		cfg.Range = c.String("range")
 	}
 
 	if c.IsSet("top") {
@@ -260,13 +266,21 @@ func runPipeline(ctx context.Context, c *cli.Command) error {
 			}
 		}
 
+		rangeStr := "3mo"
+		if cfg.Range != "" {
+			rangeStr = cfg.Range
+		} else if cfg.Strategy == "earlymb" || cfg.Strategy == "early_multibagger" {
+			rangeStr = "1y"
+		}
+
 		var outputCSVs []string
 		for _, src := range sources {
 			outPath := filepath.Join("data", "candidates", "index_picks", fmt.Sprintf("%s_%s.csv", src.name, cfg.Strategy))
 			opts := &stockpicker.Options{
 				Method:                              cfg.Strategy,
 				TopN:                                cfg.TopN,
-				RangeStr:                            "3mo",
+				RangeStr:                            rangeStr,
+				Force:                               c.Bool("force"),
 				GoldenPath:                          cfg.GoldenCopyPath,
 				RebalanceTolerance:                  cfg.RebalanceTolerancePct,
 				HysteresisBuffer:                    cfg.HysteresisRankBuffer,
@@ -355,7 +369,8 @@ func runPipeline(ctx context.Context, c *cli.Command) error {
 				Tickers:                             combinedTickers,
 				Method:                              cfg.Strategy,
 				TopN:                                proposalTopN,
-				RangeStr:                            "3mo",
+				RangeStr:                            rangeStr,
+				Force:                               c.Bool("force"),
 				GoldenPath:                          cfg.GoldenCopyPath,
 				RebalanceTolerance:                  cfg.RebalanceTolerancePct,
 				HysteresisBuffer:                    cfg.HysteresisRankBuffer,
@@ -403,7 +418,8 @@ func runPipeline(ctx context.Context, c *cli.Command) error {
 				FilePath:                            outPath,
 				Method:                              cfg.Strategy,
 				TopN:                                cfg.TopN,
-				RangeStr:                            "3mo",
+				RangeStr:                            rangeStr,
+				Force:                               c.Bool("force"),
 				GoldenPath:                          cfg.GoldenCopyPath,
 				RebalanceTolerance:                  cfg.RebalanceTolerancePct,
 				HysteresisBuffer:                    cfg.HysteresisRankBuffer,
@@ -695,8 +711,10 @@ func runPipeline(ctx context.Context, c *cli.Command) error {
 		execChoice, _ := reader.ReadString('\n')
 		execChoice = strings.ToLower(strings.TrimSpace(execChoice))
 		if execChoice == "" || execChoice == "y" || execChoice == "yes" {
-			goldenBase := csvloader.GetUniverseName(cfg.GoldenCopyPath)
-			basketFile := config.DataPath(goldenBase + ".csv")
+			basketFile := cfg.GoldenCopyPath
+			if basketFile == "" {
+				basketFile = config.DataPath("basket.csv")
+			}
 			if err := runBasketWithParams(ctx, true, basketFile, false, "", false, cfg.Broker); err != nil {
 				return fmt.Errorf("step %d (basket): %w", stepCounter, err)
 			}

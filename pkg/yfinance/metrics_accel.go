@@ -99,3 +99,30 @@ func CalculateScoreAccel(currentScore float64, trailingScores []float64, poolSig
 	return res, nil
 }
 
+const (
+	// ScoreSmoothingSpotWeight is the spot RawScore weight in the 5-day score smoother.
+	ScoreSmoothingSpotWeight = 0.30
+	// ScoreSmoothingAvgWeight is the trailing 5-session average weight in the 5-day score smoother.
+	ScoreSmoothingAvgWeight = 0.70
+	// ScoreSmoothingMinSessions is the minimum prior Stage-1 sessions required before smoothing activates
+	// so brand-new Stage-1 entrants are scored without history lag.
+	ScoreSmoothingMinSessions = 3
+)
+
+// SmoothScore5D blends spot RawScore with the trailing 5-session average of unsmoothed spot scores
+// (0.30 * spot + 0.70 * avg5D) when at least ScoreSmoothingMinSessions prior Stage-1 sessions exist.
+func SmoothScore5D(currentSpotScore, avg5D float64, trailingSessions int) float64 {
+	if currentSpotScore <= 0.0 || trailingSessions < ScoreSmoothingMinSessions || avg5D <= 0.0 || math.IsNaN(avg5D) {
+		return currentSpotScore
+	}
+	blended := ScoreSmoothingSpotWeight*currentSpotScore + ScoreSmoothingAvgWeight*avg5D
+	if blended < 0.0 {
+		return 0.0
+	}
+	if blended > 100.0 {
+		return 100.0
+	}
+	return blended
+}
+
+

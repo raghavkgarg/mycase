@@ -179,3 +179,55 @@ VALUES
 		t.Errorf("expected non-empty rendered report")
 	}
 }
+
+func TestAnalyzeDailyGainers_UsesCanonicalLaunchpadGate(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "test_gainers_lp.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+
+	_, err = db.db.ExecContext(ctx, `
+INSERT INTO pit_runs (as_of_date, index_name, method, regime_multiplier, total_constituents, stage1_survivors, selected_count)
+VALUES
+    ('2026-08-24', 'niftytotalmarket', 'earlymb', 1.0, 10, 2, 0),
+    ('2026-08-25', 'niftytotalmarket', 'earlymb', 1.0, 10, 2, 0),
+    ('2026-08-26', 'niftytotalmarket', 'earlymb', 1.0, 10, 2, 0);
+CREATE TABLE IF NOT EXISTS prices (date DATE, ticker VARCHAR, close DOUBLE, volume BIGINT);
+CREATE TABLE IF NOT EXISTS fundamentals (ticker VARCHAR, raw_json VARCHAR);
+INSERT INTO prices (date, ticker, close, volume) VALUES
+    ('2026-08-25', 'NSE:LEGACYONLY', 100.0, 1000),
+    ('2026-08-26', 'NSE:LEGACYONLY', 110.0, 2000),
+    ('2026-08-25', 'NSE:CANONARMED', 100.0, 1000),
+    ('2026-08-26', 'NSE:CANONARMED', 108.0, 2000);
+INSERT INTO pit_candidate_scores
+    (as_of_date, index_name, method, ticker, sector, passed_stage1, raw_score, effective_score,
+     composite_rs, vcp_ratio, rvol_z_score, decayed_pp, delivery_delta, selected, final_weight)
+VALUES
+    ('2026-08-24', 'niftytotalmarket', 'earlymb', 'NSE:LEGACYONLY', 'Industrials', true, 30.0, 30.0, 0.25, 0.68, 1.0, 0.0, 0.07, false, 0.0),
+    ('2026-08-25', 'niftytotalmarket', 'earlymb', 'NSE:LEGACYONLY', 'Industrials', true, 34.0, 34.0, 0.25, 0.68, 1.0, 0.0, 0.07, false, 0.0),
+    ('2026-08-26', 'niftytotalmarket', 'earlymb', 'NSE:LEGACYONLY', 'Industrials', true, 36.0, 36.0, 0.25, 0.68, 1.0, 0.0, 0.07, false, 0.0),
+    ('2026-08-24', 'niftytotalmarket', 'earlymb', 'NSE:CANONARMED', 'Industrials', true, 30.0, 30.0, 0.25, 0.55, 1.0, 0.0, 0.07, false, 0.0),
+    ('2026-08-25', 'niftytotalmarket', 'earlymb', 'NSE:CANONARMED', 'Industrials', true, 34.0, 34.0, 0.25, 0.55, 1.0, 0.0, 0.07, false, 0.0),
+    ('2026-08-26', 'niftytotalmarket', 'earlymb', 'NSE:CANONARMED', 'Industrials', true, 36.0, 36.0, 0.25, 0.55, 1.0, 0.0, 0.07, false, 0.0);
+`)
+	if err != nil {
+		t.Fatalf("seed db: %v", err)
+	}
+
+	report, err := db.AnalyzeDailyGainers(ctx, "2026-08-26", "2026-08-25", "niftytotalmarket", "earlymb", nil)
+	if err != nil {
+		t.Fatalf("AnalyzeDailyGainers: %v", err)
+	}
+	lpStates := make(map[string]string)
+	for _, r := range report.QualifiedGainers {
+		lpStates[r.Ticker] = r.LPStateT1
+	}
+	if lpStates["NSE:LEGACYONLY"] == StateLaunchpadArmed {
+		t.Errorf("legacy VCP=0.68 Deliv=7%% must not classify as LAUNCHPAD-ARMED")
+	}
+	if lpStates["NSE:CANONARMED"] != StateLaunchpadArmed {
+		t.Errorf("canonical Lane 1 VCP=0.55 Deliv=7%% RS=25%% (+4pt 1D) must classify as LAUNCHPAD-ARMED, got %q", lpStates["NSE:CANONARMED"])
+	}
+}

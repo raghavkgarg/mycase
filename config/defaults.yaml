@@ -25,7 +25,7 @@ system:
     enable_drift: true      # daily portfolio drift check
     enable_rebalance: true  # periodic rebalance proposal
     eod_methods: "earlymb,multibagger" # strategies for daily EOD screening
-    close_offset_min: 15    # minutes after close to trigger runs
+    close_offset_min: 30    # minutes after close/cutoff (17:00 IST) to trigger runs -> 17:30 IST
     max_run_min: 20         # run deadline to release DuckDB lock
     fail_alert_after: 3     # alert threshold for consecutive failures
     enable_report: true

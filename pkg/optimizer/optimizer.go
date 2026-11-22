@@ -44,8 +44,22 @@ func OptimizeFreshBuy(
 		}
 	}
 
-	// Add exit sell proceeds to total investment budget so freed capital is deployed into active targets
-	effectiveInvestment := totalInvestment + exitSellProceeds
+	// Calculate total active target weight
+	sumActiveWeights := 0.0
+	for _, inst := range basketKeys {
+		w := basket[inst]
+		if w > 0.0 {
+			sumActiveWeights += w
+		}
+	}
+
+	// If the portfolio specifies a cash reserve (sum of active weights < 1.0, e.g. 0.20 equity / 0.80 cash),
+	// only deploy the equity proportion of the total investment capital.
+	effectiveInvestment := totalInvestment
+	if sumActiveWeights > 0.0 && sumActiveWeights < 0.999 {
+		effectiveInvestment = totalInvestment * sumActiveWeights
+	}
+	effectiveInvestment += exitSellProceeds
 
 	// Calculate baseline cost (initial 1 share for items not owned among active stocks)
 	baselineCost := 0.0

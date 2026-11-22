@@ -167,7 +167,7 @@ ORDER BY dt ASC;
 		candQuery := `
 SELECT 
     s.ticker,
-    s.raw_score,
+    COALESCE(NULLIF(s.smoothed_score, 0.0), s.raw_score) AS rank_score,
     p0.close AS p0_close,
     ph.close AS ph_close
 FROM v_pit_candidate_scores s
@@ -492,7 +492,7 @@ WHERE s.as_of_date = ?
 		summarizePillarRhos(rhosVCP, horizon, "Pillar 2: VCP Base Tightness", "Volatility Coil Pre-Breakout"),
 		summarizePillarRhos(rhosDeliv, horizon, "Pillar 4: Institutional Deliv Δ", "Single-Day Accumulation Spike"),
 		summarizePillarRhos(rhosRVOL, horizon, "Pillar 3: RVOL Footprint", "Short-Term Shock / Exhaustion"),
-		summarizePillarRhos(rhosRaw, horizon, "Integrated Raw Score", "Full Multi-Factor Model"),
+		summarizePillarRhos(rhosRaw, horizon, "Integrated Raw Score (Spot)", "Unsmoothed Multi-Factor Model"),
 	}
 
 	return pillars, nil

@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
+
+	"github.com/raghavkgarg/mycase/pkg/stockpicker"
 )
 
 // deriveShiftDriver analyzes component deltas to describe why a candidate's score shifted.
@@ -100,26 +103,48 @@ func (p *DB) AnalyzeTrajectoryShifts(ctx context.Context, asOfDate, prevAsOfDate
 	}
 
 	shiftsQuery := `
+WITH p_lag AS (
+    SELECT ticker, date, close,
+           LAG(close, 1) OVER (PARTITION BY ticker ORDER BY date) as prev_close
+    FROM prices
+    WHERE date <= ?
+),
+p_window AS (
+    SELECT ticker, date, close,
+           AVG(close) OVER (PARTITION BY ticker ORDER BY date ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) as sma20,
+           AVG(ABS(close - prev_close)) OVER (PARTITION BY ticker ORDER BY date ROWS BETWEEN 9 PRECEDING AND CURRENT ROW) as atr10
+    FROM p_lag
+)
 SELECT 
     curr.ticker,
     COALESCE(NULLIF(curr.sector, ''), 'Unknown'),
     prev.raw_score,
     curr.raw_score,
     curr.raw_score - prev.raw_score as diff,
-    COALESCE(CASE WHEN p_prev.close > 0 THEN ((p_curr.close - p_prev.close) / p_prev.close) * 100.0 ELSE 0.0 END, 0.0) as price_change_pct,
+    COALESCE(CASE WHEN pw_prev.close > 0 THEN ((pw_curr.close - pw_prev.close) / pw_prev.close) * 100.0 ELSE 0.0 END, 0.0) as price_change_pct,
     curr.vcp_ratio,
     curr.composite_rs,
     curr.delivery_delta,
     COALESCE(prev.vcp_ratio, curr.vcp_ratio),
     COALESCE(prev.composite_rs, curr.composite_rs),
-    COALESCE(prev.delivery_delta, curr.delivery_delta)
+    COALESCE(prev.delivery_delta, curr.delivery_delta),
+    COALESCE(pw_curr.close, 0.0),
+    COALESCE(pw_curr.sma20, 0.0),
+    COALESCE(pw_curr.atr10, 0.0),
+    COALESCE(pw_prev.close, 0.0),
+    COALESCE(pw_prev.sma20, 0.0),
+    COALESCE(pw_prev.atr10, 0.0),
+    COALESCE(sh_curr.shadow_base_mult, 1.0),
+    COALESCE(sh_prev.shadow_base_mult, 1.0)
 FROM v_pit_candidate_scores curr
 JOIN v_pit_candidate_scores prev 
   ON curr.ticker = prev.ticker 
  AND curr.index_name = prev.index_name 
  AND curr.method = prev.method
-LEFT JOIN prices p_prev ON curr.ticker = p_prev.ticker AND p_prev.date = prev.as_of_date
-LEFT JOIN prices p_curr ON curr.ticker = p_curr.ticker AND p_curr.date = curr.as_of_date
+LEFT JOIN p_window pw_prev ON curr.ticker = pw_prev.ticker AND pw_prev.date = prev.as_of_date
+LEFT JOIN p_window pw_curr ON curr.ticker = pw_curr.ticker AND pw_curr.date = curr.as_of_date
+LEFT JOIN stage1_shadow_results sh_curr ON curr.ticker = sh_curr.ticker AND sh_curr.as_of_date = curr.as_of_date AND curr.index_name = sh_curr.index_name AND curr.method = sh_curr.method
+LEFT JOIN stage1_shadow_results sh_prev ON prev.ticker = sh_prev.ticker AND sh_prev.as_of_date = prev.as_of_date AND prev.index_name = sh_prev.index_name AND prev.method = sh_prev.method
 WHERE curr.as_of_date = ? 
   AND prev.as_of_date = ?
   AND curr.index_name = ? 
@@ -133,7 +158,7 @@ WHERE curr.as_of_date = ?
   AND ABS(curr.raw_score - prev.raw_score) >= 4.0
 ORDER BY diff DESC;
 `
-	shiftRows, err := p.db.QueryContext(ctx, shiftsQuery, asOfDate, prevAsOfDate, indexName, method)
+	shiftRows, err := p.db.QueryContext(ctx, shiftsQuery, asOfDate, asOfDate, prevAsOfDate, indexName, method)
 	if err != nil {
 		return nil, fmt.Errorf("querying trajectory shifts: %w", err)
 	}
@@ -142,8 +167,38 @@ ORDER BY diff DESC;
 	for shiftRows.Next() {
 		var ticker, sec string
 		var prevScore, currScore, diff, priceChg, vcp, rs, deliv, prevVCP, prevRS, prevDeliv float64
-		if err := shiftRows.Scan(&ticker, &sec, &prevScore, &currScore, &diff, &priceChg, &vcp, &rs, &deliv, &prevVCP, &prevRS, &prevDeliv); err == nil {
-			driver := deriveShiftDriver(diff, priceChg, vcp, prevVCP, rs, prevRS, deliv, prevDeliv)
+		var currClose, currSMA, currATR, prevClose, prevSMA, prevATR, currBaseMult, prevBaseMult float64
+		if err := shiftRows.Scan(&ticker, &sec, &prevScore, &currScore, &diff, &priceChg, &vcp, &rs, &deliv, &prevVCP, &prevRS, &prevDeliv,
+			&currClose, &currSMA, &currATR, &prevClose, &prevSMA, &prevATR, &currBaseMult, &prevBaseMult); err == nil {
+			currPivZ := 0.0
+			if currATR > 0 {
+				currPivZ = (currClose - currSMA) / currATR
+			}
+			prevPivZ := 0.0
+			if prevATR > 0 {
+				prevPivZ = (prevClose - prevSMA) / prevATR
+			}
+			currPivD := stockpicker.CalculatePivotProximityDampener(currClose, currSMA, currATR)
+			prevPivD := stockpicker.CalculatePivotProximityDampener(prevClose, prevSMA, prevATR)
+
+			attr := AttributeScoreShift(
+				currScore, prevScore,
+				priceChg,
+				vcp, prevVCP,
+				deliv, prevDeliv,
+				currPivD, prevPivD,
+				currPivZ, prevPivZ,
+				currBaseMult, prevBaseMult,
+				rs, prevRS,
+			)
+			driver := attr.PrimaryDriver
+			if attr.SecondaryDriver != "" && attr.SecondaryDriver != "Flow Neutral" {
+				if driver == "FACTOR-DRIFT" {
+					driver = attr.SecondaryDriver
+				} else {
+					driver = fmt.Sprintf("%s | %s", attr.PrimaryDriver, attr.SecondaryDriver)
+				}
+			}
 			item := TrajectoryShiftItem{
 				Ticker:        ticker,
 				Sector:        sec,
@@ -176,7 +231,91 @@ ORDER BY diff DESC;
 	return report, nil
 }
 
-// RenderTrajectoryShiftsReport formats Section 5 output to an io.Writer.
+// DetectSectorDistributionAlerts groups decliners by sector where negative shift driver
+// contains Pivot Overextended, RS Decay, or Deliv Outflow. If count >= 3, an alert is triggered.
+func DetectSectorDistributionAlerts(decliners []TrajectoryShiftItem) ([]string, map[string][]string) {
+	sectorMap := make(map[string][]string)
+	for _, d := range decliners {
+		driver := d.ShiftDriver
+		if strings.Contains(driver, "Pivot Overextended") ||
+			strings.Contains(driver, "PIVOT-OVEREXTENDED") ||
+			strings.Contains(driver, "RS Decay") ||
+			strings.Contains(driver, "RS-DECAY") ||
+			strings.Contains(driver, "Deliv Outflow") ||
+			strings.Contains(driver, "DELIVERY-FLIGHT") {
+			sec := d.Sector
+			if sec == "" {
+				sec = "Unknown"
+			}
+			sectorMap[sec] = append(sectorMap[sec], d.Ticker)
+		}
+	}
+	var alerts []string
+	alertDetails := make(map[string][]string)
+	for sec, tickers := range sectorMap {
+		if len(tickers) >= 3 {
+			alerts = append(alerts, sec)
+			alertDetails[sec] = tickers
+		}
+	}
+	sort.Strings(alerts)
+	return alerts, alertDetails
+}
+
+// RenderTrajectoryShiftsSectionA5 renders Part A5.
+func RenderTrajectoryShiftsSectionA5(w io.Writer, report *TrajectoryShiftReport) {
+	fmt.Fprintf(w, "\n--- A5. SIGNIFICANT SCORE SHIFTS & VELOCITY SENTRY (|Δ| >= 4.0 pts: %s -> %s) ---\n", report.PrevAsOfDate, report.AsOfDate)
+	if report.CalibrationNotice {
+		fmt.Fprintln(w, "  🚨 [CALIBRATION NOTICE] Runs span Pillar 4 methodology upgrade (uncalibrated -> calibrated).")
+		fmt.Fprintln(w, "     Negative score shifts reflect removal of legacy delivery subsidy, not technical breakdown.")
+		fmt.Fprintln(w)
+	}
+
+	if report.TotalShifts == 0 {
+		fmt.Fprintln(w, "  No candidates experienced score shifts >= 4.0 pts between consecutive runs.")
+		return
+	}
+
+	fmt.Fprintf(w, "  Total Kinetic Shifts (|Δ| >= 4.0 pts): %d candidates (%d gainers, %d decliners)\n\n", report.TotalShifts, len(report.Gainers), len(report.Decliners))
+
+	printShiftTable := func(subTitle string, list []TrajectoryShiftItem, limit int, hasGap bool) {
+		if len(list) == 0 {
+			return
+		}
+		fmt.Fprintf(w, "  ▶ %s:\n", subTitle)
+		fmt.Fprintf(w, "  %-15s | %-16s | %-10s | %-10s | %-12s | %-11s | %-8s | %-8s | %-9s | %s\n",
+			"Ticker", "Sector", "Prev Score", "Curr Score", "Score Shift", "% Price Chg", "VCP ATR", "Comp RS", "1D DelivΔ", "Shift Driver")
+		fmt.Fprintln(w, "  ---------------------------------------------------------------------------------------------------------------------------------------------")
+		n := len(list)
+		if limit > 0 && n > limit {
+			n = limit
+		}
+		for i := 0; i < n; i++ {
+			r := list[i]
+			fmt.Fprintf(w, "  %-15s | %-16s | %10.1f | %10.1f | %+10.1fpt | %+10.2f%% | %8.2f | %+7.1f%% | %+8.1f%% | %s\n",
+				r.Ticker, formatConciseSector(r.Sector), r.PrevScore, r.CurrScore, r.ScoreShift, r.PriceChange, r.VCPRatio, r.CompositeRS*100.0, r.DeliveryDelta*100.0, r.ShiftDriver)
+		}
+		if hasGap {
+			fmt.Fprintln(w)
+		}
+	}
+
+	printShiftTable("Top Positive Score Gainers (Institutional Accumulation & Base Tightening)", report.Gainers, 10, true)
+
+	alerts, alertDetails := DetectSectorDistributionAlerts(report.Decliners)
+	report.SectorAlerts = alerts
+	for _, sec := range alerts {
+		tickers := alertDetails[sec]
+		fmt.Fprintf(w, "  ⚠ SECTOR DISTRIBUTION ALERT: %s (%d names: %s hitting Distribution Drivers)\n",
+			sec, len(tickers), strings.Join(tickers, ", "))
+	}
+	if len(alerts) > 0 {
+		fmt.Fprintln(w)
+	}
+
+	printShiftTable("Top Negative Score Decliners (Early-Warning Distribution / Overextension Guard)", report.Decliners, 10, false)
+	fmt.Fprintln(w, "  * Shift Driver Convention: All deltas Δ = Curr - Prev. VCP Loose (+Δ) / Tight (-Δ). Deliv Inflow (+Δ) / Outflow (-Δ).")
+}
 func RenderTrajectoryShiftsReport(w io.Writer, report *TrajectoryShiftReport) {
 	fmt.Fprintf(w, "\n--- 5. SIGNIFICANT SCORE SHIFTS & TRAJECTORY (|Δ| >= 4.0 pts: %s -> %s) ---\n", report.PrevAsOfDate, report.AsOfDate)
 	if report.CalibrationNotice {
@@ -192,7 +331,7 @@ func RenderTrajectoryShiftsReport(w io.Writer, report *TrajectoryShiftReport) {
 
 	fmt.Fprintf(w, "  Total Shifts (|Δ| >= 4.0 pts): %d candidates (%d gainers, %d decliners)\n\n", report.TotalShifts, len(report.Gainers), len(report.Decliners))
 
-	printShiftTable := func(subTitle string, list []TrajectoryShiftItem, limit int) {
+	printShiftTable := func(subTitle string, list []TrajectoryShiftItem, limit int, hasGap bool) {
 		if len(list) == 0 {
 			return
 		}
@@ -209,11 +348,13 @@ func RenderTrajectoryShiftsReport(w io.Writer, report *TrajectoryShiftReport) {
 			fmt.Fprintf(w, "  %-15s | %-16s | %10.1f | %10.1f | %+10.1fpt | %+10.2f%% | %8.2f | %+7.1f%% | %+8.1f%% | %s\n",
 				r.Ticker, formatConciseSector(r.Sector), r.PrevScore, r.CurrScore, r.ScoreShift, r.PriceChange, r.VCPRatio, r.CompositeRS*100.0, r.DeliveryDelta*100.0, r.ShiftDriver)
 		}
-		fmt.Fprintln(w)
+		if hasGap {
+			fmt.Fprintln(w)
+		}
 	}
 
-	printShiftTable("Top Positive Score Gainers", report.Gainers, 10)
-	printShiftTable("Top Negative Score Decliners", report.Decliners, 10)
+	printShiftTable("Top Positive Score Gainers", report.Gainers, 10, true)
+	printShiftTable("Top Negative Score Decliners", report.Decliners, 10, false)
 	fmt.Fprintln(w, "  * Shift Driver Convention: All deltas Δ = Curr - Prev. VCP Loose (+Δ) / Tight (-Δ). Deliv Inflow (+Δ) / Outflow (-Δ).")
 }
 

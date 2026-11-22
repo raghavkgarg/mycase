@@ -119,3 +119,31 @@ func TestCleanIntradayNoise_HistoricalAsOfDate(t *testing.T) {
 		t.Errorf("expected latest bar close 20.0, got %.1f", h.Closes[1])
 	}
 }
+
+func TestSanitizePhantomHolidayBars(t *testing.T) {
+	h := &HistoricalData{
+		Timestamps: []int64{100, 200, 300, 400},
+		Opens:      []float64{580.0, 2869.20, 573.84, 542.0},
+		Closes:     []float64{573.84, 2869.20, 546.10, 541.74},
+		Volumes:    []float64{466765, 0, 392060, 1204725},
+	}
+	SanitizePhantomHolidayBars("NSE:KMEW", h)
+	if len(h.Closes) != 3 {
+		t.Fatalf("expected 3 clean bars after dropping zero-volume phantom spike, got %d (%v)", len(h.Closes), h.Closes)
+	}
+	if h.Closes[1] != 546.10 {
+		t.Errorf("expected second remaining bar 546.10, got %.2f", h.Closes[1])
+	}
+
+	// Index series must not be stripped even when volume is 0.
+	idx := &HistoricalData{
+		Timestamps: []int64{100, 200},
+		Opens:      []float64{100.0, 160.0},
+		Closes:     []float64{100.0, 160.0},
+		Volumes:    []float64{0, 0},
+	}
+	SanitizePhantomHolidayBars("^NSEI", idx)
+	if len(idx.Closes) != 2 {
+		t.Errorf("expected index bars untouched, got len %d", len(idx.Closes))
+	}
+}

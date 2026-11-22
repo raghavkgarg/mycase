@@ -502,7 +502,7 @@ SELECT
     COALESCE(r.holdings_recorded, false),
     COUNT(CASE WHEN s.outcome = 'SELECTED' THEN 1 END)          AS cnt_selected,
     COUNT(CASE WHEN s.outcome = 'HYST_KEPT' THEN 1 END)         AS cnt_hyst_kept,
-    COUNT(CASE WHEN s.outcome = 'HURDLE_REJECT' THEN 1 END)     AS cnt_hurdle_reject,
+    COUNT(CASE WHEN s.outcome IN ('HURDLE_REJECT', 'SPOT_DEFICIT') THEN 1 END) AS cnt_hurdle_reject,
     COUNT(CASE WHEN s.outcome = 'CAP_DROP' THEN 1 END)          AS cnt_cap_drop,
     COUNT(CASE WHEN s.outcome = 'RANK_DROP' THEN 1 END)         AS cnt_rank_drop,
     COUNT(CASE WHEN s.outcome = 'EQUITY_CUT' THEN 1 END)        AS cnt_equity_cut,

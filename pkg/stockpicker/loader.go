@@ -417,11 +417,24 @@ func LoadConstituents(filePath, indexName string) (*TickersSource, error) {
 	}, nil
 }
 
-// FetchHistoricalPrices concurrently retrieves historical price data for the tickers,
+// FetchHistoricalPrices concurrently retrieves 1y historical price data for the tickers,
 // with automatic retry passes and backoff for failed fetches.
 // Returns: (fullHistory, activeKeys, failedKeys)
 func FetchHistoricalPrices(ctx context.Context, rawTickers []string) (map[string]*yfinance.HistoricalData, []string, []string) {
-	slog.InfoContext(ctx, "prices.fetch_start", "range", "1y", "count", len(rawTickers))
+	return fetchHistoricalPricesWithFetcherRange(ctx, nil, rawTickers, "1y")
+}
+
+// fetchHistoricalPricesWithFetcherRange retrieves rangeStr historical price data through fetcher
+// (or directly via yfinance when fetcher is nil), with multi-pass exponential backoff retries.
+func fetchHistoricalPricesWithFetcherRange(ctx context.Context, fetcher PriceSource, rawTickers []string, rangeStr string) (map[string]*yfinance.HistoricalData, []string, []string) {
+	if rangeStr == "" {
+		rangeStr = "1y"
+	}
+	srcTag := "yfinance"
+	if fetcher != nil {
+		srcTag = "router"
+	}
+	slog.InfoContext(ctx, "prices.fetch_start", "range", rangeStr, "count", len(rawTickers), "source", srcTag)
 	type fetchJob struct {
 		ticker string
 	}
@@ -439,7 +452,13 @@ func FetchHistoricalPrices(ctx context.Context, rawTickers []string) (map[string
 		for range workerCount {
 			wg.Go(func() {
 				for job := range jobs {
-					hist, err := yfinance.FetchHistoricalDataWithTimestamps(ctx, job.ticker, "1y")
+					var hist *yfinance.HistoricalData
+					var err error
+					if fetcher != nil {
+						hist, err = fetcher.FetchHistoricalDataWithTimestamps(ctx, job.ticker, rangeStr)
+					} else {
+						hist, err = yfinance.FetchHistoricalDataWithTimestamps(ctx, job.ticker, rangeStr)
+					}
 					results <- fetchResult{ticker: job.ticker, hist: hist, err: err}
 				}
 			})
@@ -481,7 +500,7 @@ func FetchHistoricalPrices(ctx context.Context, rawTickers []string) (map[string
 	backoffs := []time.Duration{1500 * time.Millisecond, 3000 * time.Millisecond}
 retryLoop:
 	for retry := 0; retry < maxRetries && len(pendingRetries) > 0; retry++ {
-		slog.WarnContext(ctx, "prices.retry", "pending", len(pendingRetries), "attempt", retry+1, "max", maxRetries, "backoff", backoffs[retry].String())
+		slog.WarnContext(ctx, "prices.retry", "pending", len(pendingRetries), "attempt", retry+1, "max", maxRetries, "backoff", backoffs[retry].String(), "source", srcTag)
 		select {
 		case <-ctx.Done():
 			break retryLoop
@@ -500,9 +519,9 @@ retryLoop:
 	sort.Strings(activeKeys)
 	sort.Strings(failedKeys)
 
-	slog.InfoContext(ctx, "prices.fetch_complete", "active", len(activeKeys), "total", len(rawTickers))
+	slog.InfoContext(ctx, "prices.fetch_complete", "active", len(activeKeys), "total", len(rawTickers), "source", srcTag)
 
-	if len(failedKeys) > 0 {
+	if len(failedKeys) > 0 && len(rawTickers) > 0 {
 		failPct := float64(len(failedKeys)) * 100.0 / float64(len(rawTickers))
 		sampleCount := min(len(failedKeys), 10)
 		if failPct >= 5.0 {
@@ -518,107 +537,22 @@ retryLoop:
 	return fullHistory, activeKeys, failedKeys
 }
 
-// fetchHistoricalPricesWithFetcher is like FetchHistoricalPrices but routes through a PriceSource,
-// with multi-pass exponential backoff retries for failed tickers.
-func fetchHistoricalPricesWithFetcher(ctx context.Context, fetcher PriceSource, rawTickers []string) (map[string]*yfinance.HistoricalData, []string, []string) {
-	slog.InfoContext(ctx, "prices.fetch_start", "range", "1y", "count", len(rawTickers), "source", "router")
-	type fetchJob struct {
-		ticker string
-	}
-	type fetchResult struct {
-		err    error
-		hist   *yfinance.HistoricalData
-		ticker string
-	}
-
-	runBatch := func(tickers []string, workerCount int) ([]fetchResult, []string) {
-		jobs := make(chan fetchJob, len(tickers))
-		results := make(chan fetchResult, len(tickers))
-		var wg sync.WaitGroup
-
-		for range workerCount {
-			wg.Go(func() {
-				for job := range jobs {
-					hist, err := fetcher.FetchHistoricalDataWithTimestamps(ctx, job.ticker, "1y")
-					results <- fetchResult{ticker: job.ticker, hist: hist, err: err}
-				}
-			})
-		}
-
-		for _, t := range tickers {
-			jobs <- fetchJob{ticker: t}
-		}
-		close(jobs)
-
-		go func() {
-			wg.Wait()
-			close(results)
-		}()
-
-		var succeeded []fetchResult
-		var failed []string
-		for res := range results {
-			if res.err == nil && res.hist != nil && len(res.hist.Closes) >= 2 {
-				succeeded = append(succeeded, res)
-			} else {
-				failed = append(failed, res.ticker)
-			}
-		}
-		return succeeded, failed
-	}
-
-	// Initial concurrent pass (15 workers)
-	fullHistory := make(map[string]*yfinance.HistoricalData)
-	var activeKeys []string
-	succeeded, pendingRetries := runBatch(rawTickers, 15)
-	for _, res := range succeeded {
-		fullHistory[res.ticker] = res.hist
-		activeKeys = append(activeKeys, res.ticker)
-	}
-
-	// Retry passes with exponential backoff (up to 2 passes with smaller worker pool)
-	maxRetries := 2
-	backoffs := []time.Duration{1500 * time.Millisecond, 3000 * time.Millisecond}
-retryLoop:
-	for retry := 0; retry < maxRetries && len(pendingRetries) > 0; retry++ {
-		slog.WarnContext(ctx, "prices.retry", "pending", len(pendingRetries), "attempt", retry+1, "max", maxRetries, "backoff", backoffs[retry].String(), "source", "router")
-		select {
-		case <-ctx.Done():
-			break retryLoop
-		case <-time.After(backoffs[retry]):
-		}
-
-		retriedSucceeded, stillFailed := runBatch(pendingRetries, 5)
-		for _, res := range retriedSucceeded {
-			fullHistory[res.ticker] = res.hist
-			activeKeys = append(activeKeys, res.ticker)
-		}
-		pendingRetries = stillFailed
-	}
-
-	failedKeys := pendingRetries
-	sort.Strings(activeKeys)
-	sort.Strings(failedKeys)
-
-	slog.InfoContext(ctx, "prices.fetch_complete", "active", len(activeKeys), "total", len(rawTickers), "source", "router")
-	return fullHistory, activeKeys, failedKeys
-}
-
-// FetchBenchmarkPricesResilient fetches benchmark prices with retry backoff and persistent database fallback.
-func FetchBenchmarkPricesResilient(ctx context.Context, fetcher PriceSource, benchSym, rangeStr string) ([]float64, error) {
+// FetchBenchmarkDataResilient fetches benchmark historical OHLCV + timestamps with retry backoff
+// and persistent DuckDB fallback so downstream RS alignment never loses bar dates.
+func FetchBenchmarkDataResilient(ctx context.Context, fetcher PriceSource, benchSym, rangeStr string) (*yfinance.HistoricalData, error) {
 	slog.InfoContext(ctx, "pick.benchmark_fetch", "symbol", benchSym, "range", rangeStr)
-	var benchmarkPrices []float64
+	var benchHist *yfinance.HistoricalData
 	var fetchErr error
 
 	backoffs := []time.Duration{1000 * time.Millisecond, 2000 * time.Millisecond, 4000 * time.Millisecond}
 	for attempt := range 3 {
 		if fetcher != nil {
-			benchmarkPrices, fetchErr = fetcher.FetchHistoricalPrices(ctx, benchSym, rangeStr)
+			benchHist, fetchErr = fetcher.FetchHistoricalDataWithTimestamps(ctx, benchSym, rangeStr)
 		} else {
-			benchmarkPrices, fetchErr = yfinance.FetchHistoricalPrices(ctx, benchSym, rangeStr)
+			benchHist, fetchErr = yfinance.FetchHistoricalDataWithTimestamps(ctx, benchSym, rangeStr)
 		}
-		if fetchErr == nil && len(benchmarkPrices) >= 2 {
-			return benchmarkPrices, nil
+		if fetchErr == nil && benchHist != nil && len(benchHist.Closes) >= 2 {
+			return benchHist, nil
 		}
 		if attempt < len(backoffs)-1 {
 			slog.WarnContext(ctx, "pick.benchmark_fetch_retry", "symbol", benchSym, "attempt", attempt+1, "err", fetchErr)
@@ -644,25 +578,36 @@ func FetchBenchmarkPricesResilient(ctx context.Context, fetcher PriceSource, ben
 	}
 
 	if c != nil {
-		query := `SELECT close FROM prices WHERE ticker = ? ORDER BY date ASC`
+		query := `SELECT COALESCE(NULLIF(ts, 0), epoch(date::TIMESTAMP)::BIGINT), close FROM prices WHERE ticker = ? ORDER BY date ASC`
 		rows, qErr := c.Conn().QueryContext(ctx, query, benchSym)
 		if qErr == nil {
 			defer rows.Close()
-			var closes []float64
+			hist := &yfinance.HistoricalData{}
 			for rows.Next() {
+				var ts int64
 				var cl float64
-				if err := rows.Scan(&cl); err == nil {
-					closes = append(closes, cl)
+				if err := rows.Scan(&ts, &cl); err == nil {
+					hist.Timestamps = append(hist.Timestamps, ts)
+					hist.Closes = append(hist.Closes, cl)
 				}
 			}
-			if len(closes) >= 2 {
-				slog.WarnContext(ctx, "pick.benchmark_fallback_db", "symbol", benchSym, "bars", len(closes), "network_err", fetchErr)
-				return closes, nil
+			if len(hist.Closes) >= 2 {
+				slog.WarnContext(ctx, "pick.benchmark_fallback_db", "symbol", benchSym, "bars", len(hist.Closes), "network_err", fetchErr)
+				return hist, nil
 			}
 		}
 	}
 
 	return nil, fmt.Errorf("failed to fetch benchmark %s: %w", benchSym, fetchErr)
+}
+
+// FetchBenchmarkPricesResilient fetches benchmark prices with retry backoff and persistent database fallback.
+func FetchBenchmarkPricesResilient(ctx context.Context, fetcher PriceSource, benchSym, rangeStr string) ([]float64, error) {
+	hist, err := FetchBenchmarkDataResilient(ctx, fetcher, benchSym, rangeStr)
+	if err != nil {
+		return nil, err
+	}
+	return hist.Closes, nil
 }
 
 // GetBenchmarkAndSlicedPrices fetches benchmark prices and aligns stock prices with benchmark range.

@@ -244,25 +244,185 @@ def save_cached_delivery(sym: str, records: list):
 def get_expected_latest_delivery_date() -> str:
     """
     Returns the expected latest settled trading date in YYYY-MM-DD for NSE delivery data.
-    NSE delivery reports are published daily after market close (by ~18:30 IST).
+    NSE delivery reports (MTO) and Price Bhavcopy are published daily after market close by ~17:00 IST.
     """
     now = datetime.now()
     if now.weekday() == 5:  # Saturday -> Friday
         expected = now - timedelta(days=1)
     elif now.weekday() == 6:  # Sunday -> Friday
         expected = now - timedelta(days=2)
-    elif now.weekday() == 0 and (now.hour < 18 or (now.hour == 18 and now.minute < 30)):  # Monday pre-close -> Friday
+    elif now.weekday() == 0 and (now.hour < 17 or (now.hour == 17 and now.minute < 15)):  # Monday pre-17:15 -> Friday
         expected = now - timedelta(days=3)
-    elif now.hour < 18 or (now.hour == 18 and now.minute < 30):  # Tue-Fri pre-close -> yesterday
+    elif now.hour < 17 or (now.hour == 17 and now.minute < 15):  # Tue-Fri pre-17:15 -> yesterday
         expected = now - timedelta(days=1)
-    else:  # Weekday post-close -> today
+    else:  # Weekday post-17:15 -> today
         expected = now
     return expected.strftime("%Y-%m-%d")
 
 
-def fetch_single_delivery(sym: str, period: str = "3M") -> dict:
+def sync_bhavcopy_delivery_bulk(symbols: list, target_date: str = None) -> int:
+    """
+    Downloads official NSE EOD delivery data for target_date and fast-updates the local delivery cache.
+    Sources:
+      1. Primary (available ~16:53 IST): MTO_DDMMYYYY.DAT (delivery) + BhavCopy_NSE_CM (OHLCV).
+      2. Secondary (available ~22:00 IST): sec_bhavdata_full_DDMMYYYY.csv via nselib.
+    Returns the count of successfully updated symbols.
+    """
+    target = target_date or get_expected_latest_delivery_date()
+    try:
+        dt = datetime.strptime(target, "%Y-%m-%d")
+        nse_date_str = dt.strftime("%d-%m-%Y")
+        ddmmyyyy = dt.strftime("%d%m%Y")
+        yyyymmdd = dt.strftime("%Y%m%d")
+    except Exception:
+        return 0
+
+    records_map = {}
+
+    # Source 1: Check primary MTO + CM Bhavcopy (available right after close at ~16:53 IST)
+    try:
+        import requests, zipfile, io
+        from nselib.libutil import default_header, header
+
+        r_session = requests.session()
+        nse_live = r_session.get("http://nseindia.com", headers=default_header, timeout=5)
+        cookies = nse_live.cookies
+
+        # 1a. Fetch MTO deliverable positions
+        url_mto = f"https://nsearchives.nseindia.com/archives/equities/mto/MTO_{ddmmyyyy}.DAT"
+        res_mto = r_session.get(url_mto, headers=header, cookies=cookies, timeout=10)
+        if res_mto.status_code == 200 and len(res_mto.text) > 1000:
+            lines = res_mto.text.strip().split("\n")
+            mto_map = {}
+            for line in lines:
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 7 and parts[0] == "20":
+                    sym = parts[2].upper()
+                    series = parts[3].upper()
+                    if sym not in mto_map or series in ["EQ", "BE", "BZ", "ST"]:
+                        try:
+                            mto_map[sym] = {
+                                "symbol": sym,
+                                "series": series,
+                                "traded_qty": float(parts[4]),
+                                "deliv_qty": float(parts[5]),
+                                "deliv_pct": float(parts[6]),
+                            }
+                        except ValueError:
+                            pass
+
+            # 1b. Fetch CM Price Bhavcopy for OHLCV
+            cm_map = {}
+            try:
+                url_cm = f"https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_{yyyymmdd}_F_0000.csv.zip"
+                res_cm = r_session.get(url_cm, headers=header, cookies=cookies, timeout=10)
+                if res_cm.status_code == 200:
+                    z = zipfile.ZipFile(io.BytesIO(res_cm.content))
+                    with z.open(z.namelist()[0]) as f_zip:
+                        df_cm = pd.read_csv(f_zip)
+                    for _, row in df_cm.iterrows():
+                        sym = str(row.get("TckrSymb", "")).strip().upper()
+                        srs = str(row.get("SctySrs", "")).strip().upper()
+                        if sym and (sym not in cm_map or srs in ["EQ", "BE", "BZ", "ST"]):
+                            cm_map[sym] = {
+                                "close": float(row.get("ClsPric", 0)),
+                                "prev_close": float(row.get("PrvsClsgPric", 0)),
+                                "open": float(row.get("OpnPric", 0)),
+                                "high": float(row.get("HghPric", 0)),
+                                "low": float(row.get("LwPric", 0)),
+                                "turnover": float(row.get("TtlTrfVal", 0)),
+                            }
+            except Exception:
+                pass
+
+            if len(mto_map) > 500:
+                for sym, m in mto_map.items():
+                    c = cm_map.get(sym, {})
+                    series_val = m["series"]
+                    tot_qty = m["traded_qty"]
+                    deliv_qty = m["deliv_qty"]
+                    deliv_pct = m["deliv_pct"]
+
+                    if series_val in ["BE", "BZ", "ST"] and tot_qty is not None:
+                        deliv_qty = tot_qty
+                        deliv_pct = 100.0
+
+                    records_map[sym] = {
+                        "date": target,
+                        "series": series_val,
+                        "close_price": c.get("close"),
+                        "prev_close": c.get("prev_close"),
+                        "open_price": c.get("open"),
+                        "high_price": c.get("high"),
+                        "low_price": c.get("low"),
+                        "total_traded_qty": tot_qty,
+                        "deliverable_qty": deliv_qty,
+                        "delivery_pct": deliv_pct,
+                        "turnover_rs": c.get("turnover"),
+                    }
+    except Exception:
+        pass
+
+    # Source 2: If MTO wasn't loaded, fallback to consolidated sec_bhavdata_full via nselib
+    if not records_map:
+        try:
+            df_bhav = capital_market.bhav_copy_with_delivery(nse_date_str)
+            if df_bhav is not None and hasattr(df_bhav, "iterrows") and len(df_bhav) > 0 and "SYMBOL" in df_bhav.columns:
+                for _, row in df_bhav.iterrows():
+                    sym = str(row.get("SYMBOL", "")).strip().upper()
+                    if not sym:
+                        continue
+                    series_val = str(row.get("SERIES", "")).strip().upper()
+                    tot_qty = sanitize_val(row.get("TTL_TRD_QNTY"))
+                    deliv_qty = sanitize_val(row.get("DELIV_QTY"))
+                    deliv_pct = sanitize_val(row.get("DELIV_PER"))
+
+                    if series_val in ["BE", "BZ", "ST"] and tot_qty is not None:
+                        deliv_qty = tot_qty
+                        deliv_pct = 100.0
+
+                    turnover_lacs = sanitize_val(row.get("TURNOVER_LACS"))
+                    turnover_rs = turnover_lacs * 100000.0 if turnover_lacs is not None else None
+
+                    records_map[sym] = {
+                        "date": target,
+                        "series": series_val,
+                        "close_price": sanitize_val(row.get("CLOSE_PRICE")),
+                        "prev_close": sanitize_val(row.get("PREV_CLOSE")),
+                        "open_price": sanitize_val(row.get("OPEN_PRICE")),
+                        "high_price": sanitize_val(row.get("HIGH_PRICE")),
+                        "low_price": sanitize_val(row.get("LOW_PRICE")),
+                        "total_traded_qty": tot_qty,
+                        "deliverable_qty": deliv_qty,
+                        "delivery_pct": deliv_pct,
+                        "turnover_rs": turnover_rs,
+                    }
+        except Exception:
+            pass
+
+    if not records_map:
+        return 0
+
+    updated = 0
+    symbols_clean = [clean_symbol(s) for s in symbols if clean_symbol(s)]
+    for sym in symbols_clean:
+        if sym not in records_map:
+            continue
+        new_rec = records_map[sym]
+        cached = load_cached_delivery(sym)
+        merged = {r["date"]: r for r in cached if isinstance(r, dict) and r.get("date")}
+        merged[target] = new_rec
+        all_records = list(merged.values())
+        all_records.sort(key=lambda x: str(x.get("date", "")), reverse=True)
+        save_cached_delivery(sym, all_records)
+        updated += 1
+
+    return updated
+
+
+def fetch_single_delivery(sym: str, period: str = "3M", target_date: str = None) -> dict:
     cached_records = load_cached_delivery(sym)
-    expected_latest_date = get_expected_latest_delivery_date()
+    expected_latest_date = target_date if target_date else get_expected_latest_delivery_date()
     # Cache is valid only if it has >= 25 records AND its latest record matches or exceeds the expected market close date
     if len(cached_records) >= 25 and any(str(r.get("date", "")) >= expected_latest_date for r in cached_records[:3]):
         # Only reuse cache if recent records have valid series and delivery_pct
@@ -346,18 +506,28 @@ def fetch_single_delivery(sym: str, period: str = "3M") -> dict:
     }
 
 
-def fetch_delivery_data(symbols: list, period: str = "3M"):
+def fetch_delivery_data(symbols: list, period: str = "3M", target_date: str = None):
     symbols_clean = [clean_symbol(s) for s in symbols if clean_symbol(s)]
     if not symbols_clean:
         return {}
 
+    expected_latest_date = target_date if target_date else get_expected_latest_delivery_date()
+
+    # Bulk sync via fast Bhavcopy if any requested symbols need expected_latest_date
+    missing_expected = [
+        sym for sym in symbols_clean
+        if not (cached := load_cached_delivery(sym)) or not any(str(r.get("date", "")) >= expected_latest_date for r in cached[:3])
+    ]
+    if missing_expected:
+        sync_bhavcopy_delivery_bulk(missing_expected, expected_latest_date)
+
     if len(symbols_clean) == 1:
-        return fetch_single_delivery(symbols_clean[0], period)
+        return fetch_single_delivery(symbols_clean[0], period, expected_latest_date)
 
     results = {}
     max_workers = min(8, len(symbols_clean))
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        future_to_sym = {executor.submit(fetch_single_delivery, sym, period): sym for sym in symbols_clean}
+        future_to_sym = {executor.submit(fetch_single_delivery, sym, period, expected_latest_date): sym for sym in symbols_clean}
         for future in concurrent.futures.as_completed(future_to_sym):
             sym = future_to_sym[future]
             try:
@@ -542,6 +712,7 @@ def main():
         help="Data fetching mode",
     )
     parser.add_argument("--period", type=str, default="1M", help="Time period (1W, 1M, 3M, 1Y)")
+    parser.add_argument("--date", type=str, default="", help="Target date YYYY-MM-DD")
 
     args = parser.parse_args()
 
@@ -558,7 +729,7 @@ def main():
     elif args.mode == "corporate_actions":
         res = fetch_corporate_actions(symbols, period=args.period)
     elif args.mode == "delivery_data":
-        res = fetch_delivery_data(symbols, period=args.period)
+        res = fetch_delivery_data(symbols, period=args.period, target_date=args.date)
     elif args.mode == "qualitative_data":
         res = fetch_qualitative_data(symbols)
     else:

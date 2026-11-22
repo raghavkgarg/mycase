@@ -42,6 +42,7 @@ profiles:
       - niftytotalmarket
     golden_copy_path: data/earlymb_live.csv
     strategy: earlymb
+    range: 1y
     top_n: 12
     capital: 100000
     purchase_date: "2026-01-01"

@@ -10,14 +10,15 @@ The **Early Multibagger (`earlymb`)** quantitative research and operational subs
 |---|---|---|---|
 | [1](#1-the-three-tier-engine-architecture) | The Three-Tier Engine Architecture | `models_analytics.go`, `eval_*.go` | Separation of models, math, and rendering |
 | [2](#2-declarative-pipeline-orchestration) | Declarative Pipeline Orchestration | `analytics.go` | Clean top-level sequencing (`RunDeepAnalysis`) |
-| [3](#3-the-13-quantitative-evaluation-engines) | The 13 Quantitative Evaluation Engines | `eval_*.go` (12 modules) | Full forensic deduction across 13 stages |
+| [3](#3-the-14-quantitative-evaluation-engines) | The 14 Quantitative Evaluation Engines | `eval_*.go` (13 modules) | Full forensic deduction across 14 stages (Sec 0–13 + Part E) |
 | [4](#4-single-source-of-truth-launchpad--quarantine) | Single Source of Truth: Launchpad & Quarantine | `launchpad.go` | Unified Go/SQL taxonomy & kinematic guards |
 | [5](#5-near-miss-radar--longitudinal-alpha-audit) | Near-Miss Radar & Longitudinal Alpha Audit | `radar.go`, `eval_radar.go` | Episode state machine & fixed-horizon returns |
 | [6](#6-empirical-factor-validation--rank-ic) | Empirical Factor Validation & Rank IC | `rank_ic.go`, `eval_rank_ic.go` | Spearman $\rho$ with Newey-West variance adjust |
 | [7](#7-active-portfolio-holding-sentry--swaps) | Active Portfolio Holding Sentry & Swaps | `holding_sentry.go` | Holding deterioration levels & swap engine |
 | [8](#8-duckdb-storage-schema--table-invariants) | DuckDB Storage Schema & Table Invariants | `db.go`, `staging.go` | Core tables, views, and data integrity |
 | [9](#9-package-layering--architectural-invariants) | Package Layering & Architectural Invariants | `devtools/internal/layers` | Layer 4 placement & zero-cycle enforcement |
-| [10](#10-testing-strategy--verification-invariants) | Testing Strategy & Verification Invariants | `*_test.go` (8 test suites) | Isolated DuckDB testing, guards, & invariants |
+| [10](#10-testing-strategy--verification-invariants) | Testing Strategy & Verification Invariants | `*_test.go` (9 test suites) | Isolated DuckDB testing, guards, & invariants |
+| [11](#11-the-three-tier-decoupled-synthesis-architecture) | Three-Tier Decoupled Synthesis Architecture | `eval_synthesis.go`, `report/payload/` | Master Report (Parts A–E), Telemetry Sidecar & AI Narrator |
 
 ---
 
@@ -81,6 +82,12 @@ func (p *DB) RunDeepAnalysis(ctx context.Context, indexName, method string, look
     // 7. Pre-Breakout Launchpad: Runway & Accumulation Velocity
     _, _ = p.PrintLaunchpadSection(ctx, indexName, method, &latestRun, sec5DeclinerMap, os.Stdout)
 
+    // 7B. Historical Launchpad & Tier Alpha Audit
+    _, _ = p.PrintLaunchpadAlphaAuditSection(ctx, indexName, method, os.Stdout)
+
+    // 7C. Historical Launchpad Armed Ignition Audit (curated vs raw triggers)
+    _, _ = p.PrintArmedHistorySection(ctx, indexName, method, os.Stdout)
+
     // 8A. Stealth Accumulation & Near-Miss Radar
     _, radarTickers, _ := p.PrintNearMissSection(ctx, latestRun.AsOfDate, prevDate, indexName, method, os.Stdout)
 
@@ -132,7 +139,7 @@ Every stage produces standalone structured output, but downstream sections seaml
      - **Stage 2: The Incubation (Sec 8A — Stealth Radar)**: Blocked near-misses accumulating institutional delivery. Governed by centralized dual-trigger logic: discrete spring ($\Delta\text{Deliv} \ge +8.0\%$) or tight-base coil ($\Delta\text{Deliv} \ge +6.0\% \land \text{VCP} \le 0.85 \land \text{RS} \ge 0$). *Horizon: 1–15 sessions. Action: Track gate clearance; pre-screen for Stage-1 graduation.*
      - **Stage 3: The Velocity (Sec 5 — Trajectory Shifts)**: Multi-session score kinematics ($|\Delta| \ge 4.0\text{ pt}$). Inflow surges vs. outflow degradation. *Horizon: 1–3 sessions. Action: Fast-track rising velocity into Launchpad; auto-quarantine decliners.*
      - **Stage 4: The Execution (Sec 7 — Launchpad Runway)**: Multi-session survivor state breakdown (`BASE-STRONG`, `BASE-ACCUM`, `QUARANTINE`, etc.). Verifies dynamic hurdle qualification and position sizing. *Horizon: Intraday to T+1. Action: Deploy capital if hurdle cleared; enforce risk caps.*
-  4. **Today's Directive & System Health**: Deterministic capital deployment execution directives (`EvaluateDailyDecision`) combined with upstream data feed health synchronization (`751/752 active feeds synchronized (1 upstream drop, 0 phantom bars)`).
+  4. **Today's Directive & System Health**: Deterministic capital deployment execution directives (`EvaluateDailyDecision`) combined with live [`AuditDataHealth`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/eval_health.go) feed synchronization (`Data Health`). Whenever unverified anomalies (dropped holdings, frozen metrics, stale feeds, `|1D| > 40%` price spikes) or `OPEN` rows in `manual_interventions` exist for the active scope, renders `⚠ ATTENTION` / `🔴 CRITICAL` health status and appends `Manual Check   : ...` lines inside Box 4 until resolved.
 
 ### Section 1: Hard Filter Attrition & Elimination Bottlenecks (`eval_attrition.go`)
 - **Engine**: `AnalyzeAttrition(ctx, asOfDate, indexName, method, totalProcessed, stage1Survivors)`
@@ -154,11 +161,11 @@ Every stage produces standalone structured output, but downstream sections seaml
 
 ### Section 6: Upstream Data Freshness & Entropy Sentry (`eval_health.go`)
 - **Engine**: `AuditDataHealth(ctx, asOfDate, prevDate, indexName, method)`
-- **Mathematical Function**: Assesses upstream database integrity: price bar recency, delivery volume staleness, frozen indicators across consecutive dates, null debt ratios, and zero cash-flow occurrences. Crucially verifies whether active portfolio holdings were dropped due to upstream vendor errors.
+- **Mathematical Function**: Assesses upstream database integrity: price bar recency, delivery volume staleness, frozen indicators across consecutive dates, null debt ratios, zero cash-flow occurrences, trailing-1Y `|1D return| > 40%` price spikes (filtering verified exemptions in `price_spike_exceptions`), and open operator follow-ups in `manual_interventions`. Crucially verifies whether active portfolio holdings were dropped due to upstream vendor errors.
 
-### Section 7: Pre-Breakout Launchpad Runway & Valuation Cushion (`eval_launchpad.go`)
-- **Engine**: `AnalyzeLaunchpadRunway(ctx, indexName, method, latestRun, sec5DeclinerMap)`
-- **Mathematical Function**: Audits pre-breakout runway candidates across 4 consecutive trading sessions ($T_0, T_{-1}, T_{-2}, T_{-3}$). Evaluates the Volatility Contraction Pattern (VCP) ratio, institutional delivery delta, 1-day and 3-day score deltas, and valuation cushion (cohort median upside vs universe median).
+### Section 7: Pre-Breakout Launchpad Runway, Tier Audit & Armed Ignitions (`eval_launchpad.go`)
+- **Engine**: `AnalyzeLaunchpadRunway` (7A), `AnalyzeLaunchpadAlphaAudit` (7B), and `PrintArmedHistorySection` / `GetArmedHistory` (7C)
+- **Mathematical Function**: Audits pre-breakout runway candidates across 4 consecutive trading sessions ($T_0, T_{-1}, T_{-2}, T_{-3}$) and tracks both tier-level forward alpha (7B) and deduplicated unique `--armed` ignition cohorts with live raw trigger comparison (`19` raw vs `8` curated in 7C). Evaluates the Volatility Contraction Pattern (VCP) ratio, institutional delivery delta, 1-day and 3-day score deltas, and valuation cushion (cohort median upside vs universe median).
 
 ### Section 8: Stealth Accumulation, Alpha Audit & PEAD Fast-Track (`eval_radar.go`, `eval_pead.go`, `eval_pead_alpha.go`)
 - **Engine**: `AnalyzeNearMissRadar` (8A), `PrintRadarPerformanceAudit` (8B), `AnalyzePEADWatchlist` (8C), and `PrintPEADAlphaAudit` (8D)
@@ -190,6 +197,11 @@ Every stage produces standalone structured output, but downstream sections seaml
 - **Engine**: `ComputeHorizonRankIC` & `PrintRankICSection`
 - **Mathematical Function**: Validates monotonic predictive power using daily Spearman rank correlation coefficients ($\rho$) across $T+5$, $T+10$, and $T+21$ forward windows, applying Newey-West variance adjustments to correct for overlapping cohort serial correlation.
 
+### Section 14: Second-Order Quantitative Synthesis & Execution Audit (Part E) (`eval_synthesis.go`)
+- **Engine**: `BuildSynthesisFacts`, `RenderSectionE(w, synthesisFacts)`, and `SaveSynthesisPayload(synthesisFacts)`
+- **Mathematical & Structural Function**: Aggregates and reconciles all upstream analytical models (Sections 0–13) into an integrated deterministic audit section (Part E, Sections E1–E8) appended to the Master Daily Report, and simultaneously serializes the machine-readable sidecar `report/payload/synthesis_facts_MMDDYY_HHMMSS.json` (updating the stable pointer `report/payload/synthesis_facts.json`).
+- **Core Forensic Checks**: Reconciles raw vs smoothed gate clearance, computes dual optimistic and stress regime stop-loss floors, detects lag-peak exhaustion risk, enforces trajectory tolerance bands, evaluates multi-band tape conviction, and emits auditable pre-open execution directives with exact operative sessions to deployment.
+
 ---
 
 ## 4. Single Source of Truth: Launchpad & Quarantine
@@ -210,7 +222,7 @@ Candidates that pass Stage 1 are classified into 9 structural states:
             Yes │                 │ No
                 ▼                 ▼
           QUARANTINE       [ Structural Classification ]
-                           ├── LAUNCHPAD-ARMED (VCP ≤ 0.70, Deliv Δ ≥ +6%, Rising Score)
+                           ├── LAUNCHPAD-ARMED ((VCP ≤ 0.60, Deliv Δ ≥ +6%/+8% Def, RS ≥ 20%) OR (Deliv Δ ≥ +10%, VCP ≤ 0.65, RS ≥ 12%), Pre-Vol ≤ 0.85, Rising Score)
                            ├── COIL-COMPRESS   (VCP ≤ 0.45, Extreme compression)
                            ├── STEALTH-HIGH    (Deliv Δ ≥ +8%, VCP ≤ 0.85, CV ≤ 0.08)
                            ├── STEALTH-LOW     (Deliv Δ ≥ +8%, VCP ≤ 0.85, CV > 0.08)
@@ -230,11 +242,22 @@ A candidate is quarantined if:
    $$\Delta_{1D} \ge +3.0\text{ pt} \quad \land \quad \text{VCP} \le 0.75 \quad \land \quad \text{DeliveryDelta} > 0$$
 3. **Distribution Outflow**: $\text{DeliveryDelta} \le -8.0\%$ ($\le -0.08$).
 
+### Pre-Ignition Volume Dry-Up Guard & Two-Lane Armed Gate
+
+To ensure `LAUNCHPAD-ARMED` captures quiet supply dry-ups prior to institutional expansion rather than already-churning breakouts, [`SQLArmedPredicate`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/launchpad.go) and [`ClassifyLaunchpad`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/launchpad.go) enforce:
+1. **Two-Lane Quality Gate**:
+   - **Lane 1 (Standard Coils)**: $\text{VCP} \le 0.60 \land \text{Composite RS} \ge +20.0\% \land \Delta\text{Deliv} \ge +6.0\%$ (Defensive Healthcare/Pharma/Hospitals/Medical Devices: $\Delta\text{Deliv} \ge +8.0\%$).
+   - **Lane 2 (Heavy Delivery Compensatory)**: $\Delta\text{Deliv} \ge +10.0\% \land \text{VCP} \le 0.65 \land \text{Composite RS} \ge +12.0\%$.
+2. **Pre-Ignition Volume Dry-Up (`MaxPreIgnitionVolRatio = 0.85`)**: Evaluated at $T_{-1}$ (strictly prior to ignition day $T_0$) via `SQLPreIgnitionVolDryUpCTE()` against raw `prices`:
+   $$\text{Pre-Vol} = \frac{\overline{\text{Vol}}_{5\text{D}}(t-1)}{\overline{\text{Vol}}_{50\text{D}}(t-1)} \le 0.85 \quad (\text{or } \texttt{NULL} \text{ if } < 50 \text{ prior sessions})$$
+
 ### SQL CTE Generation Primitives
 
 To guarantee zero drift between Go unit tests and DuckDB analytical queries, `launchpad.go` exposes SQL expression generators:
 - `SQLTrajectoryDatesCTE()`: Generates aligned calendar date ranks ($T_0, T_1, T_2, T_3$).
-- `SQLLaunchpadClassificationCase(...)`: Emits the identical 9-tier classification `CASE WHEN` block for SQL execution.
+- `SQLPreIgnitionVolDryUpCTE()`: Computes per-session trailing `vol_ratio_t1` ($\overline{\text{Vol}}_{5\text{D}}(t-1) / \overline{\text{Vol}}_{50\text{D}}(t-1)$) directly from `prices` with zero ignition-bar lookahead.
+- `SQLArmedPredicate(...)`: Emits the canonical Two-Lane + Ghost-Velocity + `Pre-Vol <= 0.85` boolean condition shared by Runway, Section 7B Alpha Audit, and `GetArmedHistory`.
+- `SQLLaunchpadClassificationCaseFull(...)` (and `SQLLaunchpadClassificationCase` / `SQLLaunchpadClassificationCaseWithSector`): Emits the identical 9-tier classification `CASE WHEN` block for SQL execution.
 - `SQLQuarantinePredicate(...)`: Emits the identical boolean quarantine filter.
 
 ---
@@ -256,7 +279,7 @@ Located in [`pead_parser.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/
 1. **Event Parsing & Calendar Proximity**: `ParseEarningsDates` supports single announcement dates (`"05-11-26"`) and range intervals (`"28-07-26 -> 06-11-26"`). `IsEarningsEvent` evaluates a $[-1, +3]$ calendar day proximity window around session date $T$, reliably capturing Friday after-hours earnings releases ahead of Monday morning runs.
 2. **Episode Lifecycle Management**:
    - **Ingestion (`UpsertPEADEntries`)**: Candidates gapping $\ge +8.0\%$ on verified earnings dates that close strictly above the 200-Day SMA are registered into `pead_episodes` (`ON CONFLICT DO NOTHING`).
-   - **Advancement (`AdvancePEADEpisodes`)**: Executed each session prior to rendering. Stocks that drop below their 200-Day SMA are marked `INVALIDATED` (evaluated against daily prices directly, ensuring decoupling from Stage-1 candidate view materialization). Stocks achieving $\text{VCP} \le 0.80 \land \text{Deliv}\Delta \ge +0.03$ transition to `GRADUATED`. Episodes uncoiled after 21 trading sessions (`trading_days.seq` session differences) transition to `EXPIRED`.
+   - **Advancement (`AdvancePEADEpisodes`)**: Executed each session prior to rendering. Stocks that drop below their 200-Day SMA are marked `INVALIDATED` (evaluated against daily prices directly, ensuring decoupling from Stage-1 candidate view materialization). Stocks achieving $\text{VCP} \le 0.80 \land \text{Deliv}\Delta \ge +0.04$ transition to `GRADUATED`. Episodes uncoiled after 21 trading sessions (`trading_days.seq` session differences) transition to `EXPIRED`.
    - **Multi-Gap Deduplication**: Retains earliest entry date (highest `DaysElapsed`) with `†` indicator.
    - **Launchpad Cross-Referencing**: Annotates graduating names into Section 7 (`↑PEAD(entry, gap%)`).
 3. **Longitudinal Alpha Audit Engine (`EvaluatePEADHorizonReturns`)**:
@@ -402,7 +425,8 @@ Every evaluation engine is paired with dedicated unit and integration tests enfo
 | Engine File | Test File | Primary Invariants Verified |
 |---|---|---|
 | [`eval_summary.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/eval_summary.go) | [`eval_summary_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/eval_summary_test.go) | 4-box modular terminal action dashboard, EMB Lifecycle Conveyor Belt & Workflow Matrix, deterministic `EvaluateDailyDecision` rules, 119-character visible width border alignment, and factor engine health attribution |
-| [`launchpad.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/launchpad.go) | [`launchpad_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/launchpad_test.go) | 9-tier state classification, Tight-Coil Guard ($\text{VCP} \le 0.75 \land \text{Deliv} > 0$), Rebound Guard ($\Delta_{1D} \ge 3.0\text{ pt}$), Outflow quarantine, and SQL CTE string parity |
+| [`launchpad.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/launchpad.go) | [`launchpad_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/launchpad_test.go) | 9-tier state classification, Two-Lane `LAUNCHPAD-ARMED` gate, Pre-Ignition Volume Dry-Up (`Pre-Vol <= 0.85`, `SQLPreIgnitionVolDryUpCTE`, `SQLArmedPredicate`), Tight-Coil Guard ($\text{VCP} \le 0.75 \land \text{Deliv} > 0$), Rebound Guard ($\Delta_{1D} \ge 3.0\text{ pt}$), Outflow quarantine, and SQL CTE string parity (`SQLLaunchpadClassificationCaseFull`) |
+| [`metrics.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/yfinance/metrics.go) | [`metrics_earlymb_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/yfinance/metrics_earlymb_test.go) | Exact `CalculateVCPTightness` ($\text{ATR}_{10}/\text{ATR}_{60}$) ratio + `0.20` (`20%`) single-day normalized TR outlier cap, and `CalculateCompositeRSAligned` timestamp-aligned return windows across `21/63/252` sessions |
 | [`eval_attrition.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/eval_attrition.go) | [`eval_attrition_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/eval_attrition_test.go) | Elimination rates, bottleneck taxonomy grouping (`< 200 SMA`, `ROCE`, `52W High`), `DATA_FETCH_FAILED` detection, and stealth accumulation near-miss count |
 | [`eval_sectors.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/eval_sectors.go) | [`eval_sectors_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/eval_sectors_test.go) | Score quantile distributions (P10 to P90), sector concentration caps (max 20% / 1 stock per sector in top-5), and 100% cash preservation triggers |
 | [`eval_trajectory.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/eval_trajectory.go) | [`eval_trajectory_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/eval_trajectory_test.go) | Component shift attribution (`Deliv Inflow`, `Accum on Dip`, `VCP Tight`, `RS Surge`), tight-coil protection vs quarantine into `DeclinerMap` |
@@ -414,6 +438,7 @@ Every evaluation engine is paired with dedicated unit and integration tests enfo
 | [`rank_ic.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/rank_ic.go) | [`rank_ic_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/rank_ic_test.go) | Spearman rank correlation ($\rho$), fractional average tie-breaking, Bartlett kernel Newey-West variance correction, and $t$-statistic significance |
 | [`holding_sentry.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/holding_sentry.go) | [`holding_sentry_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/holding_sentry_test.go) | Level 1 (Coil Decay), Level 2 (Distribution Outflow), and Level 3 (Trend Rupture) alerts, candidate swap discovery, and sector-neutral capital reallocation |
 | [`eval_pead.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/eval_pead.go), [`eval_pead_alpha.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/eval_pead_alpha.go), [`pead_tracker.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/pead_tracker.go), [`pead_parser.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/pead_parser.go) | [`eval_pead_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/eval_pead_test.go), [`pead_tracker_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/pead_tracker_test.go), [`pead_parser_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/pead_parser_test.go) | Multi-format earnings date parsing, calendar proximity window ($[-1, +3]$ days), 200-SMA hold checks, decoupled price invalidation, VCP/delivery graduation transitions, Section 8C rendering fidelity, and Section 8D longitudinal alpha audit event study with small-sample $n<5$ guards |
+| [`eval_synthesis.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/eval_synthesis.go) | [`eval_synthesis_tier2_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/eval_synthesis_tier2_test.go) | Part E deterministic synthesis generation, E1–E8 structural rendering, stop-loss floor boundary math, trajectory tolerance bands, machine telemetry serialization to `report/payload/synthesis_facts_*.json`, and stable symlink maintenance |
 | [`formatters.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/formatters.go) | [`formatters_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/formatters_test.go) | Display boundaries: compact sector strings ($\le 8\text{ chars}$), concise sector names ($\le 15\text{ chars}$), and bottleneck truncation ($\le 28\text{ chars}$) |
 
 ### 4. Zero-Fidelity Loss Guarantee
@@ -424,5 +449,212 @@ Any change to analytical SQL queries or formatting functions must preserve compl
 go run main.go pit analysis --index niftytotalmarket --method earlymb
 ```
 
-The CLI orchestrator executes all 13 sections sequentially, confirming that data pass-throughs (such as Section 5 decliners suppressing Section 7 launchpad candidates and Section 8A radar candidates attributing Section 9 daily movers) function identically in live operations as verified by unit tests.
+The CLI orchestrator executes all 14 sections sequentially, confirming that data pass-throughs (such as Section 5 decliners suppressing Section 7 launchpad candidates and Section 8A radar candidates attributing Section 9 daily movers) function identically in live operations as verified by unit tests.
+
+---
+
+## 11. The Three-Tier Decoupled Synthesis Architecture
+
+### Executive Overview: The Unified Pipeline Architecture
+
+To achieve institutional-grade accuracy, zero hallucinations, and sub-second execution while preventing file clutter, human-readable reports live in `report/` and machine-readable telemetry payloads live in `report/payload/`:
+
+```
+[ DuckDB: mycase.db (Authoritative Source) ]
+         │
+         ▼
+┌────────────────────────────────────────────────────────────────────────┐
+│ MASTER PIPELINE ENGINE (earlymb Core + Synthesis Engine)               │
+│ • Runs 100% locally in < 50ms without AI or API calls.                 │
+│ • Computes Parts A, B, C, D AND the complete Part E Synthesis.         │
+│ • Emits exactly TWO timestamp-matched artifacts:                       │
+│                                                                        │
+│   1. Master Daily Report: report/EMB_MMDDYY_HHMMSS.txt                │
+│      (Parts A, B, C, D + Integrated PART E Synthesis)                 │
+│      [Contains explicit header link to JSON Telemetry Sidecar]         │
+│                                                                        │
+│   2. Telemetry Sidecar: report/payload/synthesis_facts_MMDDYY_HHMMSS.json
+│      (Compact pre-digested 40-line factual payload for AI/dashboards;  │
+│       also symlinked/copied to report/payload/synthesis_facts.json)   │
+└──────────────────────────────────┬─────────────────────────────────────┘
+                                   │
+                                   ▼
+┌────────────────────────────────────────────────────────────────────────┐
+│ TIER 3: AI Executive Narrator (Tiny 1-Turn LLM Call)                   │
+│ • Ingests ONLY report/payload/synthesis_facts_MMDDYY_HHMMSS.json       │
+│   (or the stable pointer report/payload/synthesis_facts.json).        │
+│ • Strictly bounded by verbatim number guards and 160-word limit.       │
+│ • Output: Chat UI / Terminal Morning Brief                             │
+└────────────────────────────────────────────────────────────────────────┘
+```
+
+### Directory & File Organization
+
+```text
+report/
+├── EMB_111826_231500.txt              <-- Master Daily Report (Parts A-E)
+├── EMB_111926_231803.txt              <-- Master Daily Report (Parts A-E)
+└── payload/                           <-- DEDICATED MACHINE TELEMETRY DIRECTORY
+    ├── synthesis_facts_111826_231500.json
+    ├── synthesis_facts_111926_231803.json
+    └── synthesis_facts.json           <-- STABLE POINTER (Symlink / Copy of latest)
+```
+
+#### The Stable Pointer (`report/payload/synthesis_facts.json`)
+* **Content:** Exact byte-for-byte identical JSON content as the latest timestamped file (`report/payload/synthesis_facts_MMDDYY_HHMMSS.json`).
+* **Why It Exists:** Downstream automated consumers (morning CRON jobs, Telegram/Slack bots, dashboard widgets, or Tier 3 AI invocations) require a fixed, immutable file path to read from daily without parsing directory listings or sorting timestamps.
+* **Mechanism:** Created automatically by `SaveSynthesisPayload` via symlink (`ln -sf synthesis_facts_MMDDYY_HHMMSS.json synthesis_facts.json`) or file copy on environments where symlinks are restricted.
+
+---
+
+### Tier 1: Primary Daily Report Mathematical Enhancements
+
+Low-hanging quantitative signals pre-computed in-memory by the database/report engine before printing:
+
+1. **Master Header Link to Telemetry Sidecar**:
+   At the very top of `report/EMB_MMDDYY_HHMMSS.txt` (lines 10–12), prints the authoritative relative path link to the machine-readable sidecar:
+   ```text
+   Engine Build:   commit 0ba4d28+dirty | Config SHA: 7c6ffc5bb181faf8
+   Calendar Audit: Verified 4 NSE holidays in PIT range
+   Telemetry Link: report/payload/synthesis_facts_MMDDYY_HHMMSS.json
+   ```
+
+2. **§A2: Horizon & Hurdle Box Enhancements**:
+   - **T+1 Projected Smoothed Score:**
+     $$\text{Smoothed}_{T+1} = 0.30 \times (\text{Raw}_{\text{today}} \times R_{\text{eff,today}}) + 0.70 \times \text{Smoothed}_{\text{eff,today}}$$
+   - **Regime Stop-Loss Floors (Optimistic & Stress-Case):**
+     $$\text{Floor}_{\text{optimistic}} = \frac{30.0 - 0.70 \times \text{Smoothed}_{\text{eff}}}{0.30 \times \text{Raw}}$$
+     $$\text{Floor}_{\text{stress}} = \frac{30.0 - 0.70 \times \text{Smoothed}_{\text{eff}}}{0.30 \times (\text{Raw} \times 0.85)}$$
+     *Fragility Alert:* If $\text{Floor}_{\text{stress}} \ge R_{\text{eff}} - 0.05$, prints: `🟡 STRESS BOUNDARY NEAR: Stress floor [X] is within 0.05 of R_eff [Y]`.
+   - **Blocker Nature:**
+     - `LAG-ONLY`: If $R_{\text{req}} \le R_{\text{eff}}$ (regime supportive, mechanical smoothing delay only).
+     - `REGIME-INSUFFICIENT`: If $R_{\text{req}} > R_{\text{eff}}$ (requires macro expansion).
+
+3. **§B1: Trajectory Class Tolerance Bands & Load-Bearing Pillar Tag**:
+   In the `Velocity Pattern` column, appends mathematically defined trajectory and pillar dominance tags:
+   - **Trajectory Class Tolerance Logic:**
+     - `[B-SURGE ⚠]`: Fires if $\Delta_{3\text{D}} > (3 \times \Delta_{1\text{D}} \times 1.5) \lor (\Delta_{1\text{D}} \le 0 \land \Delta_{3\text{D}} > 0)$. Carries $-0.0716$ ScoreAccel drag.
+     - `[A-STEADY]`: Fires if $\frac{|\Delta_{3\text{D}} / 3 - \Delta_{1\text{D}}|}{\max(|\Delta_{1\text{D}}|, 0.5)} < 0.40$.
+     - `[C-DEAD-CAT]`: Fires if $\Delta_{1\text{D}} > 0 \land \Delta_{3\text{D}} < 0$.
+   - **Load-Bearing Pillar Dominance Tag (Evaluated in Precedence Order):**
+     - `P4-LEAD`: $\text{VCP} \le 0.65 \land \Delta\text{Deliv} \ge +6.0\%$ (P4 delivery confirmation takes top precedence).
+     - `P2-LEAD`: $\text{VCP} \le 0.65 \land \Delta\text{Deliv} \ge +2.0\% \land \Delta\text{Deliv} < +6.0\%$ (tight base coil lead).
+     - `P1-LEAD`: $\text{CompRS} \ge +30.0\% \land \Delta\text{Deliv} < +4.0\%$ (RS-dominant without delivery; momentum artifact).
+     - `P3-LEAD`: $\text{RVOL Z} \ge +0.5 \land \Delta\text{Deliv} < +2.0\% \land \text{VCP} > 0.85$ (exhaustion volume footprint; Pillar 3 negative IC).
+
+4. **§A4.3: Tape Severity Grading (Full Multi-Band Scale)**:
+   Evaluates attribution ratios across standardized string constants:
+   - `🔴 MAXIMUM-SEVERITY CAUTION (Low-Conviction Beta Bounce)`: $\text{Tail Survivors} \ge 70\% \land \text{STEALTH/ARMED} \le 10\% \rightarrow$ `"tape_severity": "MAXIMUM_SEVERITY_BETA_BOUNCE"`.
+   - `🟡 MODERATE CAUTION (Broad Participation, Thin Conviction)`: $\text{Tail Survivors} \ge 50\% \land \text{STEALTH/ARMED} \le 25\% \rightarrow$ `"tape_severity": "MODERATE_CAUTION"`.
+   - `🟢 HIGH CONVICTION (Institutional Base Breakouts)`: $\text{STEALTH/ARMED} \ge 40\% \rightarrow$ `"tape_severity": "HIGH_CONVICTION"`.
+   - `⚪ BALANCED PARTICIPATION (Standard Rotation)`: Intermediate distributions $\rightarrow$ `"tape_severity": "BALANCED_PARTICIPATION"`.
+
+5. **§A5: Automated Sector Distribution Cluster Alert**:
+   Groups by sector where negative shift driver $\in$ (`Pivot Overextended`, `RS Decay`, `Deliv Outflow`). If count $\ge 3$ in any sector, prints:
+   `⚠ SECTOR DISTRIBUTION ALERT: <Sector> (<N> names hitting <Driver>)`.
+
+6. **§A5: Delivery Metric Formatting Disambiguation**:
+   Column header explicitly labeled `1D DelivΔ` (session change) vs driver annotation `(Abs Deliv: XX.X%)` to eliminate pipeline data-lag confusion.
+
+7. **§B5: DelivΔ Normalization vs Tape Baseline**:
+   In the Near-Miss table, displays net delivery divergence against §C6 pool average:
+   `+41.0% (+41.7% vs tape -0.7%)`.
+
+---
+
+### Tier 2: Integrated Section E & JSON Telemetry Sidecar
+
+#### Part E Structure inside the Main Report
+```text
+=======================================================================================================================
+               PART E — SECOND-ORDER QUANTITATIVE SYNTHESIS & EXECUTION AUDIT (Deterministic)
+=======================================================================================================================
+Telemetry Sidecar Link: report/payload/synthesis_facts_MMDDYY_HHMMSS.json
+Status                : NO DEPLOYMENT-READY CANDIDATES (Runway Monitor Active)
+
+--- E1. EXECUTION MATH, STOP-LOSS FLOORS & BLOCKER SENTRY ---
+  • Top Candidate        : NSE:SHRIPISTON (Raw: 48.5 | Smoothed Eff: 29.6 | T+1 Proj: 31.80 pts)
+  • Hurdle Reconciliation: Raw Gap: +9.0 pt (vs 39.5 macro hurdle) | Smoothed Gap: -0.4 pt (vs 30.0 gate)
+  • Blocker Nature       : LAG-ONLY (Smoothing delay; regime supportive)
+  • Regime Stop-Loss     : Optimistic Floor: 0.6366 | Conservative Stress Floor (-15% Raw): 0.7490
+  • Fragility Alert      : 🟡 STRESS BOUNDARY NEAR (Stress floor 0.7490 is within 0.05 of R_eff 0.7600)
+  • Lag-Peak Risk        : 🔴 ACTIVE (Score fading while smoothing lags clearance; peak-pass hazard)
+
+--- E2. TRAJECTORY, SCOREACCEL DRAG & DISPLACEMENT DEFENSE ---
+  • Classification       : NSE:SHRIPISTON -> B_FRONT_LOADED_SURGE (Load-Bearing Pillar: P4-LEAD)
+  • Disqualification     : DISQUALIFIED FROM LIVE ENTRY (ScoreAccel drag & LAG_PEAK_RISK)
+  • Eliminated Candidate : NSE:KPIL -> Disqualified (SCORE_ACCUMULATION_GATE | Trajectory A_STEADY)
+  • Eliminated Candidate : NSE:PERSISTENT -> Disqualified (SCORE_ACCUMULATION_GATE | Trajectory A_STEADY)
+  • Eliminated Candidate : NSE:ACUTAAS -> Disqualified (PEAD_GRADUATION_PARADOX_0_PCT_HIT | Trajectory A_STEADY)
+
+--- E3. SECTOR CLUSTERING & RVOL EXHAUSTION ---
+  • Sector Alerts        : None detected (No sector >= 3 distribution names)
+  • Correlated Beta Drag : Sector distribution filters applied to eliminate correlated breakdown risks.
+  • RVOL Discriminator   : Candidates with RVOL Z > 0.5 without base tightness penalized as exhaustion.
+
+--- E4. TAPE CONVICTION & ATTRIBUTION INVERSION ---
+  • Tape Grading         : MAXIMUM_SEVERITY_BETA_BOUNCE (80% Tail Survivors, 0% ARMED, 10% Top Quartile)
+  • Pool Breadth         : P90-P50 Spread at 9.6 pts
+  • Relative Strength    : Stage-1 Avg CompRS: +11.0% (CYCLE_LOW_WASHOUT)
+
+--- E5. EMPIRICAL ALPHA & FACTOR IC AUDIT ---
+  • Composite Score IC   : Factor IC tracking active across horizons (T+5, T+10, T+21).
+  • Regime Validation    : UNVALIDATED (N_eff = 3 dates < 5 boundary; operating outside statistical confidence)
+  • ROCE Gate Alpha      : Raw T+5: +0.78% | Regime Discounted: DISCOUNTED (27 Contraction dates vs 3 Expansion dates)
+
+--- E6. HISTORICAL RUNNERS & PRECEDENT SENTRY ---
+  • Precedent Check      : Prior deployments at R_eff >= 0.50 returned to cash within 2 sessions.
+  • Hysteresis Buffer    : 0 obligations protected by hysteresis guardrails.
+
+--- E7. VALUATION ASYMMETRY ---
+  • Top Candidate MOS    : NSE:SHRIPISTON (OVERVALUED | MoS vs Universe: -5.7%)
+
+--- E8. PRE-OPEN EXECUTION DIRECTIVE ---
+  • Deployment Decision  : ZERO ALLOCATION (100.0% CASH PRESERVATION)
+  • Nearest Candidate    : NSE:ZYDUSLIFE (STEALTH-LOW, Raw 45.2, DelivΔ +9.4%, Smoothed T+1: 26.12, Gap -3.88 pt)
+  • Trajectory Proximity : ⚠️ BOUNDARY PROXIMITY (Margin: 0.03 to [B-SURGE] threshold; caveat structural stability)
+  • Binding Constraint   : SCORE_ACCUMULATION (SCORE_STABILITY_CV (0.28 vs 0.08 threshold))
+  • Estimated Sessions   : 1 session to smoothed gate; 3 sessions to ARMED confirmation.
+```
+
+#### Telemetry Sidecar Schema (`SynthesisPayload`)
+Defined in [`eval_synthesis.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/eval_synthesis.go):
+- `as_of`, `prior_date`, `report_timestamp`, `report_path`, `telemetry_link`, `data_integrity_flags`
+- `regime`: `r_eff`, `r_eff_velocity_3d`, `velocity_decelerating`, `regime_band`, `n_eff_dates`, `statistically_validated`, `prior_deployments_at_similar_reff_returned_to_cash_within`, `hysteresis_kept_obligations`
+- `deployment_status`: Enum (`NO_DEPLOYMENT_READY_CANDIDATES`, `DEPLOYMENT_READY`)
+- `top_candidate`: `ticker`, `flicker_status`, `valuation_tier`, `valuation_mos_vs_universe`, `raw_score`, `smoothed_eff_today`, `smoothed_eff_t1`, `deployment_gate`, `clears_smoothed_gate_today`, `clears_smoothed_gate_t1`, `clears_smoothed_gate` (legacy alias for `clears_smoothed_gate_t1`), `regime_stop_loss_optimistic`, `regime_stop_loss_stress_15pct`, `trajectory_class`, `score_accel_penalty`, `lag_peak_risk`, `pead_contaminated`, `load_bearing_pillar`, `disqualified`, `disqualification_reason`
+- `eliminated_candidates`: Array of `{ticker, reason, trajectory}`
+- `nearest_candidate`: `ticker`, `tier`, `raw_score`, `deliv_delta`, `load_bearing_pillar`, `trajectory_boundary_proximity`, `trajectory_band_margin`, `smoothed_eff_today`, `smoothed_eff_t1`, `hurdle_gap_t1`, `binding_constraint`, `binding_condition_detail`, `target_score`, `score_velocity_3d_delta`, `cv_sessions_estimated`, `sessions_to_smoothed_gate`, `sessions_to_armed_confirmation`, `formula_audit`
+- `sector_distribution_alerts`: Array of triggered sector strings
+- `gate_alpha_regime_adjusted`: ROCE raw vs discounted
+- `tape_severity`, `tape_attribution` (`tail_survivor_pct`, `stealth_armed_pct`, `top_quartile_pct`), `avg_comp_rs`, `avg_comp_rs_trend`, `p90_p50_spread`
+
+---
+
+### Tier 3: AI Executive Narrator Specification
+
+* **Input**: Ingests **ONLY** `report/payload/synthesis_facts.json` (zero raw table parsing).
+* **Execution Prompt**: Located at [`docs/analysis.prompt.local.md`](file:///Users/raghavgarg/Projects/myGo/mycase/docs/analysis.prompt.local.md).
+* **Strict Execution Rules (1–10)**:
+  1. **Verdict**: Lead with a blunt, decisive call (Yes / No / Wait) in the first sentence.
+  2. **Candidates**: Cite top candidate, smoothed gate status, disqualification/approval reason, and trajectory class. Then cite nearest candidate with parentheticals (tier, pillar, hurdle gap), binding constraint, and operative sessions.
+  3. **Market Context**: Reference sector alerts (state clearly if none active) and tape severity, including tail survivor % and stealth armed % (plus Avg CompRS).
+  4. **Mechanistic Smoothing Lag**: Prove whether anti-whipsaw smoothing lag protects or traps capital using the payload.
+  5. **Strict Grounding Guard**: Every number must appear verbatim in the JSON payload. Exact categorical labels on objects. No inferred labels or invented framing (e.g., `"100% cash"`, `"Stage-1"`, `"daily gainers"` are forbidden). Missing metric: write `[DATA MISSING]`.
+  6. **No Generalizations**: Do not reference sector conditions, tape severity, or prior session context unless non-null in payload.
+  7. **Desk-Note Style & Length**: Exactly 1 paragraph. Maximum 160 words. No bullet points. Plain English for SNAKE_CASE enums.
+  8. **Data Integrity Guard**: If `data_integrity_flags` is non-empty, prepend: `"Data integrity caveat: [field] conflict on [ticker] remains unresolved — verify before acting on this verdict."`
+  9. **Trajectory Boundary Proximity Guard**: If `nearest_candidate.trajectory_boundary_proximity` is true, append clause noting its margin to reclassification and that it should not be treated as a confirmed structural signal.
+  10. **Operative Sessions Rule**: Always use `sessions_to_armed_confirmation` as the operative figure, not `sessions_to_smoothed_gate`.
+
+### Summary Responsibility Matrix
+
+| Feature / Artifact | Output Location / Owner | Format | Primary Consumer |
+|---|---|---|---|
+| **Raw Tables (Parts A–D)** | `report/EMB_MMDDYY_HHMMSS.txt` | ASCII Tables | Quantitative Analysts / Audit Trail |
+| **Telemetry Link Header** | `report/EMB_MMDDYY_HHMMSS.txt` (Line 10) | Plain Text Link | Engineers / Post-processors |
+| **Deterministic Synthesis (Part E)** | `report/EMB_MMDDYY_HHMMSS.txt` (Section E) | ASCII Synthesis Sections | Traders / Human Review |
+| **Machine Telemetry Sidecar** | `report/payload/synthesis_facts_MMDDYY_HHMMSS.json` | Compact JSON Payload | Tier 3 AI Narrator / Dashboards / APIs |
+| **Symlink to Latest Telemetry** | `report/payload/synthesis_facts.json` | Symlink / Copy | Automated Morning CRON Scripts |
+| **Executive Morning Verdict** | Terminal / Chat UI (Tier 3 LLM) | 1-Paragraph Text (<160w) | Portfolio Manager Pre-Open Directive |
 

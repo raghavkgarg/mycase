@@ -55,7 +55,7 @@ func (c *Cache) StoreFundamentalsJSON(ctx context.Context, ticker string, data [
 
 // isFreshFundamentals reports whether cached fundamentals fetched at fetchedAt
 // are still fresh against the ticker market's most recent settled EOD
-// (NYSE 16:00 ET for US, NSE 21:00 IST otherwise).
+// (NYSE 16:00 ET for US, NSE 17:00 IST otherwise).
 func isFreshFundamentals(ticker string, fetchedAt time.Time) bool {
 	return marketcal.ClockForTicker(ticker).IsFreshEOD(fetchedAt, time.Now())
 }

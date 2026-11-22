@@ -24,6 +24,8 @@ just adds any missing tables.
 | Pipeline-stage handoffs | `proposals` | The `draft` → `optimized` → `final` candidate sets |
 | Final selections + driver metrics | `selections` | Cross-run comparison source (replaces `.txt` parsing) |
 | Tax lots / transactions / realized gains | `tax_transactions`, `tax_lots`, `realized_gains` | Owned by `pkg/tax` (see below) |
+| Verified price-spike exemptions | `price_spike_exceptions` | Audited corporate demergers / splits exempt from `> 40%` 1D jump alerts |
+| Operational manual checks | `manual_interventions` | Scoped operator tasks surfaced in `pit analysis` System Health until resolved |
 
 ### What stays as files (human artifacts)
 
@@ -128,6 +130,37 @@ here (BIGINT epoch timestamps, DOUBLE money, composite PKs, no FK constraints):
 import). These tables are **owned by `pkg/tax`** (its `Store` defines the DDL and access
 methods via a `*sql.DB` handle from `cache.Conn()`), keeping the dependency direction
 domain → cache. See `docs/2-10-architecture.md` D11 and `docs/1-80-runbook.md` §7b.
+
+### `price_spike_exceptions` & `manual_interventions` (Data Integrity & Governance)
+
+Two governance tables (`pkg/cache/db.go` & `pkg/pithistory/db.go`) power automated
+data-quality tracking without suppressing real anomalies:
+
+```sql
+CREATE TABLE IF NOT EXISTS price_spike_exceptions (
+    ticker     VARCHAR NOT NULL,
+    date       DATE    NOT NULL,
+    kind       VARCHAR NOT NULL DEFAULT 'DEMERGER',
+    note       VARCHAR,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (ticker, date)
+);
+
+CREATE TABLE IF NOT EXISTS manual_interventions (
+    id          VARCHAR PRIMARY KEY,
+    scope       VARCHAR NOT NULL DEFAULT 'ALL',   -- 'ALL', 'NSE', 'US', or index name
+    severity    VARCHAR NOT NULL DEFAULT 'WARN',  -- 'INFO', 'WARN', 'CRITICAL'
+    summary     VARCHAR NOT NULL,
+    action_hint VARCHAR,
+    status      VARCHAR NOT NULL DEFAULT 'OPEN',  -- 'OPEN' | 'RESOLVED'
+    resolution  VARCHAR,
+    created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    resolved_at TIMESTAMP
+);
+```
+
+- `price_spike_exceptions` (`pkg/cache/price_audit.go`, managed via `mycase db audit-prices`) records verified corporate demergers/actions with `|1D return| > 40%` so `AuditDataHealth` stays green without blinding future spike alerts.
+- `manual_interventions` (`pkg/cache/manual_checks.go`, managed via `mycase db checks`) persists open manual follow-ups so `pit analysis` surfaces them in **Section 0 Box 4 (`TODAY'S DIRECTIVE & SYSTEM HEALTH`)** and **Section 6** until marked `RESOLVED`.
 
 ---
 

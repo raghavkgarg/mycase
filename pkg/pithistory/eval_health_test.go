@@ -75,10 +75,11 @@ VALUES ('HEALTHY1', '{"DeliveryDate":"2026-08-26"}');
 	_, err = db.db.ExecContext(ctx, `
 INSERT INTO pit_candidate_scores 
     (as_of_date, index_name, method, ticker, sector, passed_stage1, raw_score, effective_score, 
-     composite_rs, vcp_ratio, rvol_z_score, decayed_pp, delivery_delta, selected, final_weight)
+     composite_rs, vcp_ratio, rvol_z_score, decayed_pp, delivery_delta, selected, final_weight, rejection_reason, data_fetch_failed)
 VALUES 
-    ('2026-08-26', 'niftytotalmarket', 'earlymb', 'HEALTHY1', 'Tech', true, 45.0, 45.0, 0.25, 0.45, 1.2, 1.0, 0.10, true, 0.2),
-    ('2026-08-26', 'niftytotalmarket', 'earlymb', 'NSE:BIRET', 'Real Estate', false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, 0.0);
+    ('2026-08-26', 'niftytotalmarket', 'earlymb', 'HEALTHY1', 'Tech', true, 45.0, 45.0, 0.25, 0.45, 1.2, 1.0, 0.10, true, 0.2, '', false),
+    ('2026-08-26', 'niftytotalmarket', 'earlymb', 'NSE:BIRET', 'Real Estate', false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, 0.0, '', false),
+    ('2026-08-26', 'niftytotalmarket', 'earlymb', 'NSE:BAGMANE', 'Real Estate', false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, 0.0, 'DATA_FETCH_FAILED: historical price bars unavailable', true);
 `)
 	if err != nil {
 		t.Fatalf("seeding candidates: %v", err)
@@ -89,14 +90,147 @@ VALUES
 		t.Fatalf("AuditDataHealth failed: %v", err)
 	}
 
-	if rep.TotalCandidates != 2 {
-		t.Errorf("expected 2 candidates, got %d", rep.TotalCandidates)
+	if rep.TotalCandidates != 3 {
+		t.Errorf("expected 3 candidates, got %d", rep.TotalCandidates)
 	}
-	// NSE:BIRET has no price or delivery, but is an exempt REIT, so stale counts should be 0.
+	// NSE:BIRET and NSE:BAGMANE are exempt REITs, so stale and missing counts should be 0.
 	if rep.PricesStaleCount != 0 {
 		t.Errorf("expected 0 stale prices (REIT exempt), got %d", rep.PricesStaleCount)
 	}
 	if rep.DeliveryStaleCount != 0 {
 		t.Errorf("expected 0 stale delivery (REIT exempt), got %d", rep.DeliveryStaleCount)
+	}
+	if rep.MissingDataCount != 0 {
+		t.Errorf("expected 0 missing data (REIT exempt), got %d", rep.MissingDataCount)
+	}
+	if rep.PriceSpikeCount != 0 {
+		t.Errorf("expected 0 price spikes in healthy seed, got %d", rep.PriceSpikeCount)
+	}
+}
+
+func TestAuditDataHealth_PriceSpikeAlert(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "test_spike_health.db"))
+	if err != nil {
+		t.Fatalf("failed to open test db: %v", err)
+	}
+	defer db.Close()
+
+	_, err = db.db.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS prices (
+    date DATE,
+    ticker VARCHAR,
+    close DOUBLE,
+    volume BIGINT
+);
+CREATE TABLE IF NOT EXISTS fundamentals (
+    ticker VARCHAR,
+    raw_json VARCHAR
+);
+INSERT INTO prices (date, ticker, close, volume) VALUES
+    ('2026-08-24', 'NSE:SPIKER', 100.0, 10000),
+    ('2026-08-25', 'NSE:SPIKER', 500.0, 0),
+    ('2026-08-26', 'NSE:SPIKER', 100.0, 12000);
+INSERT INTO fundamentals (ticker, raw_json) VALUES ('NSE:SPIKER', '{"DeliveryDate":"2026-08-26"}');
+INSERT INTO pit_candidate_scores
+    (as_of_date, index_name, method, ticker, sector, passed_stage1, raw_score, effective_score,
+     composite_rs, vcp_ratio, rvol_z_score, decayed_pp, delivery_delta, selected, final_weight)
+VALUES
+    ('2026-08-26', 'niftytotalmarket', 'earlymb', 'NSE:SPIKER', 'Industrials', true, 30.0, 30.0, 0.2, 0.5, 1.0, 0.0, 0.05, false, 0.0);
+`)
+	if err != nil {
+		t.Fatalf("seed db: %v", err)
+	}
+
+	rep, err := db.AuditDataHealth(ctx, "2026-08-26", "", "niftytotalmarket", "earlymb")
+	if err != nil {
+		t.Fatalf("AuditDataHealth: %v", err)
+	}
+	if rep.PriceSpikeCount != 2 {
+		t.Errorf("expected 2 |1D return|>40%% spikes (+400%% and -80%%), got %d (%v)", rep.PriceSpikeCount, rep.PriceSpikeAlerts)
+	}
+	if rep.HealthStatus != "DEGRADED" {
+		t.Errorf("expected HealthStatus=DEGRADED when spikes present, got %s", rep.HealthStatus)
+	}
+
+	var buf bytes.Buffer
+	RenderDataHealthReport(&buf, rep, &RunSummaryRow{AsOfDate: "2026-08-26"}, nil, "niftytotalmarket", 0, 0)
+	if !strings.Contains(buf.String(), "|1D return| > 40%") {
+		t.Errorf("expected price spike alert in rendered report, got:\n%s", buf.String())
+	}
+
+	// Recording both dates in price_spike_exceptions clears alerts and restores OPTIMAL health.
+	_, err = db.db.ExecContext(ctx, `
+		INSERT INTO price_spike_exceptions (ticker, date, kind, note) VALUES
+			('NSE:SPIKER', DATE '2026-08-25', 'DEMERGER', 'test exception 1'),
+			('NSE:SPIKER', DATE '2026-08-26', 'DEMERGER', 'test exception 2')
+	`)
+	if err != nil {
+		t.Fatalf("insert exceptions: %v", err)
+	}
+	rep2, err := db.AuditDataHealth(ctx, "2026-08-26", "", "niftytotalmarket", "earlymb")
+	if err != nil {
+		t.Fatalf("AuditDataHealth post-exception: %v", err)
+	}
+	if rep2.PriceSpikeCount != 0 || rep2.PriceSpikeExceptionCount != 2 {
+		t.Errorf("expected 0 unverified spikes and 2 exceptions, got spikes=%d exceptions=%d", rep2.PriceSpikeCount, rep2.PriceSpikeExceptionCount)
+	}
+	if rep2.HealthStatus != "OPTIMAL" {
+		t.Errorf("expected HealthStatus=OPTIMAL after exempting spikes, got %s", rep2.HealthStatus)
+	}
+}
+
+func TestAuditDataHealth_ManualInterventions(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "test_manual.db")
+
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("failed to open test db: %v", err)
+	}
+	defer db.Close()
+
+	_, err = db.db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS prices (date DATE, ticker VARCHAR, close DOUBLE, volume BIGINT);
+		CREATE TABLE IF NOT EXISTS fundamentals (ticker VARCHAR, raw_json VARCHAR);
+		INSERT INTO prices VALUES ('2026-11-09', 'NSE:CUPID', 100.0, 50000);
+		INSERT INTO fundamentals VALUES ('NSE:CUPID', '{"DeliveryDate":"2026-11-09"}');
+		INSERT INTO pit_candidate_scores
+			(as_of_date, index_name, method, ticker, sector, passed_stage1, raw_score, effective_score,
+			 composite_rs, vcp_ratio, rvol_z_score, decayed_pp, delivery_delta, selected, final_weight)
+		VALUES
+			('2026-11-09', 'niftytotalmarket', 'earlymb', 'NSE:CUPID', 'Healthcare', true, 69.0, 40.0, 1.9, 0.64, 1.1, 1.0, 0.116, true, 0.2);
+		INSERT INTO manual_interventions (id, scope, severity, summary, action_hint, status) VALUES
+			('chk-nse', 'NSE', 'WARN', 'Verify NSE demerger ratio', 'mycase db audit-prices', 'OPEN'),
+			('chk-us',  'US',  'WARN', 'US anomaly ignored for NSE', '', 'OPEN');
+	`)
+	if err != nil {
+		t.Fatalf("seed manual interventions db: %v", err)
+	}
+
+	rep, err := db.AuditDataHealth(ctx, "2026-11-09", "", "niftytotalmarket", "earlymb")
+	if err != nil {
+		t.Fatalf("AuditDataHealth: %v", err)
+	}
+	if len(rep.PendingManualActions) != 1 || !strings.Contains(rep.PendingManualActions[0], "chk-nse") {
+		t.Fatalf("expected only NSE manual intervention, got %v", rep.PendingManualActions)
+	}
+
+	var buf bytes.Buffer
+	RenderDataHealthReport(&buf, rep, &RunSummaryRow{AsOfDate: "2026-11-09"}, nil, "niftytotalmarket", 0, 0)
+	if !strings.Contains(buf.String(), "chk-nse") || !strings.Contains(buf.String(), "mycase db checks --resolve chk-nse") {
+		t.Errorf("expected manual intervention details in Section 6 output, got:\n%s", buf.String())
+	}
+
+	// Mark resolved -> cleared from PendingManualActions.
+	if _, err := db.db.ExecContext(ctx, `UPDATE manual_interventions SET status = 'RESOLVED', resolved_at = CURRENT_TIMESTAMP WHERE id = 'chk-nse'`); err != nil {
+		t.Fatalf("resolve chk-nse: %v", err)
+	}
+	repResolved, err := db.AuditDataHealth(ctx, "2026-11-09", "", "niftytotalmarket", "earlymb")
+	if err != nil {
+		t.Fatalf("AuditDataHealth after resolve: %v", err)
+	}
+	if len(repResolved.PendingManualActions) != 0 {
+		t.Errorf("expected 0 pending manual actions after resolve, got %v", repResolved.PendingManualActions)
 	}
 }

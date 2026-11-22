@@ -26,12 +26,14 @@ type StagedCandidate struct {
 	DeliveryDelta     float64 `json:"delivery_delta"`
 	VCPRatio          float64 `json:"vcp_ratio"`
 	CompositeRS       float64 `json:"composite_rs"`
-	RawScore          float64 `json:"raw_score"`
-	ScoreCV           float64 `json:"score_cv"`
-	PersistenceStreak int     `json:"persistence_streak"`
-	CurrentPrice      float64 `json:"current_price"`
-	ATR20             float64 `json:"atr_20"`
-	ADV20D            float64 `json:"adv_20d"`
+	RawScore          float64  `json:"raw_score"`
+	ScoreCV           float64  `json:"score_cv"`
+	PersistenceStreak int      `json:"persistence_streak"`
+	LaunchpadState    string   `json:"launchpad_state,omitempty"`
+	PreIgnitionVol    *float64 `json:"pre_ignition_vol,omitempty"`
+	CurrentPrice      float64  `json:"current_price"`
+	ATR20             float64  `json:"atr_20"`
+	ADV20D            float64  `json:"adv_20d"`
 }
 
 // CalculateSetupQuality measures kinetic coiling tension:
@@ -272,6 +274,7 @@ WITH recent_runs AS (
 t_dates AS (
     SELECT 
         MAX(CASE WHEN rn = 2 THEN as_of_date END) AS d_t1,
+        MAX(CASE WHEN rn = 3 THEN as_of_date END) AS d_t2,
         MAX(CASE WHEN rn = 4 THEN as_of_date END) AS d_t3
     FROM recent_runs
 ),
@@ -283,6 +286,7 @@ candidate_history AS (
         AVG(c.raw_score) AS avg_score,
         STDDEV_POP(c.raw_score) AS std_score,
         MAX(CASE WHEN c.as_of_date = d.d_t1 AND c.passed_stage1 AND NOT COALESCE(c.data_fetch_failed, false) THEN c.raw_score END) AS s_t1,
+        MAX(CASE WHEN c.as_of_date = d.d_t2 AND c.passed_stage1 AND NOT COALESCE(c.data_fetch_failed, false) THEN c.raw_score END) AS s_t2,
         MAX(CASE WHEN c.as_of_date = d.d_t3 AND c.passed_stage1 AND NOT COALESCE(c.data_fetch_failed, false) THEN c.raw_score END) AS s_t3
     FROM pit_candidate_scores c
     JOIN recent_runs r ON c.as_of_date = r.as_of_date
@@ -306,7 +310,9 @@ latest_candidates AS (
             ELSE 0.0 
         END AS score_cv,
         CASE WHEN h.s_t1 IS NOT NULL AND h.s_t1 > 0 THEN c.raw_score - h.s_t1 ELSE NULL END AS delta_1d,
-        CASE WHEN h.s_t3 IS NOT NULL AND h.s_t3 > 0 THEN c.raw_score - h.s_t3 ELSE NULL END AS delta_3d
+        CASE WHEN h.s_t3 IS NOT NULL AND h.s_t3 > 0 THEN c.raw_score - h.s_t3 ELSE NULL END AS delta_3d,
+        COALESCE(h.s_t1, 0.0) AS s_t1,
+        COALESCE(h.s_t2, 0.0) AS s_t2
     FROM v_pit_candidate_scores c
     LEFT JOIN candidate_history h ON c.ticker = h.ticker
     WHERE c.as_of_date = ?
@@ -327,7 +333,9 @@ SELECT
     persistence_streak,
     score_cv,
     delta_1d,
-    delta_3d
+    delta_3d,
+    s_t1,
+    s_t2
 FROM latest_candidates
 WHERE persistence_streak >= 1
 ORDER BY raw_score DESC;
@@ -337,10 +345,15 @@ ORDER BY raw_score DESC;
 		return nil, fmt.Errorf("querying candidates for staging: %w", err)
 	}
 
+	type lpTrajMeta struct {
+		d1, d3 *float64
+		s1, s2 float64
+	}
+	trajByTicker := make(map[string]lpTrajMeta)
 	var rawCandidates []StagedCandidate
 	for rows.Next() {
 		var cand StagedCandidate
-		var eff, rvol float64
+		var eff, rvol, s1, s2 float64
 		var d1Ptr, d3Ptr *float64
 		if err := rows.Scan(
 			&cand.Ticker,
@@ -355,6 +368,8 @@ ORDER BY raw_score DESC;
 			&cand.ScoreCV,
 			&d1Ptr,
 			&d3Ptr,
+			&s1,
+			&s2,
 		); err == nil {
 			// Automated FADE-SHARP & Distribution Quarantine Rule (v4.1.2 Canonical):
 			if IsCandidateQuarantined(d1Ptr, d3Ptr, cand.VCPRatio, cand.DeliveryDelta) {
@@ -362,6 +377,7 @@ ORDER BY raw_score DESC;
 			}
 			cand.SetupQuality = CalculateSetupQuality(cand.CompositeRS, cand.VCPRatio)
 			cand.IgnitionCode, cand.IgnitionSignal = GetIgnitionStatus(cand.DeliveryDelta)
+			trajByTicker[cand.Ticker] = lpTrajMeta{d1: d1Ptr, d3: d3Ptr, s1: s1, s2: s2}
 			rawCandidates = append(rawCandidates, cand)
 		}
 	}
@@ -369,24 +385,31 @@ ORDER BY raw_score DESC;
 
 	var qualified []StagedCandidate
 	for _, cand := range rawCandidates {
-		// Fetch latest price and ATR20 from prices table
+		// Fetch latest 20D ATR/ADV and T-1 5D/50D pre-ignition volume from prices table
 		pQuery := `
-SELECT close, ABS(close - COALESCE(open, close)) as bar_atr, COALESCE(volume, 0) * close as traded_val
+SELECT date::VARCHAR, close, ABS(close - COALESCE(open, close)) as bar_atr, COALESCE(volume, 0) * close as traded_val, COALESCE(volume, 0) as vol
 FROM prices 
 WHERE ticker = ? AND date <= ?
 ORDER BY date DESC 
-LIMIT 20;
+LIMIT 55;
 `
 		if pRows, pErr := p.db.QueryContext(ctx, pQuery, cand.Ticker, latestDate); pErr == nil {
 			var closes []float64
 			var atrs []float64
+			var priorVols []float64
 			var advSum float64
 			for pRows.Next() {
-				var cl, barAtr, val float64
-				if pRows.Scan(&cl, &barAtr, &val) == nil {
-					closes = append(closes, cl)
-					atrs = append(atrs, barAtr)
-					advSum += val
+				var dt string
+				var cl, barAtr, val, vol float64
+				if pRows.Scan(&dt, &cl, &barAtr, &val, &vol) == nil {
+					if len(closes) < 20 {
+						closes = append(closes, cl)
+						atrs = append(atrs, barAtr)
+						advSum += val
+					}
+					if dt < latestDate && len(priorVols) < 50 {
+						priorVols = append(priorVols, vol)
+					}
 				}
 			}
 			pRows.Close()
@@ -402,7 +425,47 @@ LIMIT 20;
 				cand.ATR20 = sumAtr / float64(len(atrs))
 				cand.ADV20D = advSum / float64(len(atrs))
 			}
+			if len(priorVols) >= 50 {
+				var sum5, sum50 float64
+				for i, v := range priorVols {
+					if i < 5 {
+						sum5 += v
+					}
+					sum50 += v
+				}
+				if avg50 := sum50 / 50.0; avg50 > 0 {
+					ratio := (sum5 / 5.0) / avg50
+					cand.PreIgnitionVol = &ratio
+				}
+			}
 		}
+
+		tm := trajByTicker[cand.Ticker]
+		var st1Ptr, st2Ptr *float64
+		if tm.s1 > 0 {
+			st1 := tm.s1
+			st1Ptr = &st1
+		}
+		if tm.s2 > 0 {
+			st2 := tm.s2
+			st2Ptr = &st2
+		}
+		cand.LaunchpadState = ClassifyLaunchpad(LaunchpadMetrics{
+			Ticker:              cand.Ticker,
+			Sector:              cand.Sector,
+			RawScore:            cand.RawScore,
+			VCPRatio:            cand.VCPRatio,
+			DeliveryDelta:       cand.DeliveryDelta,
+			CompositeRS:         cand.CompositeRS,
+			ScoreCV:             cand.ScoreCV,
+			Delta1D:             tm.d1,
+			Delta3D:             tm.d3,
+			ST0:                 cand.RawScore,
+			ST1:                 st1Ptr,
+			ST2:                 st2Ptr,
+			PreIgnitionVolRatio: cand.PreIgnitionVol,
+			S1Passed:            true,
+		})
 
 		// Minimum liquidity capacity defense: ADV >= ₹50L (fallback ₹1 Cr preferred)
 		if cand.ADV20D > 0 && cand.ADV20D < 5000000 {
@@ -481,6 +544,7 @@ CREATE TABLE IF NOT EXISTS pre_production_staging (
     raw_score DOUBLE,
     score_cv DOUBLE,
     persistence_streak INT,
+    launchpad_state VARCHAR,
     current_price DOUBLE,
     atr_20 DOUBLE,
     adv_20d DOUBLE,
@@ -491,6 +555,7 @@ CREATE TABLE IF NOT EXISTS pre_production_staging (
 	if _, err := p.db.ExecContext(ctx, schemaQuery); err != nil {
 		return err
 	}
+	_, _ = p.db.ExecContext(ctx, "ALTER TABLE pre_production_staging ADD COLUMN IF NOT EXISTS launchpad_state VARCHAR;")
 
 	// Delete existing records for today
 	_, _ = p.db.ExecContext(ctx, "DELETE FROM pre_production_staging WHERE as_of_date = ?", asOfDate)
@@ -499,14 +564,14 @@ CREATE TABLE IF NOT EXISTS pre_production_staging (
 INSERT INTO pre_production_staging (
     as_of_date, ticker, sector, weight, setup_quality, ignition_signal,
     delivery_delta, vcp_ratio, composite_rs, raw_score, score_cv,
-    persistence_streak, current_price, atr_20, adv_20d, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP);
+    persistence_streak, launchpad_state, current_price, atr_20, adv_20d, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP);
 `
 	for _, s := range staged {
 		_, err := p.db.ExecContext(ctx, insertQuery,
 			asOfDate, s.Ticker, s.Sector, s.Weight, s.SetupQuality, s.IgnitionSignal,
 			s.DeliveryDelta, s.VCPRatio, s.CompositeRS, s.RawScore, s.ScoreCV,
-			s.PersistenceStreak, s.CurrentPrice, s.ATR20, s.ADV20D,
+			s.PersistenceStreak, s.LaunchpadState, s.CurrentPrice, s.ATR20, s.ADV20D,
 		)
 		if err != nil {
 			return err
@@ -527,10 +592,10 @@ func PrintStagingSummary(candidates []StagedCandidate, outCSVPath string, exclud
 	fmt.Printf("Ranking Metric     : Setup Quality = max(0.10, 1 + Comp RS) / (VCP + 0.10) [Insulated from Delivery]\n")
 	fmt.Printf("Timing Overlay     : Ignition Signal = Delivery Delta %% (Tiebreaker & Visual Flag)\n")
 	fmt.Println(strings.Repeat("-", 125))
-	fmt.Printf("%-4s  %-15s  %-18s  %7s  %13s  %-18s  %7s  %7s  %7s  %8s  %s\n",
-		"Rank", "Ticker", "Sector", "Weight", "Setup Quality", "Ignition Signal", "VCP", "Comp RS", "Deliv Δ", "Score CV", "Streak")
-	fmt.Printf("%-4s  %-15s  %-18s  %7s  %13s  %-18s  %7s  %7s  %7s  %8s  %s\n",
-		"----", "------", "------", "------", "-------------", "---------------", "---", "-------", "-------", "--------", "------")
+	fmt.Printf("%-4s  %-15s  %-18s  %7s  %13s  %-18s  %-15s  %7s  %7s  %7s  %8s  %s\n",
+		"Rank", "Ticker", "Sector", "Weight", "Setup Quality", "Ignition Signal", "Launchpad", "VCP", "Comp RS", "Deliv Δ", "Score CV", "Streak")
+	fmt.Printf("%-4s  %-15s  %-18s  %7s  %13s  %-18s  %-15s  %7s  %7s  %7s  %8s  %s\n",
+		"----", "------", "------", "------", "-------------", "---------------", "---------", "---", "-------", "-------", "--------", "------")
 
 	var totalWeight float64
 	for i, c := range candidates {
@@ -539,8 +604,12 @@ func PrintStagingSummary(candidates []StagedCandidate, outCSVPath string, exclud
 		if len(sector) > 18 {
 			sector = sector[:18]
 		}
-		fmt.Printf("%-4d  %-15s  %-18s  %6.1f%%  %13.2f  %-18s  %7.2f  %+6.1f%%  %+6.1f%%  %7.2f   %dx\n",
-			i+1, c.Ticker, sector, c.Weight*100.0, c.SetupQuality, c.IgnitionSignal,
+		lpState := c.LaunchpadState
+		if lpState == "" {
+			lpState = "-"
+		}
+		fmt.Printf("%-4d  %-15s  %-18s  %6.1f%%  %13.2f  %-18s  %-15s  %7.2f  %+6.1f%%  %+6.1f%%  %7.2f   %dx\n",
+			i+1, c.Ticker, sector, c.Weight*100.0, c.SetupQuality, c.IgnitionSignal, lpState,
 			c.VCPRatio, c.CompositeRS*100.0, c.DeliveryDelta*100.0, c.ScoreCV, c.PersistenceStreak)
 	}
 	fmt.Println(strings.Repeat("-", 125))

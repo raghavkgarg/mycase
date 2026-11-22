@@ -4,14 +4,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/raghavkgarg/mycase/pkg/stockpicker"
 )
 
-const ShadowReliefRuleSignature = "shadow_relief_v2:roce_deliv_override(deliv>=0.09,rs>=0.15,vcp<=1.20);sector_cfo_relief(Financials,RealEstate,rs>=0.0,vcp<=1.25,roe>=0.12);graduated_base_mult(0-1w:0.50,2-3w:0.75)"
+const ShadowReliefRuleSignature = "shadow_relief_v2:roce_deliv_override(deliv>=0.09,rs>=0.15,vcp<=1.20);sector_cfo_relief(Financials,RealEstate,deliv>=0.0,rs>0.0,0.0<vcp<=1.25,roe>=0.12);graduated_base_mult(0-1w:0.50,2-3w:0.75)"
 
 func getGitCommitHash() string {
 	out, err := exec.Command("git", "rev-parse", "--short", "HEAD").Output()
@@ -78,23 +80,43 @@ func (p *DB) auditExchangeHolidays(ctx context.Context, exchange, minDate, maxDa
 
 // RunDeepAnalysis performs institutional deduction analytics purely from DuckDB tables.
 func (p *DB) RunDeepAnalysis(ctx context.Context, indexName, method string, lookbackDays int, marketOverride ...string) error {
+	opts := AnalysisOptions{
+		Mode:         "daily",
+		LookbackDays: lookbackDays,
+	}
+	if len(marketOverride) > 0 {
+		opts.MarketOverride = marketOverride[0]
+	}
+	return p.RunDeepAnalysisWithOptions(ctx, indexName, method, opts, os.Stdout)
+}
+
+// RunDeepAnalysisWithOptions performs institutional deduction analytics with operational tiers (Parts A, B, C, and D).
+func (p *DB) RunDeepAnalysisWithOptions(ctx context.Context, indexName, method string, opts AnalysisOptions, w io.Writer) error {
+	if w == nil {
+		w = os.Stdout
+	}
 	indexName = NormalizeIndexName(indexName)
-	limit := lookbackDays
+	limit := opts.LookbackDays
 	if limit <= 0 {
-		limit = 60
+		limit = 1000
 	}
 	runs, err := p.GetRunHistory(ctx, indexName, method, limit)
 	if err != nil {
 		return fmt.Errorf("failed to fetch run history: %w", err)
 	}
 	if len(runs) == 0 {
-		fmt.Printf("No PIT historical records found in %s for index=%s, method=%s\n", DefaultDBPath, indexName, method)
+		fmt.Fprintf(w, "No PIT historical records found in %s for index=%s, method=%s\n", DefaultDBPath, indexName, method)
 		return nil
 	}
 
+	isAudit := strings.EqualFold(opts.Mode, "audit") || strings.EqualFold(opts.Mode, "full")
+	if isAudit {
+		opts.FullHistory = true
+	}
+
 	market := ""
-	if len(marketOverride) > 0 && marketOverride[0] != "" {
-		market = strings.ToLower(marketOverride[0])
+	if opts.MarketOverride != "" {
+		market = strings.ToLower(opts.MarketOverride)
 	}
 	currSym := "₹"
 	marketDisplay := "India (NSE)"
@@ -108,163 +130,239 @@ func (p *DB) RunDeepAnalysis(ctx context.Context, indexName, method string, look
 	if len(runs) > 1 {
 		prevRun = &runs[1]
 	}
+	prevDate := ""
+	if prevRun != nil {
+		prevDate = prevRun.AsOfDate
+	}
 
 	commitHash := getGitCommitHash()
 	cfgHash := getConfigFileHash("config/defaults.yaml")
 
-	fmt.Println("=======================================================================================================================")
-	fmt.Println("                      POINT-IN-TIME (PIT) RESEARCH DATABASE DEEP ANALYSIS (DuckDB)                                     ")
-	fmt.Println("=======================================================================================================================")
-	fmt.Printf("Database:       %s\n", DefaultDBPath)
-	fmt.Printf("Universe:       %s\n", indexName)
-	fmt.Printf("Strategy:       %s\n", method)
-	fmt.Printf("Market:         %s (Currency: %s)\n", marketDisplay, currSym)
-	fmt.Printf("Engine Build:   commit %s | Config SHA: %s\n", commitHash, cfgHash)
+	fmt.Fprintln(w, "=======================================================================================================================")
+	fmt.Fprintln(w, "                      POINT-IN-TIME (PIT) RESEARCH DATABASE DEEP ANALYSIS (DuckDB)                                     ")
+	fmt.Fprintln(w, "=======================================================================================================================")
+	fmt.Fprintf(w, "Database:       %s\n", DefaultDBPath)
+	fmt.Fprintf(w, "Universe:       %s\n", indexName)
+	fmt.Fprintf(w, "Strategy:       %s\n", method)
+	fmt.Fprintf(w, "Market:         %s (Currency: %s)\n", marketDisplay, currSym)
+	fmt.Fprintf(w, "Engine Build:   commit %s | Config SHA: %s\n", commitHash, cfgHash)
 	exchangeKey := "NSE"
 	if marketDisplay == "US" {
 		exchangeKey = "NYSE"
 	}
 	earliestDate := runs[len(runs)-1].AsOfDate
 	latestDate := latestRun.AsOfDate
-	fmt.Printf("Calendar Audit: %s\n", p.auditExchangeHolidays(ctx, exchangeKey, earliestDate, latestDate))
-	fmt.Printf("Total PIT Runs: %d recorded runs (Latest As-Of: %s)\n", len(runs), latestRun.AsOfDate)
-	fmt.Println("-----------------------------------------------------------------------------------------------------------------------")
+	fmt.Fprintf(w, "Calendar Audit: %s\n", p.auditExchangeHolidays(ctx, exchangeKey, earliestDate, latestDate))
+	ts := opts.ReportTimestamp
+	if ts == "" {
+		ts = time.Now().Format("010206_150405")
+		opts.ReportTimestamp = ts
+	}
+	fmt.Fprintf(w, "Telemetry Link: report/payload/synthesis_facts_%s.json\n", ts)
+	fmt.Fprintf(w, "Total PIT Runs: %d recorded runs (Latest As-Of: %s)\n", len(runs), latestRun.AsOfDate)
+	fmt.Fprintln(w, "-----------------------------------------------------------------------------------------------------------------------")
 
-	// ==========================================
-	// 0. EXECUTIVE SUMMARY & DAILY ACTION FEED
-	// ==========================================
-	_, _ = p.PrintExecutiveSummarySection(ctx, indexName, method, runs, &latestRun, prevRun, os.Stdout)
-
-	// ==========================================
-	// 1. STAGE 1 HARD FILTER ATTRITION BOTTLENECKS
-	// ==========================================
-	_, _ = p.PrintAttritionSection(ctx, latestRun.AsOfDate, indexName, method, latestRun.TotalConstituents, latestRun.Stage1Survivors, os.Stdout)
-
-
-	// ==========================================
-	// 2. MARKET REGIME SENTRY & CAPITAL ALLOCATION
-	// ==========================================
-	_, _ = p.PrintRegimeSection(ctx, indexName, method, runs, &latestRun, os.Stdout)
-
-
-	// ==========================================
-	// 3 & 4. SCORE QUANTILES & SECTOR DEFENSE
-	// ==========================================
-	_, _, _ = p.PrintSectorDefenseSection(ctx, indexName, method, runs, &latestRun, os.Stdout)
-
-
-	// ==========================================
-	// 5. CROSS-RUN SCORE SHIFTS (T vs T-1)
-	// ==========================================
+	// Pre-gather analytical models
 	sec5DeclinerMap := make(map[string]bool)
+	var shiftReport *TrajectoryShiftReport
 	if prevRun != nil {
-		shiftReport, _ := p.PrintTrajectoryShiftsSection(ctx, latestRun.AsOfDate, prevRun.AsOfDate, indexName, method, prevRun.Pillar4Uncalibrated, latestRun.Pillar4Uncalibrated, os.Stdout)
+		shiftReport, _ = p.AnalyzeTrajectoryShifts(ctx, latestRun.AsOfDate, prevRun.AsOfDate, indexName, method, prevRun.Pillar4Uncalibrated, latestRun.Pillar4Uncalibrated)
 		if shiftReport != nil {
 			sec5DeclinerMap = shiftReport.DeclinerMap
 		}
-
-		// ==========================================
-		// 6. UPSTREAM DATA INTEGRITY & FRESHNESS SENTRY
-		// ==========================================
-		_, _ = p.PrintDataHealthSection(ctx, &latestRun, prevRun, indexName, method, os.Stdout)
 	}
 
-	// ==========================================
-	// 7. PRE-BREAKOUT LAUNCHPAD: RUNWAY & ACCUMULATION VELOCITY
-	// ==========================================
-	_, _ = p.PrintLaunchpadSection(ctx, indexName, method, &latestRun, sec5DeclinerMap, os.Stdout)
+	nearMissReport, radarTickers, _ := p.AnalyzeNearMissRadar(ctx, latestRun.AsOfDate, prevDate, indexName, method)
 
-	// ==========================================
-	// 8A. STEALTH ACCUMULATION & NEAR-MISS RADAR (Tracked Watchlist)
-	// ==========================================
-	prevDate := ""
-	if prevRun != nil {
-		prevDate = prevRun.AsOfDate
+	var dailyGainers *DailyGainersReport
+	if prevDate != "" {
+		dailyGainers, _ = p.AnalyzeDailyGainers(ctx, latestRun.AsOfDate, prevDate, indexName, method, radarTickers)
 	}
-	_, radarTickers, _ := p.PrintNearMissSection(ctx, latestRun.AsOfDate, prevDate, indexName, method, os.Stdout)
 
-	// 8B. Fixed-Horizon Radar Alpha Audit (Survivorship-bias-free cohorts vs EW Benchmark)
-	_ = p.PrintRadarPerformanceAudit(ctx, indexName, method)
-
-	// ==========================================
-	// 8C. POST-EARNINGS FAST-TRACK WATCHLIST (PEAD Monitor)
-	// ==========================================
-	// Auto-backfill if database has not yet populated historical episodes
+	// Auto-backfill & advance PEAD episodes
 	var peadCount int
 	_ = p.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM pead_episodes").Scan(&peadCount)
 	if peadCount <= 4 {
 		_ = p.BackfillPEADEpisodes(ctx, indexName, method)
 	}
-
-	// 1. Advance existing episodes based on current session prices & materialized scores
 	_ = p.AdvancePEADEpisodes(ctx, latestRun.AsOfDate, indexName, method)
-
-	// 2. Fetch daily gainers to discover and upsert new PEAD entries
-	var dailyGainers *DailyGainersReport
-	if prevDate != "" {
-		dailyGainers, _ = p.AnalyzeDailyGainers(ctx, latestRun.AsOfDate, prevDate, indexName, method, radarTickers)
-		if dailyGainers != nil {
-			var peadCandidates []PEADCandidate
-			for _, g := range dailyGainers.QualifiedGainers {
-				peadCandidates = append(peadCandidates, PEADCandidate{
-					Ticker:    g.Ticker,
-					PrevClose: g.PrevClose,
-					CurrClose: g.CurrClose,
-					GainPct:   g.PctGain,
-					EarnInfo:  g.EarnInfo,
-				})
-			}
-			for _, g := range dailyGainers.UniversalGainers {
-				peadCandidates = append(peadCandidates, PEADCandidate{
-					Ticker:    g.Ticker,
-					PrevClose: g.PrevClose,
-					CurrClose: g.CurrClose,
-					GainPct:   g.PctGain,
-					EarnInfo:  g.EarnInfo,
-				})
-			}
-			_ = p.UpsertPEADEntries(ctx, latestRun.AsOfDate, peadCandidates)
-		}
-	}
-
-	// 3. Render Section 8C
-	_, _ = p.PrintPEADSection(ctx, latestRun.AsOfDate, prevDate, indexName, method, os.Stdout)
-
-	// 8D. Longitudinal PEAD Alpha Audit (Frozen cohorts vs EW Benchmark)
-	_ = p.PrintPEADAlphaAudit(ctx, indexName, method, os.Stdout)
-
-	// ==========================================
-	// 9. DAILY TOP PRICE GAINERS (Stage-1 Cleared vs Universe Gated)
-	// ==========================================
 	if dailyGainers != nil {
-		currSym := "₹"
-		if NormalizeIndexName(indexName) == "sp500" {
-			currSym = "$"
+		var peadCandidates []PEADCandidate
+		for _, g := range dailyGainers.QualifiedGainers {
+			peadCandidates = append(peadCandidates, PEADCandidate{
+				Ticker:    g.Ticker,
+				PrevClose: g.PrevClose,
+				CurrClose: g.CurrClose,
+				GainPct:   g.PctGain,
+				EarnInfo:  g.EarnInfo,
+			})
 		}
-		RenderDailyGainersReport(os.Stdout, dailyGainers, currSym)
+		for _, g := range dailyGainers.UniversalGainers {
+			peadCandidates = append(peadCandidates, PEADCandidate{
+				Ticker:    g.Ticker,
+				PrevClose: g.PrevClose,
+				CurrClose: g.CurrClose,
+				GainPct:   g.PctGain,
+				EarnInfo:  g.EarnInfo,
+			})
+		}
+		_ = p.UpsertPEADEntries(ctx, latestRun.AsOfDate, peadCandidates)
+	}
+	peadReport, _ := p.AnalyzePEADWatchlist(ctx, latestRun.AsOfDate, prevDate, indexName, method)
+
+	execReport, _ := p.AnalyzeExecutiveSummary(ctx, indexName, method, runs, &latestRun, prevRun)
+	attrReport, _ := p.AnalyzeAttrition(ctx, latestRun.AsOfDate, indexName, method, latestRun.TotalConstituents, latestRun.Stage1Survivors)
+	regimeReport, _ := p.AnalyzeRegimeSentry(ctx, indexName, method, runs)
+	sectorReport, _ := p.AnalyzeSectorDefense(ctx, indexName, method, &latestRun)
+	quantilesReport, _ := p.AnalyzeQuantiles(ctx, indexName, method, runs)
+	if nearMissReport != nil && quantilesReport != nil && len(quantilesReport.Historical) > 0 {
+		nearMissReport.TapeAvgDelivery = quantilesReport.Historical[len(quantilesReport.Historical)-1].AvgDeliv
+	}
+	launchpadReport, _ := p.AnalyzeLaunchpadRunway(ctx, indexName, method, &latestRun, sec5DeclinerMap)
+	armedCandidates, _ := p.GetArmedHistory(ctx, indexName, method, true, false)
+	rawArmedCount := 0
+	if rawCandidates, rErr := p.GetArmedHistory(ctx, indexName, method, true, true); rErr == nil {
+		rawArmedCount = len(rawCandidates)
 	}
 
-	// ==========================================
-	// 10. STAGE-1 SHADOW MODE DIVERGENCE (Legacy Gate vs Relief Gate)
-	// ==========================================
-	_ = p.PrintShadowDivergence(ctx, latestRun.AsOfDate, indexName, method)
+	// =======================================================================================================================
+	// PART A — EXECUTIVE COMMAND & TODAY'S TAPE (Daily Fast-Read: ~90s)
+	// =======================================================================================================================
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "=======================================================================================================================")
+	fmt.Fprintf(w, "                      PART A — EXECUTIVE COMMAND & TODAY'S TAPE (As-Of: %s)\n", latestRun.AsOfDate)
+	fmt.Fprintln(w, "=======================================================================================================================")
+	fmt.Fprintln(w)
 
-	// ==========================================
-	// 11. GATE CHURN RATE & POOL STABILITY OSCILLATOR (§6E)
-	// ==========================================
-	_ = p.PrintGateChurnReport(ctx, indexName, method, 10)
+	if execReport != nil {
+		RenderSectionA1(w, execReport)
+		if execReport.ReEntry != nil {
+			RenderSectionA2(w, execReport)
+		}
+		RenderSectionA3(w, execReport)
+	}
 
-	// ==========================================
-	// 12. REGIME-CONDITIONAL FORWARD RETURN STRATIFICATION (§6G)
-	// ==========================================
-	_ = p.PrintRegimeConditionalReturns(ctx, indexName, method)
+	if dailyGainers != nil {
+		RenderDailyGainersReportA4(w, dailyGainers, currSym)
+	}
 
-	// ==========================================
-	// 13. FACTOR VALIDATION & INFORMATION COEFFICIENT (Rank IC by Session Date)
-	// ==========================================
-	_ = p.PrintRankICSection(ctx, indexName, method)
+	if shiftReport != nil {
+		RenderTrajectoryShiftsSectionA5(w, shiftReport)
+	}
 
-	fmt.Println("=======================================================================================================================")
-	fmt.Println("Quantitative deduction analysis complete.")
+	// =======================================================================================================================
+	// PART B — EXECUTION PIPELINE (TOP-OF-BOOK TO INCUBATION)
+	// =======================================================================================================================
+	fmt.Fprintln(w)
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "=======================================================================================================================")
+	fmt.Fprintf(w, "              PART B — EXECUTION PIPELINE: TOP-OF-BOOK TO INCUBATION (As-Of: %s)\n", latestRun.AsOfDate)
+	fmt.Fprintln(w, "=======================================================================================================================")
+
+	lpStateMap := make(map[string]string)
+	if launchpadReport != nil {
+		lpStateMap = RenderLaunchpadSectionB1(w, launchpadReport, sec5DeclinerMap, isAudit)
+	}
+
+	if sectorReport != nil {
+		RenderCounterfactualTop5B2(w, sectorReport, lpStateMap)
+	}
+
+	RenderArmedHistorySectionB3(w, armedCandidates, method, rawArmedCount)
+
+	_ = p.PrintShadowPromotionsB4(ctx, latestRun.AsOfDate, indexName, method, w)
+
+	if nearMissReport != nil {
+		RenderNearMissSectionB5(w, nearMissReport)
+	}
+
+	if peadReport != nil {
+		RenderPEADSectionB6(w, peadReport)
+	}
+
+	// =======================================================================================================================
+	// PART C — REGIME & POOL DIAGNOSTICS (Context & Risk Guardrails)
+	// =======================================================================================================================
+	fmt.Fprintln(w)
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "=======================================================================================================================")
+	fmt.Fprintln(w, "                    PART C — REGIME & POOL DIAGNOSTICS (Context & Risk Guardrails)")
+	fmt.Fprintln(w, "=======================================================================================================================")
+	fmt.Fprintln(w)
+
+	if execReport != nil {
+		RenderSectionC1(w, execReport)
+	}
+
+	if attrReport != nil {
+		RenderAttritionSectionC2(w, attrReport)
+	}
+
+	_ = p.RenderGateChurnSectionC3(ctx, indexName, method, 10, w)
+
+	if sectorReport != nil {
+		RenderUnifiedSectorSectionC4(w, sectorReport)
+	}
+
+	if regimeReport != nil {
+		RenderRegimeSectionC5(w, regimeReport, opts.FullHistory)
+	}
+
+	if quantilesReport != nil {
+		RenderQuantilesSectionC6(w, quantilesReport, opts.FullHistory)
+	}
+
+	// =======================================================================================================================
+	// PART D — QUANTITATIVE VALIDATION & ENGINEERING APPENDIX (Audit Mode / Weekly Review)
+	// =======================================================================================================================
+	if isAudit {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, "=======================================================================================================================")
+		fmt.Fprintln(w, "           PART D — QUANTITATIVE VALIDATION & ENGINEERING APPENDIX (Weekly Review / --audit)")
+		fmt.Fprintln(w, "=======================================================================================================================")
+
+		healthRep, _ := p.AuditDataHealth(ctx, latestRun.AsOfDate, prevDate, indexName, method)
+		if healthRep != nil {
+			_ = p.SaveDataHealth(ctx, healthRep)
+		}
+		var minFetch, maxFetch int64
+		_ = p.db.QueryRowContext(ctx, "SELECT COALESCE(MIN(fetched_at), 0), COALESCE(MAX(fetched_at), 0) FROM fundamentals;").Scan(&minFetch, &maxFetch)
+		RenderDataHealthSectionD1(w, healthRep, &latestRun, prevRun, indexName, minFetch, maxFetch)
+
+		launchpadAlpha, _ := p.AnalyzeLaunchpadAlphaAudit(ctx, indexName, method)
+		if launchpadAlpha != nil {
+			RenderLaunchpadAlphaAuditD2(w, launchpadAlpha)
+		}
+
+		_ = p.RenderRadarPerformanceAuditD3(ctx, indexName, method, w)
+
+		_ = p.RenderPEADAlphaAuditD4(ctx, indexName, method, w)
+
+		_ = p.PrintShadowCalibrationD5(ctx, indexName, method, w)
+
+		_ = p.RenderRegimeConditionalReturnsD6(ctx, indexName, method, w)
+
+		_ = p.RenderRankICSectionD7(ctx, indexName, method, w)
+	}
+
+	// =======================================================================================================================
+	// PART E — SECOND-ORDER QUANTITATIVE SYNTHESIS & EXECUTION AUDIT (Deterministic)
+	// =======================================================================================================================
+	synthesisFacts := p.BuildSynthesisFacts(
+		ctx, indexName, method,
+		&latestRun, prevRun, runs,
+		execReport, dailyGainers, shiftReport,
+		launchpadReport, nearMissReport, peadReport,
+		regimeReport, sectorReport, quantilesReport,
+		armedCandidates, opts,
+	)
+	if synthesisFacts != nil {
+		RenderSectionE(w, synthesisFacts)
+		_ = SaveSynthesisPayload(synthesisFacts)
+	}
+
+	fmt.Fprintln(w, "=======================================================================================================================")
+	fmt.Fprint(w, "Quantitative deduction analysis complete.")
 	return nil
 }

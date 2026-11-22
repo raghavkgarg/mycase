@@ -86,6 +86,25 @@ CREATE TABLE IF NOT EXISTS prices (
     source  VARCHAR,
     PRIMARY KEY (ticker, date)
 );
+CREATE TABLE IF NOT EXISTS price_spike_exceptions (
+    ticker     VARCHAR NOT NULL,
+    date       DATE    NOT NULL,
+    kind       VARCHAR NOT NULL DEFAULT 'DEMERGER',
+    note       VARCHAR,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (ticker, date)
+);
+CREATE TABLE IF NOT EXISTS manual_interventions (
+    id          VARCHAR PRIMARY KEY,
+    scope       VARCHAR NOT NULL DEFAULT 'ALL',
+    severity    VARCHAR NOT NULL DEFAULT 'WARN',
+    summary     VARCHAR NOT NULL,
+    action_hint VARCHAR,
+    status      VARCHAR NOT NULL DEFAULT 'OPEN',
+    resolution  VARCHAR,
+    created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    resolved_at TIMESTAMP
+);
 CREATE TABLE IF NOT EXISTS fundamentals (
     ticker     VARCHAR PRIMARY KEY,
     fetched_at BIGINT  NOT NULL,

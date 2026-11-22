@@ -3,14 +3,19 @@ package pithistory
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
 )
 
 // PrintRegimeConditionalReturns stratifies realized forward returns by macro market regime state (Section 12).
 func (p *DB) PrintRegimeConditionalReturns(ctx context.Context, indexName, method string) error {
+	return p.RenderRegimeConditionalReturnsD6(ctx, indexName, method, os.Stdout)
+}
+
+// RenderRegimeConditionalReturnsD6 renders Section D6 regime-conditional forward returns to an io.Writer.
+func (p *DB) RenderRegimeConditionalReturnsD6(ctx context.Context, indexName, method string, w io.Writer) error {
 	indexName = NormalizeIndexName(indexName)
-	fmt.Println()
-	fmt.Printf("--- 12. REGIME-CONDITIONAL FORWARD RETURN STRATIFICATION (§6G) ---\n")
-	fmt.Println("Forward alpha calibration stratified by macro regime state at scoring time:")
+	fmt.Fprintln(w, "\n--- D6. REGIME-CONDITIONAL FORWARD RETURN STRATIFICATION (§6G) ---")
 
 	// Automatically backfill any candidate forward returns that have reached T+21 trading sessions
 	_, _ = p.BackfillForwardReturns(ctx)
@@ -64,9 +69,9 @@ ORDER BY MIN(regime_multiplier) DESC;
 	}
 	defer rows.Close()
 
-	fmt.Printf("  %-32s | %-5s | %-7s | %-9s | %-11s | %-11s | %-12s | %-8s | %-11s | %s\n",
+	fmt.Fprintf(w, "  %-32s | %-5s | %-7s | %-9s | %-11s | %-11s | %-12s | %-8s | %-11s | %s\n",
 		"Regime Band", "Dates", "Samples", "Avg Score", "Avg 21D Ret", "Bench 21D", "Excess Alpha", "Win Rate", "Alpha Hit %", "Guardrail Status")
-	fmt.Println("  -------------------------------------------------------------------------------------------------------------------------------------------------")
+	fmt.Fprintln(w, "  -------------------------------------------------------------------------------------------------------------------------------------------------")
 
 	count := 0
 	for rows.Next() {
@@ -81,7 +86,7 @@ ORDER BY MIN(regime_multiplier) DESC;
 		if sessionDates < 5 {
 			guardrail = "⚠️ [DATA ACCUMULATION: N_eff < 5]"
 		}
-		fmt.Printf("  %-32s | %5d | %7d | %9.1f | %+10.2f%% | %+10.2f%% | %+11.2f%% | %7.1f%% | %10.1f%% | %s\n",
+		fmt.Fprintf(w, "  %-32s | %5d | %7d | %9.1f | %+10.2f%% | %+10.2f%% | %+11.2f%% | %7.1f%% | %10.1f%% | %s\n",
 			band, sessionDates, samples, avgScore, avgReturn, benchReturn, excessAlpha, winRate, alphaHitRate, guardrail)
 	}
 
@@ -104,12 +109,12 @@ WHERE r.index_name = ? AND r.method = ?;
 `
 		_ = p.db.QueryRowContext(ctx, progressQuery, indexName, method, indexName, method).Scan(&earliestDate, &sessionsElapsed, &maturationDate)
 
-		fmt.Println("  Realized 21-day forward returns pending accumulation of T+21 trading sessions.")
+		fmt.Fprintln(w, "  Realized 21-day forward returns pending accumulation of T+21 trading sessions.")
 		if earliestDate != "" {
-			fmt.Printf("  Cohort Maturity Status : %d / 21 trading sessions elapsed since earliest run (%s).\n", sessionsElapsed, earliestDate)
+			fmt.Fprintf(w, "  Cohort Maturity Status : %d / 21 trading sessions elapsed since earliest run (%s).\n", sessionsElapsed, earliestDate)
 			remaining := 21 - sessionsElapsed
 			if remaining > 0 {
-				fmt.Printf("  Earliest Cohort Focus  : First cohort matures on %s (in %d trading session(s)).\n", maturationDate, remaining)
+				fmt.Fprintf(w, "  Earliest Cohort Focus  : First cohort matures on %s (in %d trading session(s)).\n", maturationDate, remaining)
 			}
 		}
 	}

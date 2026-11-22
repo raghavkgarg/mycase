@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -137,11 +138,11 @@ ON CONFLICT (ticker, entry_date, horizon) DO NOTHING;
 				`, ep.ticker, exitDate, indexName).Scan(&vcp, &deliv)
 				if err == nil {
 					switch {
-					case vcp <= 0.80 && deliv >= 0.03:
+					case vcp <= 0.80 && deliv >= 0.04:
 						stageAtH = "Coil-Ready"
-					case vcp <= 0.80 && deliv < 0.03:
+					case vcp <= 0.80 && deliv < 0.04:
 						stageAtH = "Coiling"
-					case vcp > 0.80 && deliv >= 0.03:
+					case vcp > 0.80 && deliv >= 0.04:
 						stageAtH = "Early Coil"
 					case deliv < 0.0:
 						stageAtH = "Distributing"
@@ -209,8 +210,8 @@ func (p *DB) projectFutureTradingDate(ctx context.Context, startDate string, ses
 	return curr.Format("2006-01-02")
 }
 
-// PrintPEADAlphaAudit renders the fixed-horizon PEAD alpha audit with bootstrap CIs and stage stratifications.
-func (p *DB) PrintPEADAlphaAudit(ctx context.Context, indexName, method string, w io.Writer) error {
+// RenderPEADAlphaAuditD4 renders Section D4 longitudinal PEAD alpha audit with side-by-side || stratification.
+func (p *DB) RenderPEADAlphaAuditD4(ctx context.Context, indexName, method string, w io.Writer) error {
 	indexName = NormalizeIndexName(indexName)
 	_, _ = p.EvaluatePEADHorizonReturns(ctx, indexName, method)
 
@@ -219,8 +220,7 @@ func (p *DB) PrintPEADAlphaAudit(ctx context.Context, indexName, method string, 
 		exchangeKey = "NYSE"
 	}
 
-	fmt.Fprintln(w, "\n--- 8D. LONGITUDINAL PEAD ALPHA AUDIT (Frozen Cohorts vs Equal-Weight Benchmark) ---")
-	fmt.Fprintln(w, "Tracking all earnings gap entrants (>= +8%) at fixed horizons (T+5, T+10, T+21) from gap-day close:")
+	fmt.Fprintln(w, "\n--- D4. LONGITUDINAL PEAD ALPHA AUDIT (Frozen Cohorts vs Equal-Weight Benchmark) ---")
 
 	horizons := []int{5, 10, 21}
 	fmt.Fprintf(w, "  %-7s | %-12s | %-7s | %-11s | %-8s | %-7s | %-24s | %s\n",
@@ -323,11 +323,178 @@ WHERE r.horizon = ?;
 	}
 
 	if hasMaturedAny {
-		p.printPEADStageStratification(ctx, w)
-		p.printPEADGapStratification(ctx, w)
+		p.renderSideBySidePEADStratification(ctx, w)
 	}
 
 	return nil
+}
+
+type peadStratRow struct {
+	Horizon  string
+	Name     string
+	Count    int
+	MeanEx   float64
+	MedEx    float64
+	HitRate  float64
+	IsSmall  bool
+}
+
+func (p *DB) getPEADHorizonStratRows(ctx context.Context, h int) []peadStratRow {
+	var rowsOut []peadStratRow
+
+	// 1. Stage stratification
+	qStage := `
+SELECT 
+    CASE 
+        WHEN r.status_at_h = 'GRADUATED' OR r.stage_at_h = 'Coil-Ready' THEN 'Coil-Ready/Grad'
+        WHEN r.stage_at_h = 'Early Coil' THEN 'Early Coil'
+        WHEN r.stage_at_h = 'Coiling' THEN 'Coiling'
+        WHEN r.stage_at_h = 'Digesting' THEN 'Digesting'
+        WHEN r.stage_at_h = 'Distributing' THEN 'Distributing'
+        WHEN r.status_at_h = 'INVALIDATED' OR r.stage_at_h = 'Invalidated' THEN 'Invalidated'
+        ELSE 'Other'
+    END AS cohort_stage,
+    COUNT(*) AS n,
+    ROUND(AVG(r.excess) * 100.0, 2) AS mean_excess,
+    ROUND(MEDIAN(r.excess) * 100.0, 2) AS median_excess,
+    ROUND(COUNT(CASE WHEN r.excess > 0 THEN 1 END) * 100.0 / COUNT(*), 1) AS hit_rate
+FROM pead_horizon_returns r
+WHERE r.horizon = ?
+GROUP BY cohort_stage
+ORDER BY 
+    CASE cohort_stage
+        WHEN 'Coil-Ready/Grad' THEN 1
+        WHEN 'Early Coil' THEN 2
+        WHEN 'Coiling' THEN 3
+        WHEN 'Digesting' THEN 4
+        WHEN 'Distributing' THEN 5
+        WHEN 'Invalidated' THEN 6
+        ELSE 7
+    END;
+`
+	if rows, err := p.db.QueryContext(ctx, qStage, h); err == nil {
+		for rows.Next() {
+			var stage string
+			var count int
+			var meanEx, medEx, hitRate float64
+			if err := rows.Scan(&stage, &count, &meanEx, &medEx, &hitRate); err == nil {
+				rowsOut = append(rowsOut, peadStratRow{
+					Horizon: fmt.Sprintf("T+%d", h),
+					Name:    stage,
+					Count:   count,
+					MeanEx:  meanEx,
+					MedEx:   medEx,
+					HitRate: hitRate,
+					IsSmall: count < 5,
+				})
+			}
+		}
+		rows.Close()
+	}
+
+	// 2. Gap stratification
+	qGap := `
+SELECT 
+    CASE 
+        WHEN e.gap_pct < 12.0 THEN 'GAP 8% - 12%'
+        WHEN e.gap_pct >= 12.0 AND e.gap_pct < 20.0 THEN 'GAP 12% - 20%'
+        ELSE 'GAP > 20%'
+    END AS gap_tier,
+    COUNT(*) AS n,
+    ROUND(AVG(r.excess) * 100.0, 2) AS mean_excess,
+    ROUND(MEDIAN(r.excess) * 100.0, 2) AS median_excess,
+    ROUND(COUNT(CASE WHEN r.excess > 0 THEN 1 END) * 100.0 / COUNT(*), 1) AS hit_rate
+FROM pead_horizon_returns r
+JOIN pead_episodes e ON r.ticker = e.ticker AND r.entry_date = e.entry_date
+WHERE r.horizon = ?
+GROUP BY gap_tier
+ORDER BY 
+    CASE gap_tier
+        WHEN 'GAP 8% - 12%' THEN 1
+        WHEN 'GAP 12% - 20%' THEN 2
+        WHEN 'GAP > 20%' THEN 3
+        ELSE 4
+    END;
+`
+	if rows, err := p.db.QueryContext(ctx, qGap, h); err == nil {
+		for rows.Next() {
+			var tier string
+			var count int
+			var meanEx, medEx, hitRate float64
+			if err := rows.Scan(&tier, &count, &meanEx, &medEx, &hitRate); err == nil {
+				rowsOut = append(rowsOut, peadStratRow{
+					Horizon: fmt.Sprintf("T+%d", h),
+					Name:    tier,
+					Count:   count,
+					MeanEx:  meanEx,
+					MedEx:   medEx,
+					HitRate: hitRate,
+					IsSmall: count < 5,
+				})
+			}
+		}
+		rows.Close()
+	}
+
+	return rowsOut
+}
+
+func (p *DB) renderSideBySidePEADStratification(ctx context.Context, w io.Writer) {
+	leftList := p.getPEADHorizonStratRows(ctx, 5)
+	rightList := p.getPEADHorizonStratRows(ctx, 10)
+
+	if len(leftList) == 0 && len(rightList) == 0 {
+		return
+	}
+
+	fmt.Fprintln(w, "\n  ▶ Stratification by Post-Gap Digestion Stage & Initial Gap Tier:")
+	fmt.Fprintf(w, "  %-7s | %-17s | %-5s | %-11s | %-7s | %-6s || %-7s | %-17s | %-5s | %-11s | %-7s | %s\n",
+		"Horizon", "Cohort / Gap Tier", "Count", "Mean Excess", "Median", "Hit %",
+		"Horizon", "Cohort / Gap Tier", "Count", "Mean Excess", "Median", "Hit %")
+	fmt.Fprintln(w, "  ---------------------------------------------------------------------||---------------------------------------------------------------------")
+
+	maxLen := len(leftList)
+	if len(rightList) > maxLen {
+		maxLen = len(rightList)
+	}
+
+	for i := 0; i < maxLen; i++ {
+		var leftStr, rightStr string
+		if i < len(leftList) {
+			r := leftList[i]
+			hitStr := fmt.Sprintf("%.1f%%  ", r.HitRate)
+			if r.IsSmall {
+				hitStr = fmt.Sprintf(" %.1f%%† ", r.HitRate)
+			}
+			leftStr = fmt.Sprintf("  %-7s | %-17s | %5d | %+10.2f%% | %+6.2f%% | %s",
+				r.Horizon, r.Name, r.Count, r.MeanEx, r.MedEx, hitStr)
+		} else {
+			leftStr = strings.Repeat(" ", 71)
+		}
+
+		if i < len(rightList) {
+			r := rightList[i]
+			hitStr := fmt.Sprintf("%.1f%%", r.HitRate)
+			if r.IsSmall {
+				if r.HitRate < 10.0 {
+					hitStr = fmt.Sprintf(" %.1f%%†", r.HitRate)
+				} else {
+					hitStr = fmt.Sprintf("%.1f%%†", r.HitRate)
+				}
+			}
+			rightStr = fmt.Sprintf(" %-7s | %-17s | %5d | %+10.2f%% | %+6.2f%% | %s",
+				r.Horizon, r.Name, r.Count, r.MeanEx, r.MedEx, hitStr)
+		} else {
+			rightStr = "         |                   |       |             |         |"
+		}
+
+		fmt.Fprintf(w, "%s||%s\n", leftStr, rightStr)
+	}
+}
+
+// PrintPEADAlphaAudit renders the fixed-horizon PEAD alpha audit with bootstrap CIs and stage stratifications.
+func (p *DB) PrintPEADAlphaAudit(ctx context.Context, indexName, method string, w io.Writer) error {
+	return p.RenderPEADAlphaAuditD4(ctx, indexName, method, w)
 }
 
 func (p *DB) printPEADStageStratification(ctx context.Context, w io.Writer) {

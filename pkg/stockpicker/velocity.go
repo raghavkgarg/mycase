@@ -79,10 +79,16 @@ func ApplyPITVelocityBoost(
 	scores map[string]float64,
 	fundamentals map[string]yfinance.Fundamentals,
 	velocities map[string]TemporalVelocity,
+	asOfOpt ...time.Time,
 ) map[string]float64 {
 	boosts := make(map[string]float64)
 	if len(velocities) == 0 {
 		return boosts
+	}
+
+	var settledDate time.Time
+	if len(asOfOpt) > 0 && !asOfOpt[0].IsZero() {
+		settledDate, _ = marketdata.DeliverySettlementDate(asOfOpt[0])
 	}
 
 	appliedCount := 0
@@ -91,8 +97,10 @@ func ApplyPITVelocityBoost(
 		if raw <= 0 {
 			continue
 		}
-		settledDate := marketdata.EODSettlementDate(time.Now())
-		delivDelta, _, _, _ := yfinance.GetDeliveryDelta(fundamentals[t].DeliveryHistory, settledDate, 0)
+		var delivDelta float64
+		if !settledDate.IsZero() && len(fundamentals[t].DeliveryHistory) > 0 {
+			delivDelta, _, _, _ = yfinance.GetDeliveryDelta(fundamentals[t].DeliveryHistory, settledDate, 0)
+		}
 		tv, exists := velocities[t]
 		if !exists {
 			continue

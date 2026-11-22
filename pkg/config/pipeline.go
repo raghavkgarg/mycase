@@ -25,6 +25,7 @@ type PipelineConfig struct {
 	Files                               []string       `yaml:"files"`
 	File                                string         `yaml:"file"`
 	Strategy                            string         `yaml:"strategy"`
+	Range                               string         `yaml:"range"` // historical lookback range: 3mo, 6mo, 1y
 	TopN                                int            `yaml:"top_n"`
 	GoldenCopyPath                      string         `yaml:"golden_copy_path"`
 	Capital                             int            `yaml:"capital"`

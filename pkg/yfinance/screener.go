@@ -191,6 +191,11 @@ type NSEDeliverySymbolResult struct {
 
 // FetchNselibDeliveryDataSeries fetches full historical delivery records for tickers.
 func FetchNselibDeliveryDataSeries(ctx context.Context, tickers []string) (map[string][]NSEDeliveryRecord, error) {
+	return FetchNselibDeliveryDataSeriesForDate(ctx, tickers, "")
+}
+
+// FetchNselibDeliveryDataSeriesForDate fetches full historical delivery records for tickers aligned to targetDate.
+func FetchNselibDeliveryDataSeriesForDate(ctx context.Context, tickers []string, targetDate string) (map[string][]NSEDeliveryRecord, error) {
 	if len(tickers) == 0 {
 		return make(map[string][]NSEDeliveryRecord), nil
 	}
@@ -266,7 +271,11 @@ func FetchNselibDeliveryDataSeries(ctx context.Context, tickers []string) (map[s
 	defer cancel()
 
 	symArg := strings.Join(cleanSyms, ",")
-	cmd := exec.CommandContext(subCtx, chosenPy, chosenScript, "--symbol", symArg, "--mode", "delivery_data", "--period", "3M")
+	cmdArgs := []string{chosenScript, "--symbol", symArg, "--mode", "delivery_data", "--period", "3M"}
+	if targetDate != "" {
+		cmdArgs = append(cmdArgs, "--date", targetDate)
+	}
+	cmd := exec.CommandContext(subCtx, chosenPy, cmdArgs...)
 	cmd.Dir = projectDir
 	out, err := cmd.Output()
 	if err != nil {

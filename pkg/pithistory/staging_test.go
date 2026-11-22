@@ -1,8 +1,11 @@
 package pithistory
 
 import (
+	"context"
 	"math"
+	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestCalculateSetupQuality(t *testing.T) {
@@ -122,5 +125,72 @@ func TestCalculateRiskParityWeights(t *testing.T) {
 	// Sum should be close to 1.0 (100%)
 	if math.Abs(totalWeight-1.0) > 0.02 {
 		t.Errorf("expected total weight ~1.0, got %.4f", totalWeight)
+	}
+}
+
+func TestStagePreProduction_PreVolLaunchpadParity(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	db, err := Open(filepath.Join(tmpDir, "test_staging.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+
+	_, err = db.db.ExecContext(ctx, `
+INSERT INTO pit_runs (as_of_date, index_name, method, regime_multiplier, total_constituents, stage1_survivors, selected_count)
+VALUES
+    ('2026-08-25', 'niftytotalmarket', 'earlymb', 1.0, 2, 2, 0),
+    ('2026-08-26', 'niftytotalmarket', 'earlymb', 1.0, 2, 2, 0);
+CREATE TABLE IF NOT EXISTS prices (date DATE, ticker VARCHAR, open DOUBLE, close DOUBLE, volume DOUBLE);
+INSERT INTO pit_candidate_scores
+    (as_of_date, index_name, method, ticker, sector, passed_stage1, raw_score, effective_score,
+     composite_rs, vcp_ratio, rvol_z_score, decayed_pp, delivery_delta, selected, final_weight)
+VALUES
+    ('2026-08-25', 'niftytotalmarket', 'earlymb', 'NSE:DRYCOIL', 'Industrials', true, 30.0, 30.0, 0.25, 0.50, 1.0, 0.0, 0.08, false, 0.0),
+    ('2026-08-26', 'niftytotalmarket', 'earlymb', 'NSE:DRYCOIL', 'Industrials', true, 35.0, 35.0, 0.25, 0.50, 1.0, 0.0, 0.08, false, 0.0),
+    ('2026-08-25', 'niftytotalmarket', 'earlymb', 'NSE:CHURNCOIL', 'Industrials', true, 30.0, 30.0, 0.25, 0.50, 1.0, 0.0, 0.08, false, 0.0),
+    ('2026-08-26', 'niftytotalmarket', 'earlymb', 'NSE:CHURNCOIL', 'Industrials', true, 35.0, 35.0, 0.25, 0.50, 1.0, 0.0, 0.08, false, 0.0);
+`)
+	if err != nil {
+		t.Fatalf("seed db: %v", err)
+	}
+
+	// Seed 52 bars ending on 2026-08-26 (51 prior bars before 2026-08-26):
+	// DRYCOIL has trailing 5D prior volume = 50_000 vs prior 45D = 200_000 -> Pre-Vol <= 0.85
+	// CHURNCOIL has trailing 5D prior volume = 400_000 vs prior 45D = 100_000 -> Pre-Vol > 0.85
+	baseDate := time.Date(2026, 7, 5, 0, 0, 0, 0, time.UTC)
+	for i := range 52 {
+		dt := baseDate.AddDate(0, 0, i).Format("2006-01-02")
+		if i == 51 {
+			dt = "2026-08-26"
+		}
+		dryVol := 200000.0
+		churnVol := 100000.0
+		if i >= 46 && i < 51 {
+			dryVol = 50000.0
+			churnVol = 400000.0
+		}
+		if _, err := db.db.ExecContext(ctx,
+			`INSERT INTO prices (date, ticker, open, close, volume) VALUES (?, 'NSE:DRYCOIL', 100, 102, ?), (?, 'NSE:CHURNCOIL', 100, 102, ?)`,
+			dt, dryVol, dt, churnVol,
+		); err != nil {
+			t.Fatalf("insert prices: %v", err)
+		}
+	}
+
+	staged, err := db.StagePreProduction(ctx, "niftytotalmarket", "earlymb", 10, filepath.Join(tmpDir, "pre.csv"))
+	if err != nil {
+		t.Fatalf("StagePreProduction: %v", err)
+	}
+	byTicker := make(map[string]StagedCandidate)
+	for _, s := range staged {
+		byTicker[s.Ticker] = s
+	}
+	if byTicker["NSE:DRYCOIL"].LaunchpadState != StateLaunchpadArmed {
+		t.Errorf("expected DRYCOIL LAUNCHPAD-ARMED, got %q (preVol=%v)", byTicker["NSE:DRYCOIL"].LaunchpadState, byTicker["NSE:DRYCOIL"].PreIgnitionVol)
+	}
+	if byTicker["NSE:CHURNCOIL"].LaunchpadState == StateLaunchpadArmed {
+		t.Errorf("expected CHURNCOIL blocked from LAUNCHPAD-ARMED by Pre-Vol > 0.85, got %+v", byTicker["NSE:CHURNCOIL"])
 	}
 }

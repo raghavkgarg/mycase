@@ -13,6 +13,7 @@ import (
 	"github.com/raghavkgarg/mycase/pkg/cache"
 	"github.com/raghavkgarg/mycase/pkg/config"
 	"github.com/raghavkgarg/mycase/pkg/csvloader"
+	"github.com/raghavkgarg/mycase/pkg/marketdata"
 	"github.com/raghavkgarg/mycase/pkg/selectiontracker"
 	"github.com/raghavkgarg/mycase/pkg/yfinance"
 )
@@ -81,13 +82,39 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 	// stops a --file CSV's filename from shadowing an explicit --index (the
 	// historical us_microsmall_multibagger mis-filing).
 	displayNameVal := DisplayName(opts, tickersSrc.Name)
+
+	// Deterministic asOf resolution: single live injection point at the pipeline boundary
+	var asOf time.Time
+	if opts.AsOfDate != "" {
+		if pt, err := marketdata.SessionCloseTime(opts.AsOfDate); err == nil {
+			asOf = pt
+		} else if pt, err := time.Parse("2006-01-02", opts.AsOfDate); err == nil {
+			asOf = pt
+		}
+	} else if !opts.AsOf.IsZero() {
+		asOf = opts.AsOf
+	} else {
+		// Single live injection boundary
+		asOf = time.Now()
+	}
+
 	basedOnStr := opts.BasedOn
 	if basedOnStr == "" {
 		if opts.AsOfDate != "" {
-			basedOnStr = opts.AsOfDate + " 21:00:00 IST"
+			clk := opts.clock()
+			loc := clk.Loc
+			if loc == nil {
+				loc = time.UTC
+			}
+			tCutoff := time.Date(2000, 1, 1, clk.CutoffHour, 0, 0, 0, loc)
+			basedOnStr = fmt.Sprintf("%s %02d:00:00 %s", opts.AsOfDate, clk.CutoffHour, tCutoff.Format("MST"))
 		} else {
-			basedOnStr = opts.clock().LastSettledEOD(time.Now()).Format("2006-01-02 15:04:05 MST")
+			basedOnStr = opts.clock().LastSettledEOD(asOf).Format("2006-01-02 15:04:05 MST")
 		}
+	}
+	delivDate, isProvisional := marketdata.DeliverySettlementDate(asOf)
+	if isProvisional {
+		basedOnStr += fmt.Sprintf(" [PROVISIONAL DELIVERY: settled %s]", delivDate.Format("2006-01-02"))
 	}
 	PrintHeader(displayNameVal, opts.Method, opts.TopN, rangeStr, opts.FilePath, basedOnStr)
 
@@ -109,16 +136,27 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 		}
 	}
 
-	fullHistory, activeKeys, failedKeys := fetchHistoricalPricesVia(ctx, opts.DataFetcher, combinedTickers)
+	fetchRange := effectiveHistoryRange(rangeStr, opts.AsOfDate, asOf)
+	fullHistory, activeKeys, failedKeys := fetchHistoricalPricesVia(ctx, opts.DataFetcher, combinedTickers, fetchRange)
 	if len(activeKeys) == 0 {
 		slog.WarnContext(ctx, "pick.no_active_tickers", "index", tickersSrc.Name)
 		return nil, nil
 	}
 
-	slicedPrices, benchmarkPrices, err := getBenchmarkAndSlicedPricesVia(ctx, opts.DataFetcher, tickersSrc.Name, activeKeys, fullHistory, rangeStr)
+	if opts.AsOfDate != "" {
+		activeKeys, failedKeys = sliceHistoryMapAsOf(fullHistory, activeKeys, failedKeys, opts.AsOfDate, opts.clock().Loc)
+		if len(activeKeys) == 0 {
+			slog.WarnContext(ctx, "pick.no_active_tickers_as_of", "index", tickersSrc.Name, "as_of", opts.AsOfDate)
+			return nil, nil
+		}
+	}
+
+	slicedPrices, benchmarkHist, err := getBenchmarkAndSlicedDataVia(ctx, opts.DataFetcher, tickersSrc.Name, activeKeys, fullHistory, fetchRange, opts.AsOfDate, opts.clock().Loc)
 	if err != nil {
 		return nil, fmt.Errorf("fetching benchmark prices: %w", err)
 	}
+	benchmarkPrices := benchmarkHist.Closes
+	benchmarkTS := benchmarkHist.Timestamps
 
 	cfg, err := LoadStrategyConfig(opts.Method)
 	if err != nil {
@@ -181,7 +219,7 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 		// US-specific hard filters (market cap, ADV, positive FCF only)
 		activeKeys = ApplyUSHardFilters(ctx, activeKeys, cfg.HardFilters, fundamentals, tracker)
 	} else if cfg.HardFilters != nil {
-		activeKeys = ApplySafetyFilters(ctx, activeKeys, opts.Method, cfg.HardFilters, fundamentals, fullHistory, tracker, goldenWeights, opts.PriorStage1Survivors)
+		activeKeys = ApplySafetyFilters(ctx, activeKeys, opts.Method, cfg.HardFilters, fundamentals, fullHistory, tracker, goldenWeights, opts.PriorStage1Survivors, asOf)
 	} else {
 		tracker.InitialCount = len(activeKeys)
 	}
@@ -196,7 +234,7 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 	if (opts.Method == "earlymb" || opts.Method == "early_multibagger") && len(activeKeys) > 0 {
 		asOfTarget := opts.AsOfDate
 		if asOfTarget == "" {
-			asOfTarget = opts.clock().SettlementDate(time.Now()).Format("2006-01-02")
+			asOfTarget = opts.clock().SettlementDate(asOf).Format("2006-01-02")
 		}
 		enrichDeliveryHistory(ctx, activeKeys, fundamentals, asOfTarget)
 	}
@@ -229,7 +267,10 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 	if goldenBase == "" {
 		goldenBase = displayNameVal
 	}
-	recentExits := LoadRecentExits(goldenBase, goldenWeights, opts.CooldownDays, time.Now())
+	recentExits, cdErr := LoadRecentExits(goldenBase, goldenWeights, opts.CooldownDays, asOf)
+	if cdErr != nil {
+		return nil, fmt.Errorf("loading recent exits: %w", cdErr)
+	}
 	if len(recentExits) > 0 {
 		slog.InfoContext(ctx, "pick.cooldown_loaded", "recent_exits", len(recentExits), "cooldown_days", opts.CooldownDays)
 	}
@@ -240,8 +281,15 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 		FullHistory:               fullHistory,
 		EnableSentryGate:          !opts.DisableSentryGate,
 		AsOfDate:                  opts.AsOfDate,
+		AsOf:                      asOf,
 		QuarantinedTickers:        opts.QuarantinedTickers,
 	}
+
+	var spotScores map[string]float64
+	var score5DAvgMap map[string]float64
+	var scoreAccelMap map[string]float64
+	var earlyPoolSigma float64
+	isEarlyMB := opts.Method == "earlymb" || opts.Method == "early_multibagger"
 
 	if opts.Method == "fairprice" {
 		scores = ScoreFairPrice(ctx, activeKeys, fundamentals, fairPrices, cfg.HardFilters)
@@ -255,8 +303,19 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 		scores = ScoreMultibagger(ctx, activeKeys, fundamentals, fullHistory, cfg.HardFilters)
 		selectedKeys = SelectTopNMultibaggerWithCooldown(activeKeys, scores, fundamentals, cfg.HardFilters, opts.TopN, goldenWeights, opts.HysteresisBuffer, tracker, recentExits, opts.CooldownDays, opts.CooldownBypassRank, smartHysteresis)
 		finalWeights = NormalizeMultibaggerWeights(selectedKeys, scores, fundamentals, cfg.HardFilters, goldenWeights, opts.RebalanceTolerance)
-	} else if opts.Method == "earlymb" || opts.Method == "early_multibagger" {
-		scores = ScoreEarlyMultibagger(ctx, activeKeys, fundamentals, fullHistory, cfg.HardFilters, opts.AsOfDate)
+	} else if isEarlyMB {
+		var preMultScores, baseMults map[string]float64
+		spotScores, preMultScores, baseMults, _ = ScoreEarlyMultibaggerWithDetails(ctx, activeKeys, fundamentals, fullHistory, cfg.HardFilters, opts.AsOfDate)
+		scores, score5DAvgMap, scoreAccelMap, earlyPoolSigma = ApplyEarlyMB5DSmoothing(activeKeys, spotScores, opts.TrailingStage1Scores, fundamentals)
+		smartHysteresis.RawScores = spotScores
+		smartHysteresis.PreMultScores = preMultScores
+		smartHysteresis.BaseMultsT0 = baseMults
+		if len(opts.PreMultHistories) > 0 {
+			smartHysteresis.PreMultHistories = opts.PreMultHistories
+		}
+		if len(opts.TradingCalendarDesc) > 0 {
+			smartHysteresis.TradingCalendarDesc = opts.TradingCalendarDesc
+		}
 		selectedKeys = SelectTopNEarlyMultibaggerWithCooldown(activeKeys, scores, fundamentals, fullHistory, cfg.HardFilters, opts.TopN, goldenWeights, opts.HysteresisBuffer, tracker, recentExits, opts.CooldownDays, opts.CooldownBypassRank, smartHysteresis)
 		finalWeights = NormalizeEarlyMultibaggerWeights(selectedKeys, scores, fundamentals, cfg.HardFilters, goldenWeights, opts.RebalanceTolerance)
 	} else if opts.Method == "us_quality_momentum" {
@@ -315,7 +374,7 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 	// imports stockpicker, so the reverse edge would be a cycle).
 	todayStr := opts.AsOfDate
 	if todayStr == "" {
-		todayStr = opts.clock().SettlementDate(time.Now()).Format("2006-01-02")
+		todayStr = opts.clock().SettlementDate(asOf).Format("2006-01-02")
 	}
 	rRegime := 1.0
 	if tracker.RegimeMultiplier > 0 {
@@ -334,13 +393,18 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 	for f := range tracker.FetchFailures {
 		failedSet[f] = true
 	}
-	var survivorRawScores []float64
-	for _, sym := range activeKeys {
-		if s, ok := tracker.RawScores[sym]; ok && s > 0 {
-			survivorRawScores = append(survivorRawScores, s)
+	var poolSigma float64
+	if isEarlyMB && earlyPoolSigma > 0 {
+		poolSigma = earlyPoolSigma
+	} else {
+		var survivorRawScores []float64
+		for _, sym := range activeKeys {
+			if s, ok := tracker.RawScores[sym]; ok && s > 0 {
+				survivorRawScores = append(survivorRawScores, s)
+			}
 		}
+		poolSigma = yfinance.CalculatePoolSigma(survivorRawScores, 1.0)
 	}
-	poolSigma := yfinance.CalculatePoolSigma(survivorRawScores, 1.0)
 
 	candidateMap := make(map[string]CandidateScoreDetail, len(combinedTickers))
 	for _, t := range combinedTickers {
@@ -354,26 +418,34 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 			}
 		}
 		rawScore, hasRaw := tracker.RawScores[t]
+		smoothedScore := rawScore
+		var score5DAvg, scoreAccel float64
+		if isEarlyMB && spotScores != nil {
+			if sp, ok := spotScores[t]; ok {
+				rawScore = sp
+				hasRaw = true
+			}
+			if sm, ok := scores[t]; ok {
+				smoothedScore = sm
+			}
+			score5DAvg = score5DAvgMap[t]
+			scoreAccel = scoreAccelMap[t]
+		}
 		effScore, hasEff := tracker.EffectiveScores[t]
 		if !hasEff && hasRaw {
-			effScore = rawScore * rRegime
+			effScore = smoothedScore * rRegime
 		}
 		var compRS, vcpRatio, rvolZ, ppScore, delivDelta float64
 		var delivInsufficient bool
 		rdm10 := 1.0
 		p4Blended := 0.0
 		if hist, ok := fullHistory[t]; ok && len(hist.Closes) >= 60 {
-			compRS, _, _, _ = yfinance.CalculateCompositeRS(hist.Closes, benchmarkPrices, t)
+			compRS, _, _, _ = yfinance.CalculateCompositeRSAligned(hist.Closes, hist.Timestamps, benchmarkPrices, benchmarkTS, t)
 			vcpRatio, _ = yfinance.CalculateVCPTightness(hist.Closes, hist.Opens)
 			rvolZ = yfinance.CalculateWinsorizedRVOLZScore(hist.Volumes, 5, 50, 4.0)
 			ppScore, _ = yfinance.CalculateDecayedPocketPivot(hist.Closes, hist.Opens, hist.Volumes, 10, 0.25)
 			var dErr error
-			settledDate := opts.clock().SettlementDate(time.Now())
-			if opts.AsOfDate != "" {
-				if pt, err := time.Parse("2006-01-02", opts.AsOfDate); err == nil {
-					settledDate = pt
-				}
-			}
+			settledDate := opts.clock().SettlementDate(asOf)
 			delivDelta, _, _, dErr = yfinance.GetDeliveryDelta(fundamentals[t].DeliveryHistory, settledDate, 0)
 			delivInsufficient = (dErr != nil)
 			// Pillar 4: Pure spot 1D delivery delta only (see docs/book/5-10-Research-RDM.md).
@@ -407,6 +479,7 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 			Pillar4InsufficientHistory: delivInsufficient,
 			RejectionReason:            reason,
 			RawScore:                   rawScore,
+			SmoothedScore:              smoothedScore,
 			EffectiveScore:             effScore,
 			CompositeRS:                compRS,
 			VCPRatio:                   vcpRatio,
@@ -415,6 +488,8 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 			DeliveryDelta:              delivDelta,
 			RDM10:                      rdm10,
 			Pillar4Blended:             p4Blended,
+			ScoreAccel:                 scoreAccel,
+			Score5DAvg:                 score5DAvg,
 			PoolSigma:                  poolSigma,
 			Selected:                   selectedSet[t],
 			FinalWeight:                finalWeights[t],
@@ -649,33 +724,72 @@ func fetchFundamentalsVia(ctx context.Context, fetcher FundamentalsSource, ticke
 }
 
 // fetchHistoricalPricesVia uses the PriceSource if available for historical data,
-// otherwise falls back to the direct yfinance concurrent pool.
-func fetchHistoricalPricesVia(ctx context.Context, fetcher PriceSource, rawTickers []string) (map[string]*yfinance.HistoricalData, []string, []string) {
-	if fetcher == nil {
-		return FetchHistoricalPrices(ctx, rawTickers)
-	}
-	return fetchHistoricalPricesWithFetcher(ctx, fetcher, rawTickers)
+// otherwise falls back to the direct yfinance concurrent pool with explicit rangeStr.
+func fetchHistoricalPricesVia(ctx context.Context, fetcher PriceSource, rawTickers []string, rangeStr string) (map[string]*yfinance.HistoricalData, []string, []string) {
+	return fetchHistoricalPricesWithFetcherRange(ctx, fetcher, rawTickers, rangeStr)
 }
 
-// getBenchmarkAndSlicedPricesVia routes the benchmark fetch through the PriceSource if available.
-func getBenchmarkAndSlicedPricesVia(ctx context.Context, fetcher PriceSource, indexName string, activeKeys []string, fullHistory map[string]*yfinance.HistoricalData, rangeStr string) (map[string][]float64, []float64, error) {
+// effectiveHistoryRange widens "1y" to "2y" when AsOfDate is > 7 days in the past so a full
+// 252-session window ending on AsOfDate remains available after future bars are sliced off.
+func effectiveHistoryRange(baseRange, asOfDate string, now time.Time) string {
+	if baseRange == "" {
+		baseRange = "1y"
+	}
+	if asOfDate != "" && baseRange == "1y" {
+		if parsed, err := time.Parse("2006-01-02", asOfDate); err == nil {
+			if now.Sub(parsed) > 7*24*time.Hour {
+				return "2y"
+			}
+		}
+	}
+	return baseRange
+}
+
+// sliceHistoryMapAsOf truncates every series in fullHistory strictly at date <= asOfDate,
+// preventing future price leakage during historical PIT re-runs.
+func sliceHistoryMapAsOf(fullHistory map[string]*yfinance.HistoricalData, activeKeys, failedKeys []string, asOfDate string, loc *time.Location) ([]string, []string) {
+	if asOfDate == "" {
+		return activeKeys, failedKeys
+	}
+	var kept []string
+	dropped := append([]string(nil), failedKeys...)
+	for _, t := range activeKeys {
+		trimmed := fullHistory[t].SliceAsOfDate(asOfDate, loc)
+		if trimmed == nil || len(trimmed.Closes) < 2 {
+			delete(fullHistory, t)
+			dropped = append(dropped, t)
+			continue
+		}
+		fullHistory[t] = trimmed
+		kept = append(kept, t)
+	}
+	sort.Strings(dropped)
+	return kept, dropped
+}
+
+// getBenchmarkAndSlicedDataVia routes the benchmark fetch (with timestamps) through the PriceSource if available,
+// and enforces strict AsOfDate truncation when asOfDate is non-empty.
+func getBenchmarkAndSlicedDataVia(ctx context.Context, fetcher PriceSource, indexName string, activeKeys []string, fullHistory map[string]*yfinance.HistoricalData, rangeStr, asOfDate string, loc *time.Location) (map[string][]float64, *yfinance.HistoricalData, error) {
 	benchSym := GetBenchmarkSymbolForIndex(indexName, activeKeys)
-	benchmarkPrices, err := FetchBenchmarkPricesResilient(ctx, fetcher, benchSym, rangeStr)
+	benchHist, err := FetchBenchmarkDataResilient(ctx, fetcher, benchSym, rangeStr)
 	if err != nil {
 		return nil, nil, err
+	}
+	if asOfDate != "" {
+		benchHist = benchHist.SliceAsOfDate(asOfDate, loc)
 	}
 
 	slicedPriceHistory := make(map[string][]float64)
 	for _, t := range activeKeys {
 		prices := fullHistory[t].Closes
-		if len(prices) > len(benchmarkPrices) {
-			slicedPriceHistory[t] = prices[len(prices)-len(benchmarkPrices):]
+		if len(prices) > len(benchHist.Closes) {
+			slicedPriceHistory[t] = prices[len(prices)-len(benchHist.Closes):]
 		} else {
 			slicedPriceHistory[t] = prices
 		}
 	}
 
-	return slicedPriceHistory, benchmarkPrices, nil
+	return slicedPriceHistory, benchHist, nil
 }
 
 // enrichDeliveryHistory checks if any Stage-1 survivor tickers are missing delivery history

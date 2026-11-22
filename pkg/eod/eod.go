@@ -212,6 +212,27 @@ func runScreening(ctx context.Context, cfg Config, targetDateStr string, res *Re
 		slog.WarnContext(ctx, "eod.self_heal_notice", "err", sErr)
 	}
 
+	// Align delivery series across the universe for EarlyMB so the Data Health Sentry
+	// and Cross-Run Entropy detector never see un-synchronized delivery dates.
+	if cfg.Method == "earlymb" || cfg.Method == "early_multibagger" {
+		syncDeliv := func() error {
+			if pitDB, pErr := pithistory.Open(cfg.DBPath); pErr == nil {
+				defer pitDB.Close()
+				if synced, syncErr := pitDB.SyncStaleDeliveryData(ctx, targetDateStr, cfg.IndexName); syncErr != nil {
+					slog.WarnContext(ctx, "eod.delivery_sync_warning", "err", syncErr)
+				} else if synced > 0 {
+					slog.InfoContext(ctx, "eod.delivery_synced", "count", synced, "as_of", targetDateStr, "index", cfg.IndexName)
+				}
+			}
+			return nil
+		}
+		if cfg.QuietStdout {
+			_ = withCapturedStdout(ctx, syncDeliv)
+		} else {
+			_ = syncDeliv()
+		}
+	}
+
 	checkIntegrity(ctx, cfg.DBPath, cfg.IndexName, cfg.Method, res)
 	return nil
 }
@@ -310,7 +331,7 @@ func syncThemes(ctx context.Context, db *themedb.DB, res *Result) {
 // stockpicker) because pithistory imports stockpicker — the reverse edge would be
 // an import cycle. The DataFetcher must already be set on opts by the caller.
 func runPick(ctx context.Context, dbPath string, opts *stockpicker.Options) error {
-	if (opts.Method == "earlymb" || opts.Method == "early_multibagger") && (opts.QuarantinedTickers == nil || opts.PriorStage1Survivors == nil) {
+	if (opts.Method == "earlymb" || opts.Method == "early_multibagger") && (opts.QuarantinedTickers == nil || opts.PriorStage1Survivors == nil || opts.TrailingStage1Scores == nil) {
 		if pitDB, dbErr := pithistory.Open(dbPath); dbErr == nil {
 			targetDate := opts.AsOfDate
 			if targetDate == "" {
@@ -328,6 +349,11 @@ func runPick(ctx context.Context, dbPath string, opts *stockpicker.Options) erro
 			if opts.PriorStage1Survivors == nil {
 				if sMap, sErr := pitDB.GetPriorStage1Survivors(ctx, opts.IndexName, opts.Method, targetDate); sErr == nil && len(sMap) > 0 {
 					opts.PriorStage1Survivors = sMap
+				}
+			}
+			if opts.TrailingStage1Scores == nil {
+				if tsMap, tsErr := pitDB.GetTrailingStage1Scores(ctx, opts.IndexName, opts.Method, targetDate); tsErr == nil && len(tsMap) > 0 {
+					opts.TrailingStage1Scores = tsMap
 				}
 			}
 			pitDB.Close()

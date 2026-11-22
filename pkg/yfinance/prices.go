@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -321,11 +322,61 @@ func FetchHistoricalDataWithTimestamps(ctx context.Context, ticker string, range
 		Volumes:    validVolume,
 	}
 	res.CleanIntradayNoise()
+	SanitizePhantomHolidayBars(ticker, res)
 
 	storePriceCache(ctx, ticker, rangeStr, res)
 	saveToCache("prices", cacheKey, res)
 
 	return res, nil
+}
+
+// SanitizePhantomHolidayBars strips non-index zero-volume placeholder bars whose
+// close jumps >40% from the prior settled bar (e.g. unadjusted holiday prints on split tickers).
+func SanitizePhantomHolidayBars(ticker string, h *HistoricalData) {
+	if h == nil || len(h.Closes) < 2 || strings.HasPrefix(ticker, "^") {
+		return
+	}
+	hasVol := len(h.Volumes) == len(h.Closes)
+	if !hasVol {
+		return
+	}
+	hasOpen := len(h.Opens) == len(h.Closes)
+	hasTS := len(h.Timestamps) == len(h.Closes)
+
+	n := len(h.Closes)
+	keepTS := make([]int64, 0, n)
+	keepCloses := make([]float64, 0, n)
+	keepOpens := make([]float64, 0, n)
+	keepVols := make([]float64, 0, n)
+
+	for i := range n {
+		cl := h.Closes[i]
+		vol := h.Volumes[i]
+		if len(keepCloses) > 0 && vol == 0 {
+			prevClose := keepCloses[len(keepCloses)-1]
+			if prevClose > 0 && math.Abs((cl-prevClose)/prevClose) > 0.40 {
+				slog.Warn("prices.dropped_phantom_holiday_bar", "ticker", ticker, "close", cl, "prev_close", prevClose)
+				continue
+			}
+		}
+		keepCloses = append(keepCloses, cl)
+		keepVols = append(keepVols, vol)
+		if hasOpen {
+			keepOpens = append(keepOpens, h.Opens[i])
+		}
+		if hasTS {
+			keepTS = append(keepTS, h.Timestamps[i])
+		}
+	}
+
+	h.Closes = keepCloses
+	h.Volumes = keepVols
+	if hasOpen {
+		h.Opens = keepOpens
+	}
+	if hasTS {
+		h.Timestamps = keepTS
+	}
 }
 
 // FetchHistoricalByDateRange fetches daily close prices for a ticker between two dates.
@@ -424,6 +475,7 @@ func FetchHistoricalByDateRange(ctx context.Context, ticker string, from, to tim
 		Opens:      validOpen,
 		Volumes:    validVolume,
 	}
+	SanitizePhantomHolidayBars(ticker, res)
 
 	storeDateRangeCache(ctx, ticker, from, to, res)
 	return res, nil

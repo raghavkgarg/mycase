@@ -180,15 +180,18 @@ func RenderNearMissRadarReport(w io.Writer, report *NearMissRadarReport) {
 		return
 	}
 
-	fmt.Fprintf(w, "  %-15s | %-8s | %-15s | %-4s | %-7s | %-7s | %-7s | %-5s | %-11s | %s\n",
-		"Ticker", "Sector", "Tier", "Days", "1D Chg", "Deliv Δ", "Comp RS", "VCP", "Gate", "Bottleneck Detail")
-	fmt.Fprintln(w, "  -------------------------------------------------------------------------------------------------------------------------------------------------------------------")
+	fmt.Fprintf(w, "  %-15s | %-8s | %-15s | %-4s | %-7s | %-30s | %-7s | %-5s | %-11s | %s\n",
+		"Ticker", "Sector", "Tier", "Days", "1D Chg", "1D DelivΔ (vs Tape)", "Comp RS", "VCP", "Gate", "Bottleneck Detail")
+	fmt.Fprintln(w, "  ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------")
 
 	for _, c := range report.Candidates {
 		coloredGate := ColorizeGateCode(c.GateCode, 11)
 		tierStr := PadRightVisible(c.Tier, 15)
-		fmt.Fprintf(w, "  %-15s | %-8s | %s | %3dd | %+6.2f%% | %+6.1f%% | %+6.1f%% | %5.2f | %s | %s\n",
-			c.Ticker, formatCompactSector(c.Sector), tierStr, c.TrackedDays, c.Day1ChgPct, c.DeliveryDelta*100.0, c.CompositeRS*100.0, c.VCPRatio, coloredGate, c.BottleneckDetail)
+		delivDelta := c.DeliveryDelta * 100.0
+		delivVsTape := delivDelta - (report.TapeAvgDelivery * 100.0)
+		delivStr := fmt.Sprintf("%+5.1f%% (%+5.1f%% vs tape %+.1f%%)", delivDelta, delivVsTape, report.TapeAvgDelivery*100.0)
+		fmt.Fprintf(w, "  %-15s | %-8s | %s | %3dd | %+6.2f%% | %-30s | %+6.1f%% | %5.2f | %s | %s\n",
+			c.Ticker, formatCompactSector(c.Sector), tierStr, c.TrackedDays, c.Day1ChgPct, delivStr, c.CompositeRS*100.0, c.VCPRatio, coloredGate, c.BottleneckDetail)
 	}
 
 	fmt.Fprintf(w, "  * Surfacing Rule: SPRING-P95 (≥ %+.1f%%) & COIL-P90 (≥ %+.1f%%) surface on Day 1. BASE-P80 requires persistent streak ≥ %dd (1-session gap tolerance).\n",
@@ -352,4 +355,188 @@ ORDER BY r.horizon, n DESC;
 	if !found {
 		fmt.Println("  No matured horizon states to stratify yet.")
 	}
+}
+
+// RenderNearMissSectionB5 renders Part B5.
+func RenderNearMissSectionB5(w io.Writer, report *NearMissRadarReport) {
+	if report == nil {
+		return
+	}
+	fmt.Fprintf(w, "\n--- B5. STEALTH ACCUMULATION & NEAR-MISS RADAR (Horizon: 1-2 Weeks Out | Blocked by 1 Gate) ---\n")
+	fmt.Fprintf(w, "Dual Trigger: %s:\n", RadarTriggerSummary())
+
+	if len(report.Candidates) == 0 {
+		fmt.Fprintln(w, "  No active near-miss candidates currently meeting stealth accumulation threshold.")
+		return
+	}
+
+	fmt.Fprintf(w, "  %-15s | %-8s | %-15s | %-4s | %-7s | %-30s | %-7s | %-5s | %-11s | %s\n",
+		"Ticker", "Sector", "Tier", "Days", "1D Chg", "1D DelivΔ (vs Tape)", "Comp RS", "VCP", "Gate", "Bottleneck Detail")
+	fmt.Fprintln(w, "  ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------")
+
+	for _, c := range report.Candidates {
+		coloredGate := ColorizeGateCode(c.GateCode, 11)
+		tierStr := PadRightVisible(c.Tier, 15)
+		delivDelta := c.DeliveryDelta * 100.0
+		delivVsTape := delivDelta - (report.TapeAvgDelivery * 100.0)
+		delivStr := fmt.Sprintf("%+5.1f%% (%+5.1f%% vs tape %+.1f%%)", delivDelta, delivVsTape, report.TapeAvgDelivery*100.0)
+		fmt.Fprintf(w, "  %-15s | %-8s | %s | %3dd | %+6.2f%% | %-30s | %+6.1f%% | %5.2f | %s | %s\n",
+			c.Ticker, formatCompactSector(c.Sector), tierStr, c.TrackedDays, c.Day1ChgPct, delivStr, c.CompositeRS*100.0, c.VCPRatio, coloredGate, c.BottleneckDetail)
+	}
+	fmt.Fprintln(w, "  * Surfacing Rule: SPRING-P95 (≥ +8.0%) & COIL-P90 (≥ +6.0%) surface on Day 1. BASE-P80 requires persistent streak ≥ 3d (1-session gap tolerance).")
+	fmt.Fprintln(w, "  * Catalysts: ·PEAD suffix denotes active post-earnings gap digestion undergoing fresh accumulation.")
+}
+
+type radarStratRow struct {
+	h       int
+	gate    string
+	count   int
+	meanEx  float64
+	medEx   float64
+	hitRate float64
+}
+
+// RenderRadarPerformanceAuditD3 renders Part D3 with side-by-side stratification.
+func (p *DB) RenderRadarPerformanceAuditD3(ctx context.Context, indexName, method string, w io.Writer) error {
+	indexName = NormalizeIndexName(indexName)
+	_, _ = p.SyncRadarEpisodes(ctx, indexName, method)
+	_, _ = p.EvaluateRadarHorizonReturns(ctx, indexName, method)
+
+	fmt.Fprintf(w, "\n--- D3. FIXED-HORIZON RADAR ALPHA AUDIT (Frozen Cohorts vs Equal-Weight Benchmark) ---\n")
+	horizons := []int{5, 10, 21}
+	fmt.Fprintf(w, "  %-7s | %-12s | %-7s | %-11s | %-8s | %-7s | %-26s | %s\n",
+		"Horizon", "Matured (n)", "Dates", "Mean Excess", "Median", "Hit %", "95% CI (by-date bootstrap)", "Status")
+	fmt.Fprintln(w, "  -----------------------------------------------------------------------------------------------------------------")
+
+	for _, h := range horizons {
+		q := `
+SELECT 
+    r.excess,
+    e.first_seen_date::VARCHAR
+FROM radar_horizon_returns r
+JOIN radar_episodes e ON r.episode_id = e.episode_id
+WHERE e.index_name = ? AND e.method = ? AND r.horizon = ?;
+`
+		rows, err := p.db.QueryContext(ctx, q, indexName, method, h)
+		if err != nil {
+			continue
+		}
+
+		var excesses []float64
+		var dates []string
+		for rows.Next() {
+			var ex float64
+			var d string
+			if err := rows.Scan(&ex, &d); err == nil {
+				excesses = append(excesses, ex)
+				dates = append(dates, d)
+			}
+		}
+		rows.Close()
+
+		dateSet := make(map[string]bool)
+		for _, d := range dates {
+			dateSet[d] = true
+		}
+		nDates := len(dateSet)
+		nEpisodes := len(excesses)
+
+		hdr := fmt.Sprintf("T+%d", h)
+		if nEpisodes == 0 {
+			var earliestDate string
+			_ = p.db.QueryRowContext(ctx, `
+SELECT d::VARCHAR FROM trading_days 
+WHERE seq = (SELECT MIN(t.seq) FROM radar_episodes e JOIN trading_days t ON e.first_seen_date = t.d) + ?;
+`, h).Scan(&earliestDate)
+			if earliestDate == "" {
+				earliestDate = "Pending session accumulation"
+			}
+			fmt.Fprintf(w, "  %-7s | %12d | %7d | %11s | %8s | %7s | %-26s | [PENDING: matures %s]\n",
+				hdr, 0, 0, "-", "-", "-", "-", earliestDate)
+			continue
+		}
+
+		meanExcess := 0.0
+		wins := 0
+		for _, ex := range excesses {
+			meanExcess += ex
+			if ex > 0 {
+				wins++
+			}
+		}
+		meanExcess /= float64(nEpisodes)
+		hitRate := (float64(wins) / float64(nEpisodes)) * 100.0
+
+		sortedExcess := make([]float64, len(excesses))
+		copy(sortedExcess, excesses)
+		sort.Float64s(sortedExcess)
+		medianExcess := sortedExcess[len(sortedExcess)/2]
+
+		lowerCI, upperCI := BootstrapClusterCI(excesses, dates, 1000, 42)
+		ciStr := fmt.Sprintf("[%+.1f%%, %+.1f%%]", lowerCI*100.0, upperCI*100.0)
+
+		statusStr := "🟢 MATURED"
+		if nEpisodes < 30 || nDates < 10 {
+			statusStr = fmt.Sprintf("⚠️ n=%d [INSUFFICIENT SAMPLE]", nEpisodes)
+		}
+
+		fmt.Fprintf(w, "  %-7s | %12d | %7d | %+10.2f%% | %+7.2f%% | %6.1f%% | %-24s | %s\n",
+			hdr, nEpisodes, nDates, meanExcess*100.0, medianExcess*100.0, hitRate, ciStr, statusStr)
+	}
+
+	// Side-by-side stratification by entry blocker
+	q := `
+SELECT 
+    r.horizon,
+    CASE
+        WHEN e.blocker_at_entry LIKE '%52-Week High%' THEN '52W-HIGH'
+        WHEN e.blocker_at_entry LIKE '%Base duration%' THEN 'BASE-SHORT'
+        WHEN e.blocker_at_entry LIKE '%DSO%' THEN 'DSO-SPIKE'
+        WHEN e.blocker_at_entry LIKE '%200-Day SMA%' THEN 'SMA200-SUB'
+        WHEN e.blocker_at_entry LIKE '%promoter%' THEN 'PROMOTER-LOW'
+        WHEN e.blocker_at_entry LIKE '%Cash Flow%' OR e.blocker_at_entry LIKE '%CFO%' THEN 'CF-QUALITY'
+        WHEN e.blocker_at_entry LIKE '%ROCE%' OR e.blocker_at_entry LIKE '%Capital Efficiency%' THEN 'ROCE-WEAK'
+        WHEN e.blocker_at_entry LIKE '%Debt/Equity%' THEN 'DE-HIGH'
+        ELSE 'OTHER'
+    END AS entry_gate,
+    COUNT(*) AS n,
+    ROUND(AVG(r.excess) * 100.0, 2) AS mean_excess,
+    ROUND(MEDIAN(r.excess) * 100.0, 2) AS median_excess,
+    ROUND(COUNT(CASE WHEN r.excess > 0 THEN 1 END) * 100.0 / COUNT(*), 1) AS hit_rate
+FROM radar_horizon_returns r
+JOIN radar_episodes e ON r.episode_id = e.episode_id
+WHERE e.index_name = ? AND e.method = ?
+GROUP BY r.horizon, entry_gate;
+`
+	rows, err := p.db.QueryContext(ctx, q, indexName, method)
+	if err == nil {
+		var allRows []radarStratRow
+		for rows.Next() {
+			var r radarStratRow
+			if err := rows.Scan(&r.h, &r.gate, &r.count, &r.meanEx, &r.medEx, &r.hitRate); err == nil {
+				allRows = append(allRows, r)
+			}
+		}
+		rows.Close()
+
+		sort.Slice(allRows, func(i, j int) bool {
+			if allRows[i].h != allRows[j].h {
+				return allRows[i].h < allRows[j].h
+			}
+			return allRows[i].count > allRows[j].count
+		})
+
+		if len(allRows) > 0 {
+			fmt.Fprintln(w)
+			fmt.Fprintln(w, "  ▶ Stratification by Entry Blocker (Evaluating Opportunity Cost of Waiting by Gate):")
+			fmt.Fprintf(w, "  %-7s | %-14s | %-7s | %-12s | %-10s | %s\n",
+				"Horizon", "Entry Blocker", "Count", "Mean Excess", "Median", "Hit Rate")
+			fmt.Fprintln(w, "  -------------------------------------------------------------------------------")
+			for _, r := range allRows {
+				fmt.Fprintf(w, "  T+%-5d | %-14s | %7d | %+11.2f%% | %+9.2f%% | %6.1f%%\n",
+					r.h, r.gate, r.count, r.meanEx, r.medEx, r.hitRate)
+			}
+		}
+	}
+	return nil
 }

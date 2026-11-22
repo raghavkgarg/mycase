@@ -3,8 +3,10 @@ package stockpicker
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/raghavkgarg/mycase/pkg/config"
+	"github.com/raghavkgarg/mycase/pkg/marketdata"
 	"github.com/raghavkgarg/mycase/pkg/selectiontracker"
 	"github.com/raghavkgarg/mycase/pkg/yfinance"
 )
@@ -78,12 +80,29 @@ func TestEvaluatePriceGatesWithCooldown(t *testing.T) {
 }
 
 func TestApplySectorCFORelief(t *testing.T) {
-	// Candidate in Financial Services with high ROE (15%), RS > 0, tight VCP (0.50), but zero CFO
+	asOf := time.Date(2026, 11, 20, 17, 30, 0, 0, time.UTC)
+	var delivHistory []marketdata.DeliveryRecord
+	baseDate := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	for i := 29; i >= 0; i-- {
+		dDate := baseDate.AddDate(0, 0, -i).Format("2006-01-02")
+		pct := 40.0
+		if i < 5 {
+			pct = 50.0 // last 5 days higher delivery
+		}
+		delivHistory = append(delivHistory, marketdata.DeliveryRecord{
+			Date:           dDate,
+			DeliveryPct:    pct,
+			DeliverableQty: 100000,
+		})
+	}
+
+	// Candidate in Financial Services with high ROE (15%), RS > 0, tight VCP (0.50), positive delivery delta, but zero CFO
 	fFin := yfinance.Fundamentals{
 		Sector:            "Financial Services",
 		OperatingCashflow: -100, // Negative CFO (would fail standard CFO/PAT)
 		NetIncome:         1000,
 		ROE:               0.15,
+		DeliveryHistory:   delivHistory,
 	}
 
 	// Create 50 rising price bars for positive Comp RS and tight VCP
@@ -95,16 +114,16 @@ func TestApplySectorCFORelief(t *testing.T) {
 	}
 
 	// 1. Under active macro expansion (R_eff >= 0.50): live promotion
-	passedLive, channelLive := ApplySectorCFORelief(&fFin, closes, opens, "NSE:TOPBANK", 0.65)
+	passedLive, channelLive, reasonLive := ApplySectorCFORelief(&fFin, closes, opens, "NSE:TOPBANK", 0.65, asOf)
 	if !passedLive {
-		t.Errorf("expected live relief promotion when R_eff >= 0.50")
+		t.Errorf("expected live relief promotion when R_eff >= 0.50, reason: %s", reasonLive)
 	}
 	if channelLive != "sector_cfo_relief_live" {
 		t.Errorf("expected channel sector_cfo_relief_live, got %s", channelLive)
 	}
 
 	// 2. Under defensive contraction regime (R_eff < 0.50): gated in shadow mode
-	passedGated, channelGated := ApplySectorCFORelief(&fFin, closes, opens, "NSE:TOPBANK", 0.35)
+	passedGated, channelGated, _ := ApplySectorCFORelief(&fFin, closes, opens, "NSE:TOPBANK", 0.35, asOf)
 	if passedGated {
 		t.Errorf("expected candidate to remain gated when R_eff < 0.50")
 	}
@@ -119,9 +138,12 @@ func TestApplySectorCFORelief(t *testing.T) {
 		NetIncome:         1000,
 		ROE:               0.15,
 	}
-	passedNonFin, _ := ApplySectorCFORelief(&fCons, closes, opens, "NSE:IND", 0.70)
+	passedNonFin, _, reasonNonFin := ApplySectorCFORelief(&fCons, closes, opens, "NSE:IND", 0.70, asOf)
 	if passedNonFin {
 		t.Errorf("expected non-financial sector to NOT receive sector CFO relief")
+	}
+	if reasonNonFin != "NOT-FINANCIAL" {
+		t.Errorf("expected NOT-FINANCIAL reason, got %s", reasonNonFin)
 	}
 }
 

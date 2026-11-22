@@ -6,12 +6,23 @@ import "time"
 // 0. EXECUTIVE SUMMARY & DAILY ACTION FEED
 // ============================================================================
 
+type AnalysisOptions struct {
+	Mode            string `json:"mode"`         // "daily" (default: Parts A-C) or "audit" (Parts A-D)
+	FullHistory     bool   `json:"full_history"` // true: all recorded PIT runs; false: 15-session window + anchors
+	MarketOverride  string `json:"market_override"`
+	LookbackDays    int    `json:"lookback_days"`
+	Verbose         bool   `json:"verbose"`
+	ReportPath      string `json:"report_path,omitempty"`
+	ReportTimestamp string `json:"report_timestamp,omitempty"`
+}
+
 type ActionDecision struct {
-	ExecutionDirective string `json:"execution_directive"`
-	MonitorNote        string `json:"monitor_note"`
-	PortfolioNote      string `json:"portfolio_note"`
-	WatchPriority      string `json:"watch_priority"`
-	DataWarningNotice  string `json:"data_warning_notice"`
+	ExecutionDirective string   `json:"execution_directive"`
+	MonitorNote        string   `json:"monitor_note"`
+	PortfolioNote      string   `json:"portfolio_note"`
+	WatchPriority      string   `json:"watch_priority"`
+	DataWarningNotice  string   `json:"data_warning_notice"`
+	ManualCheckLines   []string `json:"manual_check_lines,omitempty"`
 }
 
 type ExecutiveSummaryReport struct {
@@ -62,6 +73,7 @@ type ExecutiveSummaryReport struct {
 	LaunchpadQuarant   int            `json:"launchpad_quarant"`
 	TopCandidateRaw    float64        `json:"top_candidate_raw"`
 	TopCandidateEff    float64        `json:"top_candidate_eff"`
+	ReEntry            *ReEntryStatus `json:"re_entry,omitempty"`
 	Decision           ActionDecision `json:"decision"`
 }
 
@@ -116,6 +128,8 @@ type ReEntryStatus struct {
 	CurrentHurdle        float64 `json:"current_hurdle"`
 	TopCandidate         string  `json:"top_candidate"`
 	TopRawScore          float64 `json:"top_raw_score"`
+	TopSmoothedScore     float64 `json:"top_smoothed_score"`
+	TopEffScore          float64 `json:"top_eff_score"`
 	HurdleGap            float64 `json:"hurdle_gap"`
 	RequiredR            float64 `json:"required_r"`
 	ExpansionNeeded      float64 `json:"expansion_needed"`
@@ -124,6 +138,13 @@ type ReEntryStatus struct {
 	ConservativeSessions int     `json:"conservative_sessions"`
 	VelocityStatus       string  `json:"velocity_status"`
 	SessionsToHurdle     string  `json:"sessions_to_hurdle"`
+	SmoothedEffT1        float64 `json:"smoothed_eff_t1"`
+	FloorOptimistic      float64 `json:"floor_optimistic"`
+	FloorStress          float64 `json:"floor_stress"`
+	IsRegimeFragile      bool    `json:"is_regime_fragile"`
+	FragilityNote        string  `json:"fragility_note"`
+	BlockerNature        string  `json:"blocker_nature"`
+	LagPeakRisk          bool    `json:"lag_peak_risk"`
 }
 
 type RegimeSentryReport struct {
@@ -163,9 +184,28 @@ type CounterfactualCandidate struct {
 	Ticker         string  `json:"ticker"`
 	Sector         string  `json:"sector"`
 	RawScore       float64 `json:"raw_score"`
+	SmoothedScore  float64 `json:"smoothed_score"`
 	EffectiveScore float64 `json:"effective_score"`
+	SpotHurdle     float64 `json:"spot_hurdle"`
+	SpotGap        float64 `json:"spot_gap"`
+	EffGap         float64 `json:"eff_gap"`
+	DisqualReason  string  `json:"disqual_reason"`
+	HurdleGap      float64 `json:"hurdle_gap"`
 	HypoWeight     float64 `json:"hypo_weight"`
+	LaunchpadState string  `json:"launchpad_state"`
 	Status         string  `json:"status"`
+}
+
+type UnifiedSectorItem struct {
+	Sector         string  `json:"sector"`
+	LegacyPool     int     `json:"legacy_pool"`
+	ShadowPool     int     `json:"shadow_pool"`
+	Rescued        int     `json:"rescued"`
+	Selected       int     `json:"selected"`
+	AllocatedWt    float64 `json:"allocated_wt"`
+	MaxAlloc       int     `json:"max_alloc"`
+	ExcessAbsorbed int     `json:"excess_absorbed"`
+	CapState       string  `json:"cap_state"`
 }
 
 type SectorDefenseItem struct {
@@ -194,6 +234,7 @@ type SectorDefenseReport struct {
 	Stage1Survivors    int                       `json:"stage1_survivors"`
 	IsZeroAlloc        bool                      `json:"is_zero_alloc"`
 	Sectors            []SectorDefenseItem       `json:"sectors,omitempty"`
+	UnifiedSectors     []UnifiedSectorItem       `json:"unified_sectors,omitempty"`
 	CounterfactualTop5 []CounterfactualCandidate `json:"counterfactual_top5,omitempty"`
 	SectorSkips        []SectorSkipAttribution   `json:"sector_skips,omitempty"`
 	SkippedNames       []string                  `json:"skipped_names,omitempty"`
@@ -239,6 +280,7 @@ type TrajectoryShiftReport struct {
 	Gainers           []TrajectoryShiftItem      `json:"gainers"`
 	Decliners         []TrajectoryShiftItem      `json:"decliners"`
 	DeclinerMap       map[string]bool            `json:"-"`
+	SectorAlerts      []string                   `json:"sector_alerts,omitempty"`
 	Surges            []TrajectoryShiftCandidate `json:"surges,omitempty"`
 	Drops             []TrajectoryShiftCandidate `json:"drops,omitempty"`
 }
@@ -258,27 +300,31 @@ type ValuationCushionSummary struct {
 }
 
 type LaunchpadCandidate struct {
-	Ticker             string   `json:"ticker"`
-	Sector             string   `json:"sector"`
-	EffectiveScore     float64  `json:"effective_score"`
-	HurdleGap          float64  `json:"hurdle_gap"`
-	VCPRatio           float64  `json:"vcp_ratio"`
-	DeliveryDelta      float64  `json:"delivery_delta"`
-	CompositeRS        float64  `json:"composite_rs"`
-	ScoreCV            float64  `json:"score_cv"`
-	ST0                float64  `json:"s_t0"`
-	ST1                float64  `json:"s_t1"`
-	ST2                float64  `json:"s_t2"`
-	Delta1D            *float64 `json:"delta_1d,omitempty"`
-	Delta3D            *float64 `json:"delta_3d,omitempty"`
-	IgnitionStreak     int      `json:"ignition_streak"`
-	IsFirstTrigger     bool     `json:"is_first_trigger"`
-	State              string   `json:"state"`
-	VelocityPattern    string   `json:"velocity_pattern"`
-	DiagnosticFootprint string  `json:"diagnostic_footprint"`
-	FairPrice          *float64 `json:"fair_price,omitempty"`
-	UpsidePct          *float64 `json:"upside_pct,omitempty"`
-	Verdict            string   `json:"verdict"`
+	Ticker              string   `json:"ticker"`
+	Sector              string   `json:"sector"`
+	EffectiveScore      float64  `json:"effective_score"`
+	HurdleGap           float64  `json:"hurdle_gap"`
+	VCPRatio            float64  `json:"vcp_ratio"`
+	DeliveryDelta       float64  `json:"delivery_delta"`
+	CompositeRS         float64  `json:"composite_rs"`
+	ScoreCV             float64  `json:"score_cv"`
+	ST0                 float64  `json:"s_t0"`
+	ST1                 float64  `json:"s_t1"`
+	ST2                 float64  `json:"s_t2"`
+	Delta1D             *float64 `json:"delta_1d,omitempty"`
+	Delta3D             *float64 `json:"delta_3d,omitempty"`
+	IgnitionStreak      int      `json:"ignition_streak"`
+	IsFirstTrigger      bool     `json:"is_first_trigger"`
+	State               string   `json:"state"`
+	VelocityPattern     string   `json:"velocity_pattern"`
+	TrajectoryTag       string   `json:"trajectory_tag,omitempty"`
+	TrajectoryClass     string   `json:"trajectory_class,omitempty"`
+	PillarTag           string   `json:"pillar_tag,omitempty"`
+	RVOLZ               float64  `json:"rvol_z,omitempty"`
+	DiagnosticFootprint string   `json:"diagnostic_footprint"`
+	FairPrice           *float64 `json:"fair_price,omitempty"`
+	UpsidePct           *float64 `json:"upside_pct,omitempty"`
+	Verdict             string   `json:"verdict"`
 }
 
 // LaunchpadAlphaAuditRow represents empirical forward returns and MFE/MAE excursions for a Launchpad tier.
@@ -366,7 +412,8 @@ type NearMissCandidate struct {
 }
 
 type NearMissRadarReport struct {
-	Candidates []NearMissCandidate `json:"candidates"`
+	Candidates      []NearMissCandidate `json:"candidates"`
+	TapeAvgDelivery float64             `json:"tape_avg_delivery"`
 }
 
 // ============================================================================
@@ -416,6 +463,7 @@ type DailyG2Row struct {
 	EarnInfo     string  `json:"earn_info"`
 	OverlapStr   string  `json:"overlap_str"`
 	BotDetail    string  `json:"bot_detail"`
+	CleanDetail  string  `json:"clean_detail"`
 	IsNearMiss   bool    `json:"is_near_miss"`
 	NearMissMsg  string  `json:"near_miss_msg"`
 	IsImproving  bool    `json:"is_improving"`
@@ -429,6 +477,11 @@ type DailyGainersReport struct {
 	QualifiedGainers []DailyG1Row `json:"qualified_gainers"`
 	UniversalGainers []DailyG2Row `json:"universal_gainers"`
 	BroadPoolAvgGain float64      `json:"broad_pool_avg_gain"`
+	TapeSeverity     string       `json:"tape_severity"`
+	TapeGradingMsg   string       `json:"tape_grading_msg"`
+	TailSurvivorPct  float64      `json:"tail_survivor_pct"`
+	StealthArmedPct  float64      `json:"stealth_armed_pct"`
+	TopQuartilePct   float64      `json:"top_quartile_pct"`
 }
 
 // ============================================================================

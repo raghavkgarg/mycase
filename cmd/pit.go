@@ -26,6 +26,10 @@ var PitCommand = &cli.Command{
 		&cli.StringFlag{Name: "method", Aliases: []string{"m"}, Value: "earlymb", Usage: "Strategy method to analyze"},
 		&cli.StringFlag{Name: "market", Aliases: []string{"mkt"}, Usage: "Target market: 'india' or 'us' (defaults to config/defaults.json or auto-detected from --index)"},
 		&cli.BoolFlag{Name: "analysis", Aliases: []string{"a"}, Usage: "Run deep quantitative deduction analysis using DuckDB"},
+		&cli.StringFlag{Name: "mode", Value: "daily", Usage: "Reporting mode: 'daily' (default: Parts A-C, 15-day window) or 'audit'/'full' (Parts A-D full evaluation)"},
+		&cli.BoolFlag{Name: "audit", Usage: "Full audit mode: render Parts A, B, C, and D in full"},
+		&cli.BoolFlag{Name: "full", Usage: "Alias for --audit"},
+		&cli.BoolFlag{Name: "full-history", Usage: "Expand continuous regime sentry and score quantiles to all recorded PIT runs"},
 		&cli.BoolFlag{Name: "armed", Usage: "Display historical LAUNCHPAD-ARMED ignitions and multi-day streaks"},
 		&cli.BoolFlag{Name: "all", Usage: "Show all daily session occurrences instead of deduplicating to unique stocks"},
 		&cli.BoolFlag{Name: "raw", Usage: "Show raw uncurated historical triggers without quality/ghost filters"},
@@ -85,6 +89,12 @@ var PitCommand = &cli.Command{
 				&cli.StringFlag{Name: "method", Aliases: []string{"m"}, Value: "earlymb", Usage: "Strategy method to analyze"},
 				&cli.StringFlag{Name: "market", Aliases: []string{"mkt"}, Usage: "Target market: 'india' or 'us' (defaults to config/defaults.json or auto-detected from --index)"},
 				&cli.IntFlag{Name: "days", Value: 60, Usage: "Rolling history lookback window in calendar days (0 for all)"},
+				&cli.StringFlag{Name: "mode", Value: "daily", Usage: "Reporting mode: 'daily' (default: Parts A-C, 15-day window) or 'audit'/'full' (Parts A-D full evaluation)"},
+				&cli.BoolFlag{Name: "audit", Usage: "Full audit mode: render Parts A, B, C, and D in full"},
+				&cli.BoolFlag{Name: "full", Usage: "Alias for --audit"},
+				&cli.BoolFlag{Name: "full-history", Usage: "Expand continuous regime sentry and score quantiles to all recorded PIT runs"},
+				&cli.StringFlag{Name: "report", Aliases: []string{"r"}, Usage: "Save analysis output to text file (path, or 'auto' for auto-timestamped report/EMB_MMDDYY_HHMMSS.txt)"},
+				&cli.StringFlag{Name: "out", Aliases: []string{"o"}, Usage: "Custom output path for analysis report"},
 				&cli.StringFlag{Name: "ticker", Usage: "Optional specific ticker to view score trajectory for"},
 				&cli.BoolFlag{Name: "churn", Usage: "Display Gate Churn Rate and Pool Stability Oscillator"},
 			},
@@ -167,6 +177,19 @@ var PitCommand = &cli.Command{
 			},
 			Action: runPitBackfillDelivery,
 		},
+		{
+			Name:    "recompute-prices",
+			Aliases: []string{"recompute-rs-vcp"},
+			Usage:   "Recompute composite_rs, vcp_ratio, and scores from date-sliced prices (leaves Stage-1 & fundamentals untouched)",
+			Flags: []cli.Flag{
+				&cli.StringFlag{Name: "index", Aliases: []string{"i"}, Value: "niftytotalmarket", Usage: "Index name to recompute"},
+				&cli.StringFlag{Name: "method", Aliases: []string{"m"}, Value: "earlymb", Usage: "Strategy method"},
+				&cli.StringFlag{Name: "benchmark", Aliases: []string{"b"}, Value: "", Usage: "Benchmark ticker (defaults by index)"},
+				&cli.StringFlag{Name: "since", Value: "", Usage: "Only recompute runs on or after YYYY-MM-DD"},
+				&cli.BoolFlag{Name: "dry-run", Usage: "Preview count of rows that would change without modifying DB"},
+			},
+			Action: runPitRecomputePrices,
+		},
 	},
 }
 
@@ -193,6 +216,10 @@ func runPitUpdate(ctx context.Context, c *cli.Command) error {
 		}
 		targetEOD = time.Date(parsed.Year(), parsed.Month(), parsed.Day(), clk.CutoffHour, 0, 0, 0, loc)
 		targetDateStr = parsed.Format("2006-01-02")
+		settledStr := clk.SettlementDate(now).Format("2006-01-02")
+		if targetDateStr < settledStr {
+			fmt.Printf("⚠️  Historical AsOfDate (%s): price/delivery series are strictly sliced at date <= %s, while cached fundamentals (PE/PAT/CFO/D/E) remain point-in-current.\n", targetDateStr, targetDateStr)
+		}
 	} else {
 		targetEOD = clk.SettlementDate(now)
 		targetDateStr = targetEOD.Format("2006-01-02")
@@ -211,8 +238,8 @@ func runPitUpdate(ctx context.Context, c *cli.Command) error {
 			targetDayStr := marketdata.FormatOrdinalDay(targetEOD.Day())
 			nextDayStr := marketdata.FormatOrdinalDay(nextAvailable.Day())
 			nextMonthStr := nextAvailable.Format("Jan")
-			fmt.Printf("✓ File available for %s. Latest file is of %s and %s file will be available after 21:00 PM %s %s.\n",
-				targetDateStr, targetDayStr, nextDayStr, nextDayStr, nextMonthStr)
+			fmt.Printf("✓ File available for %s. Latest file is of %s and %s file will be available after %s %s %s.\n",
+				targetDateStr, targetDayStr, nextDayStr, nextAvailable.Format("15:04"), nextDayStr, nextMonthStr)
 			return nil
 		}
 	}
@@ -399,7 +426,25 @@ func runPitAnalysis(ctx context.Context, c *cli.Command) error {
 	if reportPath == "" {
 		reportPath = c.String("out")
 	}
-	return RunPitAnalysisWithReport(ctx, indexVal, methodVal, days, reportPath, marketVal)
+
+	modeVal := c.String("mode")
+	isFull := c.Bool("full")
+	if c.Bool("audit") || isFull {
+		modeVal = "audit"
+	}
+	if modeVal == "" {
+		modeVal = "daily"
+	}
+
+	opts := pithistory.AnalysisOptions{
+		Mode:         modeVal,
+		FullHistory:  c.Bool("full-history") || isFull,
+		LookbackDays: days,
+	}
+	if marketVal != "" {
+		opts.MarketOverride = marketVal
+	}
+	return RunPitAnalysisWithReportAndOptions(ctx, indexVal, methodVal, days, reportPath, opts, marketVal)
 }
 
 // RunPitAnalysisDirect executes the DuckDB deep analysis engine directly without CLI context overhead.
@@ -414,6 +459,18 @@ func RunPitAnalysisWithOptions(ctx context.Context, indexName, method string, da
 
 // RunPitAnalysisWithReport executes the DuckDB deep analysis engine with custom lookback days and optional report file saving.
 func RunPitAnalysisWithReport(ctx context.Context, indexName, method string, days int, reportFile string, marketOverride ...string) error {
+	opts := pithistory.AnalysisOptions{
+		Mode:         "daily",
+		LookbackDays: days,
+	}
+	if len(marketOverride) > 0 {
+		opts.MarketOverride = marketOverride[0]
+	}
+	return RunPitAnalysisWithReportAndOptions(ctx, indexName, method, days, reportFile, opts, marketOverride...)
+}
+
+// RunPitAnalysisWithReportAndOptions executes the DuckDB deep analysis engine with AnalysisOptions and optional report file saving.
+func RunPitAnalysisWithReportAndOptions(ctx context.Context, indexName, method string, days int, reportFile string, opts pithistory.AnalysisOptions, marketOverride ...string) error {
 	indexVal := strings.NewReplacer(",", "_", " ", "_", "^", "").Replace(indexName)
 	if indexVal == "" {
 		indexVal = "niftytotalmarket"
@@ -424,6 +481,21 @@ func RunPitAnalysisWithReport(ctx context.Context, indexName, method string, day
 	if days <= 0 {
 		days = 60
 	}
+	opts.LookbackDays = days
+	if len(marketOverride) > 0 && marketOverride[0] != "" {
+		opts.MarketOverride = marketOverride[0]
+	}
+
+	db, err := pithistory.Open("")
+	if err != nil {
+		return fmt.Errorf("failed to open pit database: %w", err)
+	}
+	defer db.Close()
+
+	nowTs := time.Now().Format("010206_150405")
+	if opts.ReportTimestamp == "" {
+		opts.ReportTimestamp = nowTs
+	}
 
 	reportFile = strings.TrimSpace(reportFile)
 	if reportFile != "" {
@@ -432,14 +504,15 @@ func RunPitAnalysisWithReport(ctx context.Context, indexName, method string, day
 			if strings.EqualFold(method, "multibagger") {
 				prefix = "MB"
 			}
-			reportFile = fmt.Sprintf("report/%s_%s.txt", prefix, time.Now().Format("010206_150405"))
+			reportFile = fmt.Sprintf("report/%s_%s.txt", prefix, opts.ReportTimestamp)
 		} else if strings.HasSuffix(reportFile, "/") || strings.HasSuffix(reportFile, "\\") {
 			prefix := "EMB"
 			if strings.EqualFold(method, "multibagger") {
 				prefix = "MB"
 			}
-			reportFile = filepath.Join(reportFile, fmt.Sprintf("%s_%s.txt", prefix, time.Now().Format("010206_150405")))
+			reportFile = filepath.Join(reportFile, fmt.Sprintf("%s_%s.txt", prefix, opts.ReportTimestamp))
 		}
+		opts.ReportPath = reportFile
 
 		if err := os.MkdirAll(filepath.Dir(reportFile), 0755); err != nil {
 			return fmt.Errorf("failed to create report directory: %w", err)
@@ -450,48 +523,15 @@ func RunPitAnalysisWithReport(ctx context.Context, indexName, method string, day
 		}
 		defer f.Close()
 
-		oldStdout := os.Stdout
-		r, w, err := os.Pipe()
-		if err != nil {
-			return fmt.Errorf("failed to create stdout pipe: %w", err)
-		}
-		os.Stdout = w
-
-		done := make(chan struct{})
-		go func() {
-			mw := io.MultiWriter(oldStdout, &ansiStrippingWriter{w: f})
-			_, _ = io.Copy(mw, r)
-			close(done)
-		}()
-
-		db, err := pithistory.Open("")
-		if err != nil {
-			_ = w.Close()
-			<-done
-			os.Stdout = oldStdout
-			return fmt.Errorf("failed to open pit database: %w", err)
-		}
-		defer db.Close()
-
-		analysisErr := db.RunDeepAnalysis(ctx, indexVal, method, days, marketOverride...)
-
-		_ = w.Close()
-		<-done
-		os.Stdout = oldStdout
-
+		mw := io.MultiWriter(os.Stdout, &ansiStrippingWriter{w: f})
+		analysisErr := db.RunDeepAnalysisWithOptions(ctx, indexVal, method, opts, mw)
 		if analysisErr == nil {
 			fmt.Printf("\n✓ Analysis report successfully saved to: %s\n", reportFile)
 		}
 		return analysisErr
 	}
 
-	db, err := pithistory.Open("")
-	if err != nil {
-		return fmt.Errorf("failed to open pit database: %w", err)
-	}
-	defer db.Close()
-
-	return db.RunDeepAnalysis(ctx, indexVal, method, days, marketOverride...)
+	return db.RunDeepAnalysisWithOptions(ctx, indexVal, method, opts, os.Stdout)
 }
 
 func runPitShadow(ctx context.Context, c *cli.Command) error {
@@ -650,12 +690,9 @@ func runPitArmed(ctx context.Context, c *cli.Command) error {
 
 	uniqueOnly := !c.Bool("all")
 	rawMode := c.Bool("raw")
-	candidates, err := pitDB.GetArmedHistory(ctx, indexVal, methodVal, uniqueOnly, rawMode)
-	if err != nil {
+	if err := pitDB.PrintArmedHistory(ctx, indexVal, methodVal, uniqueOnly, rawMode, os.Stdout); err != nil {
 		return fmt.Errorf("querying armed history: %w", err)
 	}
-
-	pithistory.RenderArmedHistoryTable(os.Stdout, candidates, uniqueOnly, rawMode)
 	return nil
 }
 
@@ -668,4 +705,31 @@ func runPitBackfillDelivery(ctx context.Context, c *cli.Command) error {
 	defer pitDB.Close()
 
 	return pitDB.BackfillDeliveryAndScoreAccel(ctx, dirVal)
+}
+
+func runPitRecomputePrices(ctx context.Context, c *cli.Command) error {
+	indexVal := c.String("index")
+	methodVal := c.String("method")
+	benchVal := c.String("benchmark")
+	sinceVal := c.String("since")
+	dryRun := c.Bool("dry-run")
+
+	pitDB, err := pithistory.Open("")
+	if err != nil {
+		return fmt.Errorf("opening DuckDB: %w", err)
+	}
+	defer pitDB.Close()
+
+	res, err := pitDB.RecomputePriceDerivedMetrics(ctx, indexVal, methodVal, benchVal, sinceVal, dryRun)
+	if err != nil {
+		return fmt.Errorf("price-only recompute failed: %w", err)
+	}
+
+	mode := "APPLIED"
+	if dryRun {
+		mode = "DRY-RUN"
+	}
+	fmt.Printf("✓ [%s] Scanned %d Stage-1 rows (%s / %s): %d metrics updated, %d scores synchronized (Stage-1 & fundamentals untouched).\n",
+		mode, res.ScannedRows, indexVal, methodVal, res.UpdatedMetrics, res.RescoredRows)
+	return nil
 }

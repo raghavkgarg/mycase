@@ -95,3 +95,22 @@ func TestCalculateScoreAccel_ZeroSigmaSafeguard(t *testing.T) {
 	}
 }
 
+func TestSmoothScore5D(t *testing.T) {
+	// Fewer than 3 prior sessions -> zero-lag fallback to spot score.
+	if got := SmoothScore5D(60.0, 40.0, 2); got != 60.0 {
+		t.Errorf("expected 60.0 fallback for 2 prior sessions, got %.4f", got)
+	}
+	// Missing/zero 5D average -> fallback to spot score.
+	if got := SmoothScore5D(52.0, 0.0, 5); got != 52.0 {
+		t.Errorf("expected 52.0 fallback for zero avg, got %.4f", got)
+	}
+	// 3+ sessions: 0.30 * 60 + 0.70 * 40 = 18 + 28 = 46.0.
+	if got := SmoothScore5D(60.0, 40.0, 3); math.Abs(got-46.0) > 1e-6 {
+		t.Errorf("expected 46.0, got %.4f", got)
+	}
+	// Clamped upper bound [0, 100].
+	if got := SmoothScore5D(105.0, 110.0, 5); got != 100.0 {
+		t.Errorf("expected clamp to 100.0, got %.4f", got)
+	}
+}
+

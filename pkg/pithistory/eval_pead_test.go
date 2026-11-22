@@ -64,8 +64,8 @@ func TestRenderPEADReport_Synthetic(t *testing.T) {
 	RenderPEADReport(&buf, report)
 	out := buf.String()
 
-	if !strings.Contains(out, "8C. POST-EARNINGS FAST-TRACK WATCHLIST") {
-		t.Errorf("expected Section 8C header, got:\n%s", out)
+	if !strings.Contains(out, "B6. POST-EARNINGS FAST-TRACK WATCHLIST") {
+		t.Errorf("expected Section B6 header, got:\n%s", out)
 	}
 	if !strings.Contains(out, "PEAD GRADUATION: NSE:TTKPRESTIG") {
 		t.Errorf("expected graduation banner, got:\n%s", out)
@@ -228,17 +228,14 @@ func TestPEADAlphaAudit_Synthetic(t *testing.T) {
 	}
 
 	out := buf.String()
-	if !strings.Contains(out, "8D. LONGITUDINAL PEAD ALPHA AUDIT") {
-		t.Errorf("expected Section 8D header, got:\n%s", out)
+	if !strings.Contains(out, "D4. LONGITUDINAL PEAD ALPHA AUDIT") {
+		t.Errorf("expected Section D4 header, got:\n%s", out)
 	}
 	if !strings.Contains(out, "T+5") || !strings.Contains(out, "T+10") {
 		t.Errorf("expected T+5 and T+10 rows, got:\n%s", out)
 	}
-	if !strings.Contains(out, "Stratification by Post-Gap Digestion Stage") {
+	if !strings.Contains(out, "Stratification by Post-Gap Digestion Stage & Initial Gap Tier") {
 		t.Errorf("expected Digestion Stage stratification, got:\n%s", out)
-	}
-	if !strings.Contains(out, "Stratification by Initial Earnings Gap Size") {
-		t.Errorf("expected Gap Size stratification, got:\n%s", out)
 	}
 }
 

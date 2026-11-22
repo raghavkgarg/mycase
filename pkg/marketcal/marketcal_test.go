@@ -18,8 +18,8 @@ func TestNSE_SettlementDate(t *testing.T) {
 	}{
 		{"Sept 21 21:05 (after cutoff) -> Sept 21", time.Date(2026, 9, 21, 21, 5, 0, 0, ist), "2026-09-21"},
 		{"Sept 22 10:00 (before cutoff) -> Sept 21", time.Date(2026, 9, 22, 10, 0, 0, 0, ist), "2026-09-21"},
-		{"Sept 22 20:59 (just before cutoff) -> Sept 21", time.Date(2026, 9, 22, 20, 59, 59, 0, ist), "2026-09-21"},
-		{"Sept 22 21:00 (exactly at cutoff) -> Sept 22", time.Date(2026, 9, 22, 21, 0, 0, 0, ist), "2026-09-22"},
+		{"Sept 22 16:59 (just before cutoff) -> Sept 21", time.Date(2026, 9, 22, 16, 59, 59, 0, ist), "2026-09-21"},
+		{"Sept 22 17:00 (exactly at cutoff) -> Sept 22", time.Date(2026, 9, 22, 17, 0, 0, 0, ist), "2026-09-22"},
 		{"Saturday Sept 12 10:00 -> Friday Sept 11", time.Date(2026, 9, 12, 10, 0, 0, 0, ist), "2026-09-11"},
 		{"Saturday Sept 12 22:00 -> Friday Sept 11", time.Date(2026, 9, 12, 22, 0, 0, 0, ist), "2026-09-11"},
 		{"Sunday Sept 13 14:00 -> Friday Sept 11", time.Date(2026, 9, 13, 14, 0, 0, 0, ist), "2026-09-11"},
@@ -43,11 +43,11 @@ func TestNSE_NextEODAvailable(t *testing.T) {
 		input time.Time
 		want  string
 	}{
-		{"Sept 22 10:00 -> same day 21:00", time.Date(2026, 9, 22, 10, 0, 0, 0, ist), "2026-09-22 21:00"},
-		{"Sept 22 21:15 -> next day 21:00", time.Date(2026, 9, 22, 21, 15, 0, 0, ist), "2026-09-23 21:00"},
-		{"Friday 21:15 -> Monday 21:00", time.Date(2026, 9, 11, 21, 15, 0, 0, ist), "2026-09-14 21:00"},
-		{"Saturday 10:00 -> Monday 21:00", time.Date(2026, 9, 12, 10, 0, 0, 0, ist), "2026-09-14 21:00"},
-		{"Sunday 14:00 -> Monday 21:00", time.Date(2026, 9, 13, 14, 0, 0, 0, ist), "2026-09-14 21:00"},
+		{"Sept 22 10:00 -> same day 17:00", time.Date(2026, 9, 22, 10, 0, 0, 0, ist), "2026-09-22 17:00"},
+		{"Sept 22 17:30 -> next day 17:00", time.Date(2026, 9, 22, 17, 30, 0, 0, ist), "2026-09-23 17:00"},
+		{"Friday 17:30 -> Monday 17:00", time.Date(2026, 9, 11, 17, 30, 0, 0, ist), "2026-09-14 17:00"},
+		{"Saturday 10:00 -> Monday 17:00", time.Date(2026, 9, 12, 10, 0, 0, 0, ist), "2026-09-14 17:00"},
+		{"Sunday 14:00 -> Monday 17:00", time.Date(2026, 9, 13, 14, 0, 0, 0, ist), "2026-09-14 17:00"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -62,28 +62,28 @@ func TestNSE_NextEODAvailable(t *testing.T) {
 func TestNSE_IsFreshEOD(t *testing.T) {
 	ist := istZone()
 	nowSat := time.Date(2026, 9, 12, 10, 0, 0, 0, ist)
-	friSettled := time.Date(2026, 9, 11, 21, 15, 0, 0, ist)
+	friSettled := time.Date(2026, 9, 11, 17, 30, 0, 0, ist)
 	friPreSettled := time.Date(2026, 9, 11, 15, 0, 0, 0, ist)
 
 	if !NSE.IsFreshEOD(friSettled, nowSat) {
-		t.Error("Friday 21:15 fetch should be fresh on Saturday morning")
+		t.Error("Friday 17:30 fetch should be fresh on Saturday morning")
 	}
 	if NSE.IsFreshEOD(friPreSettled, nowSat) {
-		t.Error("Friday 15:00 fetch should be stale on Saturday (before 21:00 settlement)")
+		t.Error("Friday 15:00 fetch should be stale on Saturday (before 17:00 settlement)")
 	}
 
 	nowMonPre := time.Date(2026, 9, 14, 10, 0, 0, 0, ist)
 	if !NSE.IsFreshEOD(friSettled, nowMonPre) {
-		t.Error("Friday 21:15 fetch should remain fresh Monday morning before cutoff")
+		t.Error("Friday 17:30 fetch should remain fresh Monday morning before cutoff")
 	}
 
-	nowMonPost := time.Date(2026, 9, 14, 21, 5, 0, 0, ist)
+	nowMonPost := time.Date(2026, 9, 14, 17, 5, 0, 0, ist)
 	if NSE.IsFreshEOD(friSettled, nowMonPost) {
-		t.Error("Friday fetch should be stale Monday after 21:00 settlement")
+		t.Error("Friday fetch should be stale Monday after 17:00 settlement")
 	}
-	monSettled := time.Date(2026, 9, 14, 21, 2, 0, 0, ist)
+	monSettled := time.Date(2026, 9, 14, 17, 2, 0, 0, ist)
 	if !NSE.IsFreshEOD(monSettled, nowMonPost) {
-		t.Error("Monday 21:02 fetch should be fresh Monday after 21:00 settlement")
+		t.Error("Monday 17:02 fetch should be fresh Monday after 17:00 settlement")
 	}
 }
 
@@ -154,9 +154,9 @@ func TestClockForTicker(t *testing.T) {
 		{"US:AAPL", 16},
 		{"NYSE:IBM", 16},
 		{"NASDAQ:MSFT", 16},
-		{"NSE:RELIANCE", 21},
-		{"RELIANCE", 21},
-		{"", 21},
+		{"NSE:RELIANCE", 17},
+		{"RELIANCE", 17},
+		{"", 17},
 	}
 	for _, tc := range tests {
 		if got := ClockForTicker(tc.ticker).CutoffHour; got != tc.want {
@@ -237,9 +237,9 @@ func TestLastSettledEOD_SkipsHoliday(t *testing.T) {
 func TestNextEODAvailable_SkipsHoliday(t *testing.T) {
 	ist := istZone()
 	nse := NSE.WithHolidays("2026-10-02")
-	// Thursday Oct 1 21:15 (after cutoff) -> next is Monday Oct 5 21:00.
-	got := nse.NextEODAvailable(time.Date(2026, 10, 1, 21, 15, 0, 0, ist)).Format("2006-01-02 15:04")
-	if got != "2026-10-05 21:00" {
-		t.Errorf("NextEODAvailable after Thu cutoff with Fri holiday = %s, want 2026-10-05 21:00", got)
+	// Thursday Oct 1 17:30 (after cutoff) -> next is Monday Oct 5 17:00.
+	got := nse.NextEODAvailable(time.Date(2026, 10, 1, 17, 30, 0, 0, ist)).Format("2006-01-02 15:04")
+	if got != "2026-10-05 17:00" {
+		t.Errorf("NextEODAvailable after Thu cutoff with Fri holiday = %s, want 2026-10-05 17:00", got)
 	}
 }

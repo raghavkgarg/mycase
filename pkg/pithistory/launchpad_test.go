@@ -2,8 +2,10 @@ package pithistory
 
 import (
 	"bytes"
+	"context"
 	"strings"
 	"testing"
+	"time"
 )
 
 func ptr(v float64) *float64 {
@@ -471,5 +473,158 @@ func TestRenderLaunchpadRunway_PEADGraduations(t *testing.T) {
 	}
 	if !strings.Contains(out, "↑ Recent PEAD Graduate in Stage-1 runway (T+1d): NSE:RECENT (entry 10-15, gap +12.0%, graduated 11-06)") {
 		t.Errorf("expected recent graduate runway banner, got:\n%s", out)
+	}
+}
+
+func TestPreIgnitionVolDryUpGuard(t *testing.T) {
+	// 1. Go ClassifyLaunchpad unit check
+	dryCoil := LaunchpadMetrics{
+		VCPRatio:            0.55,
+		DeliveryDelta:       0.08,
+		CompositeRS:         0.30,
+		Delta1D:             ptr(4.0),
+		ST0:                 52.0,
+		S1Passed:            true,
+		RegimeMultiplier:    0.60,
+		PreIgnitionVolRatio: ptr(0.50),
+	}
+	if got := ClassifyLaunchpad(dryCoil); got != StateLaunchpadArmedActive {
+		t.Errorf("expected dry coil (PreIgnitionVolRatio=0.50) to arm, got %s", got)
+	}
+
+	churnCoil := dryCoil
+	churnCoil.PreIgnitionVolRatio = ptr(1.04)
+	if got := ClassifyLaunchpad(churnCoil); got == StateLaunchpadArmed || got == StateLaunchpadArmedActive {
+		t.Errorf("expected high-volume churn (PreIgnitionVolRatio=1.04) to be blocked from Armed, got %s", got)
+	}
+
+	// 2. End-to-end DuckDB SQL check with GetArmedHistory & AnalyzeLaunchpadAlphaAudit
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("open in-memory db: %v", err)
+	}
+	defer db.Close()
+
+	ctx := context.Background()
+	_, err = db.Conn().ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS prices (
+			ticker VARCHAR NOT NULL,
+			date   DATE NOT NULL,
+			ts     BIGINT NOT NULL,
+			close  DOUBLE NOT NULL,
+			open   DOUBLE,
+			volume DOUBLE,
+			source VARCHAR,
+			PRIMARY KEY (ticker, date)
+		);
+	`)
+	if err != nil {
+		t.Fatalf("create prices: %v", err)
+	}
+
+	// Insert 60 trading days for NSE:DRYCOIL (volume drops to 300 in last 5d prior to day 55)
+	// and NSE:CHURNCOIL (volume stays elevated at 1100 in last 5d prior to day 55).
+	baseDate := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	var armedDate, prevDate string
+	for i := range 60 {
+		d := baseDate.AddDate(0, 0, i).Format("2006-01-02")
+		dryVol := 1000.0
+		if i >= 50 && i < 55 {
+			dryVol = 300.0 // 5d prior to day 55 -> ratio ~0.30 (<= 0.85)
+		}
+		churnVol := 1000.0
+		if i >= 50 && i < 55 {
+			churnVol = 1150.0 // 5d prior to day 55 -> ratio ~1.15 (> 0.85)
+		}
+		_, err = db.Conn().ExecContext(ctx, `INSERT INTO prices VALUES (?, ?, ?, ?, ?, ?, 'TEST')`, "NSE:DRYCOIL", d, i, 100.0+float64(i)*0.2, 100.0, dryVol)
+		if err != nil {
+			t.Fatalf("insert dry price: %v", err)
+		}
+		_, err = db.Conn().ExecContext(ctx, `INSERT INTO prices VALUES (?, ?, ?, ?, ?, ?, 'TEST')`, "NSE:CHURNCOIL", d, i, 100.0+float64(i)*0.2, 100.0, churnVol)
+		if err != nil {
+			t.Fatalf("insert churn price: %v", err)
+		}
+		_, err = db.Conn().ExecContext(ctx, `INSERT INTO trading_days (d, seq) VALUES (?, ?)`, d, i+1)
+		if err != nil {
+			t.Fatalf("insert trading_days: %v", err)
+		}
+		if i == 54 {
+			prevDate = d
+		}
+		if i == 55 {
+			armedDate = d
+		}
+	}
+
+	for _, d := range []string{prevDate, armedDate} {
+		_, err = db.Conn().ExecContext(ctx, `
+			INSERT INTO pit_runs (as_of_date, index_name, method, regime_multiplier, total_constituents, stage1_survivors, selected_count)
+			VALUES (?, 'niftytotalmarket', 'earlymb', 0.60, 2, 2, 1)`, d)
+		if err != nil {
+			t.Fatalf("insert pit_runs: %v", err)
+		}
+	}
+
+	for _, tkr := range []string{"NSE:DRYCOIL", "NSE:CHURNCOIL"} {
+		_, err = db.Conn().ExecContext(ctx, `
+			INSERT INTO pit_candidate_scores (as_of_date, index_name, method, ticker, sector, passed_stage1, raw_score, effective_score, composite_rs, vcp_ratio, delivery_delta)
+			VALUES (?, 'niftytotalmarket', 'earlymb', ?, 'Industrials', true, 45.0, 27.0, 0.30, 0.55, 0.08)`, prevDate, tkr)
+		if err != nil {
+			t.Fatalf("insert prev score: %v", err)
+		}
+		_, err = db.Conn().ExecContext(ctx, `
+			INSERT INTO pit_candidate_scores (as_of_date, index_name, method, ticker, sector, passed_stage1, raw_score, effective_score, composite_rs, vcp_ratio, delivery_delta)
+			VALUES (?, 'niftytotalmarket', 'earlymb', ?, 'Industrials', true, 52.0, 31.2, 0.30, 0.55, 0.08)`, armedDate, tkr)
+		if err != nil {
+			t.Fatalf("insert armed score: %v", err)
+		}
+	}
+
+	armed, err := db.GetArmedHistory(ctx, "niftytotalmarket", "earlymb", true, false)
+	if err != nil {
+		t.Fatalf("GetArmedHistory failed: %v", err)
+	}
+	if len(armed) != 1 || armed[0].Ticker != "NSE:DRYCOIL" {
+		t.Fatalf("expected only NSE:DRYCOIL to arm with pre-ignition dry-up, got %+v", armed)
+	}
+
+	var sec7cBuf bytes.Buffer
+	sec7cCands, err := db.PrintArmedHistorySection(ctx, "niftytotalmarket", "earlymb", &sec7cBuf)
+	if err != nil {
+		t.Fatalf("PrintArmedHistorySection failed: %v", err)
+	}
+	if len(sec7cCands) != 1 || sec7cCands[0].Ticker != "NSE:DRYCOIL" {
+		t.Fatalf("expected 1 curated Section 7C candidate NSE:DRYCOIL, got %+v", sec7cCands)
+	}
+	sec7cOut := sec7cBuf.String()
+	if !strings.Contains(sec7cOut, "7C. HISTORICAL LAUNCHPAD ARMED IGNITION AUDIT (Strategy: earlymb | --armed)") {
+		t.Errorf("missing Section 7C header:\n%s", sec7cOut)
+	}
+	if !strings.Contains(sec7cOut, "NSE:DRYCOIL") || strings.Contains(sec7cOut, "NSE:CHURNCOIL") {
+		t.Errorf("unexpected tickers in curated Section 7C output:\n%s", sec7cOut)
+	}
+	if !strings.Contains(sec7cOut, "--armed --raw") {
+		t.Errorf("missing --armed --raw footer hint in Section 7C:\n%s", sec7cOut)
+	}
+
+	audit, err := db.AnalyzeLaunchpadAlphaAudit(ctx, "niftytotalmarket", "earlymb")
+	if err != nil {
+		t.Fatalf("AnalyzeLaunchpadAlphaAudit failed: %v", err)
+	}
+	if audit == nil || len(audit.Rows) == 0 {
+		t.Fatalf("expected non-empty alpha audit rows")
+	}
+
+	runway, err := db.AnalyzeLaunchpadRunway(ctx, "niftytotalmarket", "earlymb", &RunSummaryRow{AsOfDate: armedDate, RegimeMultiplier: 0.60}, nil)
+	if err != nil {
+		t.Fatalf("AnalyzeLaunchpadRunway failed: %v", err)
+	}
+	for _, cand := range runway.Candidates {
+		if cand.Ticker == "NSE:DRYCOIL" && cand.State != StateLaunchpadArmed {
+			t.Errorf("expected NSE:DRYCOIL state LAUNCHPAD-ARMED, got %s", cand.State)
+		}
+		if cand.Ticker == "NSE:CHURNCOIL" && cand.State == StateLaunchpadArmed {
+			t.Errorf("expected NSE:CHURNCOIL to be blocked from LAUNCHPAD-ARMED due to high pre-ignition volume")
+		}
 	}
 }

@@ -3,18 +3,23 @@ package pithistory
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
 )
 
 // PrintGateChurnReport queries the day-to-day attrition and churn rate of Stage-1 survivors (Section 11).
 func (p *DB) PrintGateChurnReport(ctx context.Context, indexName, method string, limit int) error {
+	return p.RenderGateChurnSectionC3(ctx, indexName, method, limit, os.Stdout)
+}
+
+// RenderGateChurnSectionC3 renders Section C3 gate churn, boundary attribution, and flicker watchlist to an io.Writer.
+func (p *DB) RenderGateChurnSectionC3(ctx context.Context, indexName, method string, limit int, w io.Writer) error {
 	indexName = NormalizeIndexName(indexName)
 	if limit <= 0 {
 		limit = 10
 	}
 
-	fmt.Println()
-	fmt.Printf("--- 11. GATE CHURN RATE & POOL STABILITY OSCILLATOR (§6E) ---\n")
-	fmt.Println("Measuring day-to-day turnover and stability of Stage-1 survivors:")
+	fmt.Fprintln(w, "\n--- C3. GATE CHURN RATE, BOUNDARY ATTRIBUTION & FLICKER WATCHLIST (§6E) ---")
 
 	// Fetch distinct dates and their Stage-1 survivor tickers
 	q := `
@@ -44,13 +49,13 @@ ORDER BY as_of_date ASC, ticker ASC;
 	}
 
 	if len(orderedDates) < 2 {
-		fmt.Println("  Insufficient multi-day history to compute gate churn (>= 2 runs required).")
+		fmt.Fprintln(w, "  Insufficient multi-day history to compute gate churn (>= 2 runs required).")
 		return nil
 	}
 
-	fmt.Printf("  %-12s | %-15s | %-12s | %-12s | %-10s | %-14s\n",
+	fmt.Fprintf(w, "  %-12s | %-15s | %-12s | %-12s | %-10s | %-14s\n",
 		"Date", "Survivors (T)", "New Entrants", "Exits (T-1)", "Churn %", "Pool State")
-	fmt.Println("  ---------------------------------------------------------------------------------------------")
+	fmt.Fprintln(w, "  ---------------------------------------------------------------------------------------------")
 
 	type churnEntry struct {
 		date     string
@@ -108,7 +113,7 @@ ORDER BY as_of_date ASC, ticker ASC;
 	}
 
 	for _, e := range entries {
-		fmt.Printf("  %-12s | %15d | %12d | %12d | %9.1f%% | %-14s\n",
+		fmt.Fprintf(w, "  %-12s | %15d | %12d | %12d | %9.1f%% | %-14s\n",
 			e.date, e.today, e.entrants, e.exits, e.churnPct, e.state)
 	}
 
@@ -168,13 +173,13 @@ LIMIT 8;
 				if totalExited > len(bEntries) {
 					truncNote = fmt.Sprintf(" (showing top %d of %d exits by prior raw score)", len(bEntries), totalExited)
 				}
-				fmt.Printf("\n  Boundary Churn Attribution (%s -> %s | Exited Stage-1%s):\n", tPrev, tCurr, truncNote)
-				fmt.Printf("  %-15s | %-16s | %11s | %-11s | %s\n", "Ticker", "Sector", "Prior Score", "Exit Gate", "Detail")
-				fmt.Println("  ----------------------------------------------------------------------------------------------------------")
+				fmt.Fprintf(w, "\n  Boundary Churn Attribution (%s -> %s | Exited Stage-1%s):\n", tPrev, tCurr, truncNote)
+				fmt.Fprintf(w, "  %-15s | %-16s | %11s | %-11s | %s\n", "Ticker", "Sector", "Prior Score", "Exit Gate", "Detail")
+				fmt.Fprintln(w, "  ----------------------------------------------------------------------------------------------------------")
 				for _, be := range bEntries {
 					bDetail := ClassifyBottleneckGate(be.reason, be.sec, be.pat, be.ocf, be.fcf, be.rawJSON)
 					coloredGate := ColorizeGateCode(bDetail.Code, 11)
-					fmt.Printf("  %-15s | %-16s | %10.1fpt | %s | %s\n",
+					fmt.Fprintf(w, "  %-15s | %-16s | %10.1fpt | %s | %s\n",
 						be.ticker, formatConciseSector(be.sec), be.rawScore, coloredGate, bDetail.Detail)
 				}
 			}
@@ -230,18 +235,17 @@ LIMIT 8;
 			flickRows.Close()
 
 			if len(fItems) > 0 {
-				fmt.Printf("\n  Persistent Gate Flicker Watchlist (>= 2 gate crossings in trailing 10 sessions):\n")
-				fmt.Printf("  %-15s | %-16s | %10s | %10s | %s\n", "Ticker", "Sector", "Crossings", "Status", "Trailing State History")
-				fmt.Println("  ----------------------------------------------------------------------------------------------------------")
+				fmt.Fprintln(w, "\n  Persistent Gate Flicker Watchlist (>= 2 gate crossings in trailing 10 sessions | Hysteresis: 85% In / 82% Out):")
+				fmt.Fprintf(w, "  %-15s | %-16s | %10s | %10s | %s\n", "Ticker", "Sector", "Crossings", "Status", "Trailing State History")
+				fmt.Fprintln(w, "  ----------------------------------------------------------------------------------------------------------")
 				for _, fi := range fItems {
-					stStr := "🔴 OUT"
+					stStr := "     🔴 OUT"
 					if fi.currIn {
-						stStr = "🟢 IN"
+						stStr = "      🟢 IN"
 					}
-					fmt.Printf("  %-15s | %-16s | %10d | %10s | %s\n",
+					fmt.Fprintf(w, "  %-15s | %-16s | %10d | %s | %s\n",
 						fi.ticker, formatConciseSector(fi.sec), fi.crossings, stStr, fi.trail)
 				}
-				fmt.Println("  * Hysteresis Rule Active: Enter at >= 85.0% of 52W High; Exit triggered only below 82.0% (300 bps safety buffer).")
 			}
 		}
 	}

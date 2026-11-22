@@ -24,6 +24,8 @@ var DBCommand = &cli.Command{
 	Commands: []*cli.Command{
 		dbUpdateCmd,
 		dbStatusCmd,
+		dbAuditPricesCmd,
+		dbChecksCmd,
 		dbMigrateCmd,
 		dbMigrateEdgarFactsCmd,
 	},
@@ -167,6 +169,111 @@ var dbStatusCmd = &cli.Command{
 		fmt.Printf("\nTotal Tables: %d | Total Records: %d\n\n", len(stats), totalRows)
 		return nil
 	},
+}
+
+var dbAuditPricesCmd = &cli.Command{
+	Name:    "audit-prices",
+	Aliases: []string{"sanitize-prices"},
+	Usage:   "Audit cached prices for abnormal |1D return| spikes (>40% by default), sanitize phantom bars, or record verified exceptions",
+	Flags: []cli.Flag{
+		&cli.StringFlag{Name: "db", Usage: "Path to mycase.db (defaults to data/mycase.db)"},
+		&cli.FloatFlag{Name: "threshold", Value: 0.40, Usage: "Absolute 1D return threshold (e.g. 0.40 for 40%)"},
+		&cli.StringFlag{Name: "since", Value: "", Usage: "Only report spikes on or after YYYY-MM-DD"},
+		&cli.BoolFlag{Name: "fix", Usage: "Delete non-index zero-volume phantom holiday spike bars"},
+		&cli.StringFlag{Name: "rescale-ticker", Usage: "Rescale pre-split bars for a specific ticker (requires --before and --factor)"},
+		&cli.StringFlag{Name: "before", Usage: "Rescale bars strictly before YYYY-MM-DD"},
+		&cli.FloatFlag{Name: "factor", Usage: "Split divisor (>1.0, e.g. 5.0 for 5:1 split)"},
+		&cli.StringFlag{Name: "ignore-ticker", Usage: "Record a verified price-spike exception ticker in price_spike_exceptions (requires --ignore-date)"},
+		&cli.StringFlag{Name: "ignore-date", Usage: "Date (YYYY-MM-DD) for the verified price-spike exception"},
+		&cli.StringFlag{Name: "ignore-kind", Value: "DEMERGER", Usage: "Exception category (e.g. DEMERGER, MERGER, LISTING)"},
+		&cli.StringFlag{Name: "ignore-note", Usage: "Note explaining the verified price-spike exception"},
+		&cli.BoolFlag{Name: "list-exceptions", Usage: "List all verified exceptions stored in price_spike_exceptions"},
+	},
+	Action: runDBAuditPrices,
+}
+
+func runDBAuditPrices(ctx context.Context, c *cli.Command) error {
+	dbPath := c.String("db")
+	if dbPath == "" {
+		dbPath = config.DataPath("mycase.db")
+	}
+	dc, err := cache.Open(dbPath)
+	if err != nil {
+		return fmt.Errorf("opening cache db: %w", err)
+	}
+	defer dc.Close()
+
+	threshold := c.Float("threshold")
+	since := c.String("since")
+
+	if rt := c.String("rescale-ticker"); rt != "" {
+		updated, rErr := dc.RescalePreSplitPrices(ctx, rt, c.String("before"), c.Float("factor"))
+		if rErr != nil {
+			return rErr
+		}
+		fmt.Printf("✓ Rescaled %d pre-split bar(s) for %s (< %s, factor=%.2f).\n", updated, rt, c.String("before"), c.Float("factor"))
+	}
+
+	if it := c.String("ignore-ticker"); it != "" {
+		id := c.String("ignore-date")
+		ik := c.String("ignore-kind")
+		in := c.String("ignore-note")
+		if eErr := dc.AddPriceSpikeException(ctx, it, id, ik, in); eErr != nil {
+			return eErr
+		}
+		fmt.Printf("✓ Recorded verified %s exception for %s on %s.\n", ik, it, id)
+	}
+
+	if c.Bool("list-exceptions") {
+		exList, lErr := dc.ListPriceSpikeExceptions(ctx)
+		if lErr != nil {
+			return lErr
+		}
+		if len(exList) == 0 {
+			fmt.Println("No verified price-spike exceptions recorded in price_spike_exceptions.")
+		} else {
+			fmt.Printf("\nVerified Price-Spike Exceptions (%d):\n", len(exList))
+			tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+			fmt.Fprintln(tw, "Ticker\tDate\tKind\tNote")
+			fmt.Fprintln(tw, "------\t----\t----\t----")
+			for _, ex := range exList {
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", ex.Ticker, ex.Date, ex.Kind, ex.Note)
+			}
+			tw.Flush()
+		}
+	}
+
+	if c.Bool("fix") {
+		deleted, sErr := dc.SanitizeZeroVolPriceSpikes(ctx, threshold)
+		if sErr != nil {
+			return sErr
+		}
+		fmt.Printf("✓ Sanitized %d phantom zero-volume spike bar(s) from prices.\n", deleted)
+	}
+
+	spikes, err := dc.AuditPriceSpikes(ctx, threshold, since)
+	if err != nil {
+		return err
+	}
+	if len(spikes) == 0 {
+		fmt.Printf("✓ No cached price bars exceed |1D return| > %.0f%%.\n", threshold*100.0)
+		return nil
+	}
+
+	fmt.Printf("\n⚠️  PRICE SPIKE AUDIT (|1D return| > %.0f%% — %d bar(s) flagged):\n", threshold*100.0, len(spikes))
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "Ticker\tDate\tPrevClose\tOpen\tClose\tReturn%\tVolume\tKind\tSource")
+	fmt.Fprintln(tw, "------\t----\t---------\t----\t-----\t-------\t------\t----\t------")
+	for _, s := range spikes {
+		kind := "SPLIT/GAP"
+		if s.IsZeroVolPhantom {
+			kind = "PHANTOM-0VOL"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%.2f\t%.2f\t%.2f\t%+.2f%%\t%.0f\t%s\t%s\n",
+			s.Ticker, s.Date, s.PrevClose, s.Open, s.Close, s.ReturnPct, s.Volume, kind, s.Source)
+	}
+	tw.Flush()
+	return nil
 }
 
 var dbMigrateCmd = &cli.Command{
@@ -330,4 +437,125 @@ func reclaimDBFile(ctx context.Context, dbPath string) (string, error) {
 		return "", fmt.Errorf("swap fresh db in: %w", err)
 	}
 	return backupPath, nil
+}
+
+var dbChecksCmd = &cli.Command{
+	Name:    "checks",
+	Aliases: []string{"manual-checks", "interventions"},
+	Usage:   "List, add, resolve, or reopen persistent manual checks surfaced in pit analysis",
+	Flags: []cli.Flag{
+		&cli.StringFlag{
+			Name:  "db",
+			Usage: "Path to mycase.db (defaults to data/mycase.db)",
+		},
+		&cli.StringFlag{
+			Name:  "add",
+			Usage: "Add an open manual check summary requiring operator review until resolved",
+		},
+		&cli.StringFlag{
+			Name:  "id",
+			Usage: "Custom ID/slug when using --add (auto-generated if omitted)",
+		},
+		&cli.StringFlag{
+			Name:  "scope",
+			Value: "ALL",
+			Usage: "Scope filter for pit analysis: ALL, NSE, US, or index name",
+		},
+		&cli.StringFlag{
+			Name:  "severity",
+			Value: "WARN",
+			Usage: "Severity for --add: INFO, WARN, or CRITICAL",
+		},
+		&cli.StringFlag{
+			Name:  "hint",
+			Usage: "Optional action hint or command for --add",
+		},
+		&cli.StringFlag{
+			Name:  "resolve",
+			Usage: "Mark a manual check ID as RESOLVED so it no longer warns in analysis",
+		},
+		&cli.StringFlag{
+			Name:  "note",
+			Usage: "Resolution note stored when using --resolve",
+		},
+		&cli.StringFlag{
+			Name:  "reopen",
+			Usage: "Reopen a resolved manual check ID",
+		},
+		&cli.BoolFlag{
+			Name:  "all",
+			Usage: "Include RESOLVED manual checks when listing",
+		},
+	},
+	Action: func(ctx context.Context, c *cli.Command) error {
+		dbPath := c.String("db")
+		if dbPath == "" {
+			dbPath = "data/mycase.db"
+		}
+		dc, err := cache.Open(dbPath)
+		if err != nil {
+			return fmt.Errorf("open cache db: %w", err)
+		}
+		defer dc.Close()
+
+		if addSummary := c.String("add"); addSummary != "" {
+			created, err := dc.AddManualIntervention(ctx, cache.ManualIntervention{
+				ID:         c.String("id"),
+				Scope:      c.String("scope"),
+				Severity:   c.String("severity"),
+				Summary:    addSummary,
+				ActionHint: c.String("hint"),
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Printf("Added manual check [%s] (scope=%s, severity=%s): %s\n", created.ID, created.Scope, created.Severity, created.Summary)
+			return nil
+		}
+
+		if resolveID := c.String("resolve"); resolveID != "" {
+			affected, err := dc.ResolveManualIntervention(ctx, resolveID, c.String("note"))
+			if err != nil {
+				return err
+			}
+			if affected == 0 {
+				return fmt.Errorf("manual check %q not found", resolveID)
+			}
+			fmt.Printf("Resolved manual check [%s]. It will no longer appear in System Health.\n", resolveID)
+			return nil
+		}
+
+		if reopenID := c.String("reopen"); reopenID != "" {
+			affected, err := dc.ReopenManualIntervention(ctx, reopenID)
+			if err != nil {
+				return err
+			}
+			if affected == 0 {
+				return fmt.Errorf("manual check %q not found", reopenID)
+			}
+			fmt.Printf("Reopened manual check [%s].\n", reopenID)
+			return nil
+		}
+
+		items, err := dc.ListManualInterventions(ctx, c.Bool("all"))
+		if err != nil {
+			return err
+		}
+		if len(items) == 0 {
+			fmt.Println("No manual checks found.")
+			return nil
+		}
+
+		w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(w, "ID\tSTATUS\tSEVERITY\tSCOPE\tSUMMARY\tHINT / RESOLUTION")
+		fmt.Fprintln(w, "──\t──────\t────────\t─────\t───────\t─────────────────")
+		for _, it := range items {
+			detail := it.ActionHint
+			if it.Status == "RESOLVED" && it.Resolution != "" {
+				detail = "Resolved: " + it.Resolution
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", it.ID, it.Status, it.Severity, it.Scope, it.Summary, detail)
+		}
+		return w.Flush()
+	},
 }

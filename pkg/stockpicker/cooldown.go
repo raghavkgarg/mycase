@@ -20,9 +20,9 @@ type RecentExitInfo struct {
 }
 
 // LoadRecentExits scans portfolio backups and selection reports to identify tickers exited within cutoffDays.
-func LoadRecentExits(goldenBase string, existingHoldings map[string]float64, cutoffDays int, asOf time.Time) map[string]time.Time {
+func LoadRecentExits(goldenBase string, existingHoldings map[string]float64, cutoffDays int, asOf time.Time) (map[string]time.Time, error) {
 	if asOf.IsZero() {
-		asOf = time.Now()
+		return nil, fmt.Errorf("FAIL-CLOSED: LoadRecentExits requires non-zero asOf timestamp")
 	}
 	if cutoffDays <= 0 {
 		cutoffDays = 30
@@ -88,7 +88,7 @@ func LoadRecentExits(goldenBase string, existingHoldings map[string]float64, cut
 		}
 	}
 
-	return recentExits
+	return recentExits, nil
 }
 
 // extractExitsFromReport parses the REMOVED ACTIVE HOLDINGS section in selection reasons reports.
@@ -139,7 +139,7 @@ func IsOnCooldown(ticker string, recentExits map[string]time.Time, rank int, byp
 	}
 
 	if asOf.IsZero() {
-		asOf = time.Now()
+		return true, "FAIL-CLOSED: asOf time is required for cooldown check"
 	}
 	if cooldownDays <= 0 {
 		cooldownDays = 30

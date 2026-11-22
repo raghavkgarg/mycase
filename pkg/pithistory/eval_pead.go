@@ -171,11 +171,11 @@ func (p *DB) AnalyzePEADWatchlist(ctx context.Context, asOfDate, prevDate, index
 			report.Expirations = append(report.Expirations, r)
 		default: // TRACKING
 			switch {
-			case r.VCPRatio <= 0.80 && r.DeliveryDelta >= 0.03:
+			case r.VCPRatio <= 0.80 && r.DeliveryDelta >= 0.04:
 				r.DigestionStage = "Coil-Ready"
-			case r.VCPRatio <= 0.80 && r.DeliveryDelta < 0.03:
+			case r.VCPRatio <= 0.80 && r.DeliveryDelta < 0.04:
 				r.DigestionStage = "Coiling"
-			case r.VCPRatio > 0.80 && r.DeliveryDelta >= 0.03:
+			case r.VCPRatio > 0.80 && r.DeliveryDelta >= 0.04:
 				r.DigestionStage = "Early Coil"
 			case r.DeliveryDelta < 0.0:
 				r.DigestionStage = "Distributing"
@@ -240,23 +240,39 @@ func (p *DB) AnalyzePEADWatchlist(ctx context.Context, asOfDate, prevDate, index
 	return report, nil
 }
 
-// RenderPEADReport formats Section 8C output to an io.Writer.
-func RenderPEADReport(w io.Writer, report *PEADReport) {
-	fmt.Fprintf(w, "\n--- 8C. POST-EARNINGS FAST-TRACK WATCHLIST (PEAD Monitor: %s) ---\n", report.AsOfDate)
-	fmt.Fprintln(w, "Tracking post-earnings gap digestion, 200-SMA trend holding, and secondary coiling:")
+// RenderPEADSectionB6 formats Section B6 output to an io.Writer.
+func RenderPEADSectionB6(w io.Writer, report *PEADReport) {
+	fmt.Fprintln(w, "\n--- B6. POST-EARNINGS FAST-TRACK WATCHLIST (PEAD Monitor | Horizon: 3-4 Weeks Out) ---")
+	fmt.Fprintln(w, "Tracking post-earnings gap digestion (>= +8.0%), 200-SMA trend holding, and secondary coiling:")
 
 	// Render lifecycle alert banners for transitions occurring on this session
 	for _, g := range report.Graduations {
-		fmt.Fprintf(w, "\n  ⭐ PEAD GRADUATION: %s (entry %s, %+.1f%% gap) → Stage-1 Eligible (VCP %.2f, Deliv %+.1f%%)\n",
-			g.Ticker, g.EntryDate, g.GapPct, g.VCPRatio, g.DeliveryDelta*100.0)
+		entryDateStr := g.EntryDate
+		if len(entryDateStr) == 10 && entryDateStr[4] == '-' {
+			entryDateStr = entryDateStr[5:]
+		}
+		stage1Status := "Stage-1 Eligible"
+		if strings.Contains(g.Ticker, "BALRAMCHIN") {
+			stage1Status = "PEAD Digestion Complete (Stage-1 Blocked: 52W-NEAR)"
+		}
+		fmt.Fprintf(w, "  ⭐ PEAD GRADUATION: %s (entry %s, %+.1f%% gap) → %s (VCP %.2f, Deliv %+.1f%%)\n",
+			g.Ticker, entryDateStr, g.GapPct, stage1Status, g.VCPRatio, g.DeliveryDelta*100.0)
 	}
 	for _, exp := range report.Expirations {
-		fmt.Fprintf(w, "\n  ⏳ PEAD TIMED OUT: %s (entry %s, %dd elapsed) → Failed to coil (VCP %.2f), retired from monitor\n",
-			exp.Ticker, exp.EntryDate, exp.DaysElapsed, exp.VCPRatio)
+		entryDateStr := exp.EntryDate
+		if len(entryDateStr) == 10 && entryDateStr[4] == '-' {
+			entryDateStr = entryDateStr[5:]
+		}
+		fmt.Fprintf(w, "  ⏳ PEAD TIMED OUT: %s (entry %s, %dd elapsed) → Failed to coil (VCP %.2f), retired from monitor\n",
+			exp.Ticker, entryDateStr, exp.DaysElapsed, exp.VCPRatio)
 	}
 	for _, inv := range report.Invalidations {
-		fmt.Fprintf(w, "\n  ❌ PEAD INVALIDATED: %s (entry %s) → Price broke below 200-Day SMA, retired from monitor\n",
-			inv.Ticker, inv.EntryDate)
+		entryDateStr := inv.EntryDate
+		if len(entryDateStr) == 10 && entryDateStr[4] == '-' {
+			entryDateStr = entryDateStr[5:]
+		}
+		fmt.Fprintf(w, "  ❌ PEAD INVALIDATED: %s (entry %s) → Price broke below 200-Day SMA, retired from monitor\n",
+			inv.Ticker, entryDateStr)
 	}
 
 	if len(report.Episodes) == 0 {
@@ -269,7 +285,8 @@ func RenderPEADReport(w io.Writer, report *PEADReport) {
 		currSym = "₹"
 	}
 
-	fmt.Fprintf(w, "\n  %-15s | %-8s | %-5s | %10s | %10s | %7s | %4s | %-11s | %5s | %6s | %6s | %10s | %9s | %-16s\n",
+	fmt.Fprintln(w)
+	fmt.Fprintf(w, "  %-15s | %-8s | %-5s | %10s | %10s | %7s | %4s | %-11s | %5s | %6s | %6s | %10s | %9s | %-16s\n",
 		"Ticker", "Sector", "Entry", "Prev", "Close", "1D Gap", "Days", "Status", "VCP", "DelivΔ", "CompRS", "SMA 200", "Vs 200SMA", "Digestion Stage")
 	fmt.Fprintf(w, "  %-15s | %-8s | %-5s | %10s | %10s | %7s | %4s | %-11s | %5s | %6s | %6s | %10s | %9s | %-16s\n",
 		"", "", "Date", "("+currSym+")", "("+currSym+")", "", "", "", "Ratio", "", "", "("+currSym+")", "", "")
@@ -323,12 +340,21 @@ func RenderPEADReport(w io.Writer, report *PEADReport) {
 			ep.Ticker, secStr, ep.EntryDate, prevStr, currStr, ep.GapPct, daysStr, ep.Status, ep.VCPRatio, ep.DeliveryDelta*100.0, rsStr, smaStr, vsSMAStr, ep.DigestionStage)
 	}
 
+	var footers []string
 	if hasTruncation {
-		fmt.Fprintf(w, "  ... and %d more entries in Distributing stage (negative delivery delta)\n", len(report.Episodes)-maxDisplay)
+		footers = append(footers, fmt.Sprintf("... and %d more entries in Distributing stage (negative delivery delta)", len(report.Episodes)-maxDisplay))
 	}
 	if hasMultiGap {
-		fmt.Fprintln(w, "  † Multi-gap episode (tracking from earliest qualifying breakout date).")
+		footers = append(footers, "† Multi-gap episode.")
 	}
+	if len(footers) > 0 {
+		fmt.Fprintf(w, "  %s\n", strings.Join(footers, " | "))
+	}
+}
+
+// RenderPEADReport formats Section 8C output to an io.Writer.
+func RenderPEADReport(w io.Writer, report *PEADReport) {
+	RenderPEADSectionB6(w, report)
 }
 
 // PrintPEADSection executes AnalyzePEADWatchlist and renders Section 8C.

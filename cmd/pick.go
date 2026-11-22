@@ -39,6 +39,10 @@ var PickCommand = &cli.Command{
 		&cli.StringFlag{Name: "date", Aliases: []string{"d", "as-of"}, Usage: "As-of date (YYYY-MM-DD) for evaluation (defaults to latest settled trading day)"},
 		&cli.BoolFlag{Name: "force", Aliases: []string{"F"}, Usage: "Force re-running stock pick calculation even if snapshot already exists"},
 		&cli.BoolFlag{Name: "analysis", Aliases: []string{"a"}, Usage: "Run deep quantitative deduction analysis using DuckDB"},
+		&cli.StringFlag{Name: "mode", Value: "daily", Usage: "Reporting mode: 'daily' (default: Parts A-C, 15-day window) or 'audit'/'full' (Parts A-D full evaluation)"},
+		&cli.BoolFlag{Name: "audit", Usage: "Full audit mode: render Parts A, B, C, and D in full"},
+		&cli.BoolFlag{Name: "full", Usage: "Alias for --audit"},
+		&cli.BoolFlag{Name: "full-history", Usage: "Expand continuous regime sentry and score quantiles to all recorded PIT runs"},
 		&cli.StringFlag{Name: "market", Aliases: []string{"mkt"}, Usage: "Target market: 'india' or 'us' (defaults to config/defaults.json or auto-detected from --index)"},
 	},
 	Action: runPick,
@@ -50,7 +54,23 @@ func runPick(ctx context.Context, c *cli.Command) error {
 		if reportPath == "" {
 			reportPath = c.String("out")
 		}
-		return RunPitAnalysisWithReport(ctx, c.String("index"), c.String("method"), 60, reportPath, c.String("market"))
+		modeVal := c.String("mode")
+		isFull := c.Bool("full")
+		if c.Bool("audit") || isFull {
+			modeVal = "audit"
+		}
+		if modeVal == "" {
+			modeVal = "daily"
+		}
+		opts := pithistory.AnalysisOptions{
+			Mode:         modeVal,
+			FullHistory:  c.Bool("full-history") || isFull,
+			LookbackDays: 60,
+		}
+		if c.String("market") != "" {
+			opts.MarketOverride = c.String("market")
+		}
+		return RunPitAnalysisWithReportAndOptions(ctx, c.String("index"), c.String("method"), 60, reportPath, opts, c.String("market"))
 	}
 	opts := pickOptsFromCmd(c)
 
@@ -170,7 +190,11 @@ func pickOptsFromCmd(c *cli.Command) *stockpicker.Options {
 		rangeStr = defaults.Range
 	}
 	if rangeStr == "" {
-		rangeStr = "3mo"
+		if method == "earlymb" || method == "early_multibagger" {
+			rangeStr = "1y"
+		} else {
+			rangeStr = "3mo"
+		}
 	}
 	rangeStr = strings.ToLower(strings.TrimSpace(rangeStr))
 	if rangeStr == "1yr" || rangeStr == "1year" {
@@ -231,6 +255,16 @@ func runPickWithOpts(ctx context.Context, opts *stockpicker.Options) error {
 			if opts.PriorStage1Survivors == nil {
 				if sMap, sErr := pitDB.GetPriorStage1Survivors(ctx, opts.IndexName, opts.Method, targetDate); sErr == nil && len(sMap) > 0 {
 					opts.PriorStage1Survivors = sMap
+				}
+			}
+			if opts.TrailingStage1Scores == nil {
+				if tsMap, tsErr := pitDB.GetTrailingStage1Scores(ctx, opts.IndexName, opts.Method, targetDate); tsErr == nil && len(tsMap) > 0 {
+					opts.TrailingStage1Scores = tsMap
+				}
+			}
+			if opts.PreMultHistories == nil {
+				if pmMap, pmErr := pitDB.BuildPreMultiplierHistory(ctx, targetDate, opts.Tickers, nil); pmErr == nil && len(pmMap) > 0 {
+					opts.PreMultHistories = pmMap
 				}
 			}
 			pitDB.Close()

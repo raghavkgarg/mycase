@@ -111,6 +111,7 @@ CREATE TABLE IF NOT EXISTS pit_candidate_scores (
     data_fetch_failed  BOOLEAN DEFAULT false,
     rejection_reason   VARCHAR,
     raw_score          DOUBLE,
+    smoothed_score     DOUBLE DEFAULT 0.0,
     effective_score    DOUBLE,
     composite_rs       DOUBLE,
     vcp_ratio          DOUBLE,
@@ -256,6 +257,27 @@ CREATE TABLE IF NOT EXISTS pit_fairprice_scores (
     PRIMARY KEY (as_of_date, index_name, method, ticker)
 );
 
+CREATE TABLE IF NOT EXISTS price_spike_exceptions (
+    ticker     VARCHAR NOT NULL,
+    date       DATE    NOT NULL,
+    kind       VARCHAR NOT NULL DEFAULT 'DEMERGER',
+    note       VARCHAR,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (ticker, date)
+);
+
+CREATE TABLE IF NOT EXISTS manual_interventions (
+    id          VARCHAR PRIMARY KEY,
+    scope       VARCHAR NOT NULL DEFAULT 'ALL',
+    severity    VARCHAR NOT NULL DEFAULT 'WARN',
+    summary     VARCHAR NOT NULL,
+    action_hint VARCHAR,
+    status      VARCHAR NOT NULL DEFAULT 'OPEN',
+    resolution  VARCHAR,
+    created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    resolved_at TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS trading_days (
     d   DATE PRIMARY KEY,
     seq INTEGER NOT NULL
@@ -317,6 +339,7 @@ func (p *DB) initSchema(ctx context.Context) error {
 	_, _ = p.db.ExecContext(ctx, "ALTER TABLE pit_candidate_scores ADD COLUMN IF NOT EXISTS pillar4_blended DOUBLE DEFAULT 0.0;")
 	_, _ = p.db.ExecContext(ctx, "ALTER TABLE pit_candidate_scores ADD COLUMN IF NOT EXISTS score_accel DOUBLE DEFAULT 0.0;")
 	_, _ = p.db.ExecContext(ctx, "ALTER TABLE pit_candidate_scores ADD COLUMN IF NOT EXISTS score_5d_avg DOUBLE DEFAULT 0.0;")
+	_, _ = p.db.ExecContext(ctx, "ALTER TABLE pit_candidate_scores ADD COLUMN IF NOT EXISTS smoothed_score DOUBLE DEFAULT 0.0;")
 	_, _ = p.db.ExecContext(ctx, "ALTER TABLE pit_candidate_scores ADD COLUMN IF NOT EXISTS pool_sigma DOUBLE DEFAULT 0.0;")
 	_, _ = p.db.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS idx_pit_scores_cohort ON pit_candidate_scores (as_of_date, index_name, method, passed_stage1);")
 	_, _ = p.db.ExecContext(ctx, "ALTER TABLE pit_runs ADD COLUMN IF NOT EXISTS pillar4_uncalibrated BOOLEAN DEFAULT false;")
@@ -419,12 +442,12 @@ INSERT OR REPLACE INTO pit_runs (
 	candidateQuery := `
 INSERT OR REPLACE INTO pit_candidate_scores (
     as_of_date, index_name, method, ticker, sector,
-    passed_stage1, data_fetch_failed, rejection_reason, raw_score, effective_score,
+    passed_stage1, data_fetch_failed, rejection_reason, raw_score, smoothed_score, effective_score,
     composite_rs, vcp_ratio, rvol_z_score, decayed_pp, delivery_delta,
     rdm_10, pillar4_blended, score_accel, score_5d_avg, pool_sigma,
     selected, final_weight, forward_return_21d, pillar4_uncalibrated, pillar4_insufficient_history,
     fair_price, upside_pct, mos_verdict, outcome
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 `
 	stmt, err := tx.PrepareContext(ctx, candidateQuery)
 	if err != nil {
@@ -462,6 +485,12 @@ INSERT OR REPLACE INTO pit_candidate_scores (
 		if rdmVal == 0 {
 			rdmVal = 1.0
 		}
+		smoothedVal := c.SmoothedScore
+		if c.PassedStage1 && smoothedVal == 0 {
+			smoothedVal = c.RawScore
+		} else if !c.PassedStage1 {
+			smoothedVal = 0.0
+		}
 
 		_, err := stmt.ExecContext(ctx,
 			snap.AsOfDate,
@@ -473,6 +502,7 @@ INSERT OR REPLACE INTO pit_candidate_scores (
 			c.DataFetchFailed,
 			c.RejectionReason,
 			c.RawScore,
+			smoothedVal,
 			c.EffectiveScore,
 			c.CompositeRS,
 			c.VCPRatio,
@@ -565,7 +595,8 @@ SELECT
              AND c.delivery_delta >= 0.09 AND c.composite_rs >= 0.15 AND c.vcp_ratio <= 1.20 THEN TRUE
         WHEN (c.rejection_reason LIKE '%Cash Flow%' OR c.rejection_reason LIKE '%CFO%')
              AND c.sector IN ('Financial Services', 'Real Estate')
-             AND c.composite_rs >= 0.0 AND c.vcp_ratio <= 1.25
+             AND c.delivery_delta >= 0.0
+             AND c.composite_rs > 0.0 AND c.vcp_ratio > 0.0 AND c.vcp_ratio <= 1.25
              AND (c.sector != 'Financial Services' OR (
                  COALESCE(TRY_CAST(json_extract_string(f.raw_json, '$.ROE') AS DOUBLE), 0.0) >= 0.12
                  OR (TRY_CAST(json_extract_string(f.raw_json, '$.NetIncome') AS DOUBLE) > 0 
@@ -579,7 +610,8 @@ SELECT
              AND c.delivery_delta >= 0.09 AND c.composite_rs >= 0.15 AND c.vcp_ratio <= 1.20 THEN 'delivery_override'
         WHEN (c.rejection_reason LIKE '%Cash Flow%' OR c.rejection_reason LIKE '%CFO%')
              AND c.sector IN ('Financial Services', 'Real Estate')
-             AND c.composite_rs >= 0.0 AND c.vcp_ratio <= 1.25
+             AND c.delivery_delta >= 0.0
+             AND c.composite_rs > 0.0 AND c.vcp_ratio > 0.0 AND c.vcp_ratio <= 1.25
              AND (c.sector != 'Financial Services' OR (
                  COALESCE(TRY_CAST(json_extract_string(f.raw_json, '$.ROE') AS DOUBLE), 0.0) >= 0.12
                  OR (TRY_CAST(json_extract_string(f.raw_json, '$.NetIncome') AS DOUBLE) > 0 
@@ -602,7 +634,8 @@ SELECT
         THEN 'RESCUED'
         WHEN (c.rejection_reason LIKE '%Cash Flow%' OR c.rejection_reason LIKE '%CFO%')
              AND c.sector IN ('Financial Services', 'Real Estate')
-             AND c.composite_rs >= 0.0 AND c.vcp_ratio <= 1.25
+             AND c.delivery_delta >= 0.0
+             AND c.composite_rs > 0.0 AND c.vcp_ratio > 0.0 AND c.vcp_ratio <= 1.25
              AND (c.sector != 'Financial Services' OR (
                  COALESCE(TRY_CAST(json_extract_string(f.raw_json, '$.ROE') AS DOUBLE), 0.0) >= 0.12
                  OR (TRY_CAST(json_extract_string(f.raw_json, '$.NetIncome') AS DOUBLE) > 0 
@@ -711,8 +744,55 @@ WHERE (index_name = ? OR index_name = ?) AND method = ?
 	return survivors, nil
 }
 
+// GetTrailingStage1Scores returns the arithmetic mean and session count of unsmoothed spot raw_scores
+// across up to 5 most recent prior PIT runs (as_of_date < targetDate) for Stage-1 survivors.
+func (p *DB) GetTrailingStage1Scores(ctx context.Context, indexName, method, asOfDate string) (map[string]stockpicker.TrailingScoreStats, error) {
+	cleanIndex := NormalizeIndexName(indexName)
+	targetDate := asOfDate
+	if targetDate == "" {
+		targetDate = "9999-12-31"
+	}
+	query := `
+WITH trailing_dates AS (
+    SELECT DISTINCT strftime(as_of_date, '%Y-%m-%d') AS dt
+    FROM pit_runs
+    WHERE (index_name = ? OR index_name = ?) AND method = ? AND strftime(as_of_date, '%Y-%m-%d') < ?
+    ORDER BY dt DESC
+    LIMIT 5
+)
+SELECT ticker, AVG(raw_score) AS avg_5d, COUNT(*) AS cnt
+FROM v_pit_candidate_scores
+WHERE (index_name = ? OR index_name = ?) AND method = ?
+  AND strftime(as_of_date, '%Y-%m-%d') IN (SELECT dt FROM trailing_dates)
+  AND passed_stage1 = true
+  AND (data_fetch_failed = false OR data_fetch_failed IS NULL)
+  AND raw_score > 0.0
+GROUP BY ticker;
+`
+	rows, err := p.db.QueryContext(ctx, query, cleanIndex, indexName, method, targetDate, cleanIndex, indexName, method)
+	if err != nil {
+		return nil, fmt.Errorf("querying trailing stage1 scores: %w", err)
+	}
+	defer rows.Close()
+
+	res := make(map[string]stockpicker.TrailingScoreStats)
+	for rows.Next() {
+		var ticker string
+		var avg5d float64
+		var cnt int
+		if err := rows.Scan(&ticker, &avg5d, &cnt); err == nil {
+			st := stockpicker.TrailingScoreStats{Avg5D: avg5d, Count: cnt}
+			res[ticker] = st
+			cleanT := strings.TrimPrefix(ticker, "NSE:")
+			res[cleanT] = st
+			res["NSE:"+cleanT] = st
+		}
+	}
+	return res, rows.Err()
+}
+
 // GetQuarantinedTickers returns candidates that have suffered severe momentum collapse (delta_1d <= -4.0pt or delta_3d <= -8.0pt)
-// in the most recent PIT snapshots prior to or on asOfDate.
+// in the most recent PIT snapshots prior to asOfDate.
 func (p *DB) GetQuarantinedTickers(ctx context.Context, indexName, method, asOfDate string) (map[string]string, error) {
 	cleanIndex := strings.NewReplacer(",", "_", " ", "_", "^", "").Replace(indexName)
 	targetDate := asOfDate
@@ -723,7 +803,7 @@ func (p *DB) GetQuarantinedTickers(ctx context.Context, indexName, method, asOfD
 WITH ranked_dates AS (
     SELECT DISTINCT strftime(as_of_date, '%%Y-%%m-%%d') as dt
     FROM v_pit_candidate_scores
-    WHERE (index_name = ? OR index_name = ?) AND method = ? AND strftime(as_of_date, '%%Y-%%m-%%d') <= ?
+    WHERE (index_name = ? OR index_name = ?) AND method = ? AND strftime(as_of_date, '%%Y-%%m-%%d') < ?
     ORDER BY dt DESC
     LIMIT 4
 ),
@@ -770,6 +850,141 @@ WHERE dt = (SELECT MAX(dt) FROM ranked_dates)
 		}
 	}
 	return quarantined, nil
+}
+
+// BuildPreMultiplierHistory constructs on-the-fly pre-multiplier history for active candidates across tradingCalendarDesc.
+// Reconstructs pre-multiplier scores by:
+// 1. Preserving un-multiplied legacy scores for t <= "2026-11-11"
+// 2. Removing base duration multipliers (0.50x, 0.75x) and DSO penalties (0.90x) for t >= "2026-11-12"
+func (p *DB) BuildPreMultiplierHistory(
+	ctx context.Context,
+	asOfDate string,
+	tickers []string,
+	tradingCalendarDesc []string,
+) (map[string]map[string]float64, error) {
+	if len(tickers) == 0 {
+		return make(map[string]map[string]float64), nil
+	}
+	dates := tradingCalendarDesc
+	if len(dates) == 0 {
+		targetDate := asOfDate
+		if targetDate == "" {
+			targetDate = "9999-12-31"
+		}
+		dRows, dErr := p.db.QueryContext(ctx, `
+			SELECT DISTINCT strftime(as_of_date, '%Y-%m-%d') AS dt
+			FROM pit_runs
+			WHERE method = 'earlymb' AND strftime(as_of_date, '%Y-%m-%d') <= ?
+			ORDER BY dt DESC
+			LIMIT 5
+		`, targetDate)
+		if dErr == nil {
+			defer dRows.Close()
+			for dRows.Next() {
+				var dt string
+				if err := dRows.Scan(&dt); err == nil {
+					dates = append(dates, dt)
+				}
+			}
+		}
+	}
+	if len(dates) == 0 {
+		return make(map[string]map[string]float64), nil
+	}
+
+	datePlaceholders := make([]string, len(dates))
+	args := make([]interface{}, 0, len(dates)+len(tickers))
+	for i, d := range dates {
+		datePlaceholders[i] = "?"
+		args = append(args, d)
+	}
+
+	tickerPlaceholders := make([]string, len(tickers))
+	for i, t := range tickers {
+		tickerPlaceholders[i] = "?"
+		args = append(args, t)
+	}
+
+	query := fmt.Sprintf(`
+		SELECT 
+			strftime(c.as_of_date, '%%Y-%%m-%%d') AS dt,
+			c.ticker,
+			c.raw_score,
+			COALESCE(c.vcp_ratio, 0.0),
+			COALESCE(c.delivery_delta, 0.0),
+			COALESCE(s.shadow_base_mult, 1.0) AS base_mult
+		FROM pit_candidate_scores c
+		LEFT JOIN stage1_shadow_results s
+		  ON c.as_of_date = s.as_of_date 
+		 AND c.ticker = s.ticker 
+		 AND c.index_name = s.index_name 
+		 AND c.method = s.method
+		WHERE c.method = 'earlymb'
+		  AND strftime(c.as_of_date, '%%Y-%%m-%%d') IN (%s)
+		  AND c.ticker IN (%s)
+		ORDER BY c.ticker, dt DESC
+	`, strings.Join(datePlaceholders, ","), strings.Join(tickerPlaceholders, ","))
+
+	rows, err := p.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("BuildPreMultiplierHistory query: %w", err)
+	}
+	defer rows.Close()
+
+	res := make(map[string]map[string]float64, len(tickers))
+	candidateDivisors := []float64{1.0, 0.75, 0.50, 0.90, 0.675, 0.45}
+
+	for rows.Next() {
+		var dt, ticker string
+		var rawScore, vcpRatio, delivDelta, baseMult float64
+		if err := rows.Scan(&dt, &ticker, &rawScore, &vcpRatio, &delivDelta, &baseMult); err != nil {
+			continue
+		}
+		if rawScore <= 0 {
+			continue
+		}
+
+		var preMult float64
+		if dt <= "2026-11-11" {
+			// Pre-11-12 scale break: single-decimal un-multiplied base score
+			preMult = rawScore
+		} else {
+			// Post-11-12: remove multipliers
+			if math.Abs(rawScore-math.Round(rawScore*10.0)/10.0) < 1e-4 {
+				preMult = rawScore
+			} else {
+				// Test candidate divisors to restore original single-decimal precision
+				divs := candidateDivisors
+				if baseMult > 0 && baseMult < 1.0 {
+					divs = append([]float64{baseMult, baseMult * 0.90}, candidateDivisors...)
+				}
+				found := false
+				for _, div := range divs {
+					cand := rawScore / div
+					rounded := math.Round(cand*10.0) / 10.0
+					if math.Abs(cand-rounded) < 1e-3 {
+						preMult = rounded
+						found = true
+						break
+					}
+				}
+				if !found {
+					if baseMult > 0 {
+						preMult = math.Round((rawScore/baseMult)*10.0) / 10.0
+					} else {
+						preMult = rawScore
+					}
+				}
+			}
+		}
+
+		if _, ok := res[ticker]; !ok {
+			res[ticker] = make(map[string]float64)
+		}
+		res[ticker][dt] = preMult
+	}
+
+	return res, rows.Err()
 }
 
 // RecomputeHistoricalScores recomputes raw_score across historical candidate scores
@@ -1107,6 +1322,7 @@ SELECT
     data_fetch_failed,
     rejection_reason,
     raw_score,
+    COALESCE(NULLIF(smoothed_score, 0.0), raw_score) AS smoothed_score,
     effective_score,
     composite_rs,
     vcp_ratio,
@@ -1139,6 +1355,7 @@ SELECT
     p.data_fetch_failed,
     p.rejection_reason,
     p.raw_score,
+    COALESCE(NULLIF(p.smoothed_score, 0.0), p.raw_score) AS smoothed_score,
     p.effective_score,
     p.composite_rs,
     p.vcp_ratio,
@@ -1180,6 +1397,7 @@ SELECT
     p.data_fetch_failed,
     p.rejection_reason,
     p.raw_score,
+    COALESCE(NULLIF(p.smoothed_score, 0.0), p.raw_score) AS smoothed_score,
     p.effective_score,
     p.composite_rs,
     p.vcp_ratio,

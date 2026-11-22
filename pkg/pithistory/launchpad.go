@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"strings"
+
+	"github.com/raghavkgarg/mycase/pkg/stockpicker"
 )
 
 // Launchpad 9-tier state taxonomy constants
@@ -20,58 +22,39 @@ const (
 	StateBaseAccum             = "BASE-ACCUM"
 	StateUnformed              = "UNFORMED"
 	StateQuarantine            = "QUARANTINE"
+
+	// MaxPreIgnitionVolRatio requires 5-day average volume prior to ignition (t-1)
+	// to be contracted relative to its 50-day baseline (<= 0.85) to filter churn.
+	MaxPreIgnitionVolRatio = 0.85
 )
 
 // LaunchpadMetrics encapsulates all kinematic and structural attributes
 // required to evaluate a candidate's launchpad state and quarantine status.
 type LaunchpadMetrics struct {
-	Ticker           string
-	Sector           string
-	RawScore         float64
-	EffectiveScore   float64
-	RegimeMultiplier float64
-	VCPRatio         float64
-	DeliveryDelta    float64
-	CompositeRS      float64
-	ScoreCV          float64
-	Delta1D          *float64
-	Delta3D          *float64
-	ST0              float64
-	ST1              *float64
-	ST2              *float64
-	ST3              *float64
-	IsDecliner       bool
-	S1Passed         bool
+	Ticker              string
+	Sector              string
+	RawScore            float64
+	EffectiveScore      float64
+	RegimeMultiplier    float64
+	VCPRatio            float64
+	DeliveryDelta       float64
+	CompositeRS         float64
+	ScoreCV             float64
+	Delta1D             *float64
+	Delta3D             *float64
+	ST0                 float64
+	ST1                 *float64
+	ST2                 *float64
+	ST3                 *float64
+	PreIgnitionVolRatio *float64
+	IsDecliner          bool
+	S1Passed            bool
 }
 
 // IsCandidateQuarantined evaluates whether a candidate should be placed in QUARANTINE.
-// Canonical rules (v4.1.2):
-// 1. 1D score drop <= -4.0pt unless Tight-Coil Guard holds (VCP <= 0.75, Deliv > 0, 1D drop > -10.0pt).
-// 2. 3D score bleed <= -8.0pt unless Rebound Guard holds (1D >= +3.0pt, VCP <= 0.75, Deliv > 0).
-// 3. Heavy institutional distribution outflow <= -8.0% (deliveryDelta <= -0.08).
+// Delegates directly to canonical domain logic in pkg/stockpicker.EvaluateQuarantineDeltas.
 func IsCandidateQuarantined(delta1D, delta3D *float64, vcpRatio, deliveryDelta float64) bool {
-	// 3. Heavy delivery outflow
-	if deliveryDelta <= -0.08 {
-		return true
-	}
-
-	// 1. 1D score collapse
-	if delta1D != nil && *delta1D <= -4.0 {
-		isTightCoil := vcpRatio <= 0.75 && deliveryDelta > 0 && *delta1D > -10.0
-		if !isTightCoil {
-			return true
-		}
-	}
-
-	// 2. 3D score bleed
-	if delta3D != nil && *delta3D <= -8.0 {
-		isRebound := delta1D != nil && *delta1D >= 3.0 && vcpRatio <= 0.75 && deliveryDelta > 0
-		if !isRebound {
-			return true
-		}
-	}
-
-	return false
+	return stockpicker.EvaluateQuarantineDeltas(delta1D, delta3D, vcpRatio, deliveryDelta)
 }
 
 // SQLTrajectoryDatesCTE returns the canonical SQL CTE for resolving the 4-session trajectory dates:
@@ -116,39 +99,75 @@ func IsDefensiveSector(sector string) bool {
 	return strings.Contains(s, "health") || strings.Contains(s, "pharma") || strings.Contains(s, "defensive")
 }
 
+// SQLPreIgnitionVolDryUpCTE returns the canonical DuckDB CTE computing the prior-session
+// 5D/50D volume contraction ratio (vol_ratio_t1) for each (ticker, date) in prices.
+func SQLPreIgnitionVolDryUpCTE() string {
+	return `pre_ignition_vol AS (
+    SELECT
+        ticker,
+        date AS as_of_date,
+        CASE
+            WHEN COUNT(volume) OVER (PARTITION BY ticker ORDER BY date ROWS BETWEEN 50 PRECEDING AND 1 PRECEDING) >= 20
+            THEN AVG(volume) OVER (PARTITION BY ticker ORDER BY date ROWS BETWEEN 5 PRECEDING AND 1 PRECEDING)
+                 / NULLIF(AVG(volume) OVER (PARTITION BY ticker ORDER BY date ROWS BETWEEN 50 PRECEDING AND 1 PRECEDING), 0)
+            ELSE NULL
+        END AS vol_ratio_t1
+    FROM prices
+    WHERE volume IS NOT NULL AND volume > 0
+)`
+}
+
+// SQLArmedPredicate returns the canonical two-lane LAUNCHPAD-ARMED SQL condition
+// parameterized by column expressions, optional sector guard, optional pre-ignition
+// volume contraction column, and ghost-velocity expression.
+func SQLArmedPredicate(vcpCol, delivCol, compRSCol, sectorCol, volRatioCol, velocityExpr string) string {
+	var twoLane string
+	if sectorCol != "" {
+		twoLane = fmt.Sprintf(`(
+                -- Lane 1: Standard Coils (Strict VCP <= 0.60 & RS >= 20%%)
+                (%[1]s <= 0.60 AND (
+                    ((LOWER(COALESCE(%[4]s, '')) LIKE '%%health%%' OR LOWER(COALESCE(%[4]s, '')) LIKE '%%pharma%%' OR LOWER(COALESCE(%[4]s, '')) LIKE '%%defensive%%')
+                     AND %[2]s >= 0.08 AND %[3]s >= 0.20)
+                    OR
+                    (NOT (LOWER(COALESCE(%[4]s, '')) LIKE '%%health%%' OR LOWER(COALESCE(%[4]s, '')) LIKE '%%pharma%%' OR LOWER(COALESCE(%[4]s, '')) LIKE '%%defensive%%')
+                     AND %[2]s >= 0.06 AND %[3]s >= 0.20)
+                ))
+                OR
+                -- Lane 2: Heavy Institutional Delivery Compensatory (Deliv >= 10%%, VCP <= 0.65, RS >= 12%%)
+                (%[2]s >= 0.10 AND %[1]s <= 0.65 AND %[3]s >= 0.12)
+            )`, vcpCol, delivCol, compRSCol, sectorCol)
+	} else {
+		twoLane = fmt.Sprintf(`(
+                (%[1]s <= 0.60 AND %[2]s >= 0.06 AND %[3]s >= 0.20)
+                OR
+                (%[2]s >= 0.10 AND %[1]s <= 0.65 AND %[3]s >= 0.12)
+            )`, vcpCol, delivCol, compRSCol)
+	}
+
+	volGuard := ""
+	if volRatioCol != "" {
+		volGuard = fmt.Sprintf(` AND (%[1]s IS NULL OR %[1]s <= %.2f)`, volRatioCol, MaxPreIgnitionVolRatio)
+	}
+
+	return fmt.Sprintf(`(%s AND (%s)%s)`, twoLane, velocityExpr, volGuard)
+}
+
 // SQLLaunchpadClassificationCase returns the canonical SQL CASE WHEN block that classifies a row into its launchpad_state.
 func SQLLaunchpadClassificationCase(d1Col, d3Col, vcpCol, delivCol, compRSCol, scoreCVCol, st0Col, st1Col, st2Col string) string {
-	return SQLLaunchpadClassificationCaseWithSector(d1Col, d3Col, vcpCol, delivCol, compRSCol, scoreCVCol, st0Col, st1Col, st2Col, "")
+	return SQLLaunchpadClassificationCaseFull(d1Col, d3Col, vcpCol, delivCol, compRSCol, scoreCVCol, st0Col, st1Col, st2Col, "", "")
 }
 
 // SQLLaunchpadClassificationCaseWithSector returns the canonical SQL CASE WHEN block with sector-specific guards (e.g. defensive Healthcare confirmation).
 func SQLLaunchpadClassificationCaseWithSector(d1Col, d3Col, vcpCol, delivCol, compRSCol, scoreCVCol, st0Col, st1Col, st2Col, sectorCol string) string {
-	qPred := SQLQuarantinePredicate(d1Col, d3Col, vcpCol, delivCol)
+	return SQLLaunchpadClassificationCaseFull(d1Col, d3Col, vcpCol, delivCol, compRSCol, scoreCVCol, st0Col, st1Col, st2Col, sectorCol, "")
+}
 
-	var armedCondition string
-	if sectorCol != "" {
-		armedCondition = fmt.Sprintf(`((
-            -- Lane 1: Standard Coils (Strict VCP <= 0.60 & RS >= 20%%)
-            (%[1]s <= 0.60 AND (
-                ((LOWER(%[8]s) LIKE '%%health%%' OR LOWER(%[8]s) LIKE '%%pharma%%' OR LOWER(%[8]s) LIKE '%%defensive%%')
-                 AND %[2]s >= 0.08 AND %[7]s >= 0.20)
-                OR
-                (NOT (LOWER(%[8]s) LIKE '%%health%%' OR LOWER(%[8]s) LIKE '%%pharma%%' OR LOWER(%[8]s) LIKE '%%defensive%%')
-                 AND %[2]s >= 0.06 AND %[7]s >= 0.20)
-            ))
-            OR
-            -- Lane 2: Heavy Institutional Delivery Compensatory (Deliv >= 10%%, VCP <= 0.65, RS >= 12%%)
-            (%[2]s >= 0.10 AND %[1]s <= 0.65 AND %[7]s >= 0.12)
-        ) AND ((%[3]s IS NOT NULL AND %[3]s >= 3.0) OR (%[4]s > %[5]s + 0.5 AND %[5]s > %[6]s + 0.5 AND %[5]s > 0 AND %[6]s > 0)))`,
-			vcpCol, delivCol, d1Col, st0Col, st1Col, st2Col, compRSCol, sectorCol)
-	} else {
-		armedCondition = fmt.Sprintf(`((
-            (%[1]s <= 0.60 AND %[2]s >= 0.06 AND %[7]s >= 0.20)
-            OR
-            (%[2]s >= 0.10 AND %[1]s <= 0.65 AND %[7]s >= 0.12)
-        ) AND ((%[3]s IS NOT NULL AND %[3]s >= 3.0) OR (%[4]s > %[5]s + 0.5 AND %[5]s > %[6]s + 0.5 AND %[5]s > 0 AND %[6]s > 0)))`,
-			vcpCol, delivCol, d1Col, st0Col, st1Col, st2Col, compRSCol)
-	}
+// SQLLaunchpadClassificationCaseFull returns the canonical SQL CASE WHEN block with sector and pre-ignition volume dry-up guards.
+func SQLLaunchpadClassificationCaseFull(d1Col, d3Col, vcpCol, delivCol, compRSCol, scoreCVCol, st0Col, st1Col, st2Col, sectorCol, volRatioCol string) string {
+	qPred := SQLQuarantinePredicate(d1Col, d3Col, vcpCol, delivCol)
+	velocityExpr := fmt.Sprintf(`(%[1]s IS NOT NULL AND %[1]s >= 3.0) OR (%[2]s > %[3]s + 0.5 AND %[3]s > %[4]s + 0.5 AND %[3]s > 0 AND %[4]s > 0)`,
+		d1Col, st0Col, st1Col, st2Col)
+	armedCondition := SQLArmedPredicate(vcpCol, delivCol, compRSCol, sectorCol, volRatioCol, velocityExpr)
 
 	return fmt.Sprintf(`CASE 
             WHEN %[1]s
@@ -202,8 +221,9 @@ func ClassifyLaunchpad(m LaunchpadMetrics) string {
 
 	lane1Pass := m.VCPRatio <= 0.60 && m.DeliveryDelta >= delivMin && m.CompositeRS >= 0.20
 	lane2Pass := m.DeliveryDelta >= 0.10 && m.VCPRatio <= 0.65 && m.CompositeRS >= 0.12
+	volDryUpPass := m.PreIgnitionVolRatio == nil || *m.PreIgnitionVolRatio <= MaxPreIgnitionVolRatio
 
-	if (lane1Pass || lane2Pass) && (has1DVelocity || hasRisingScore) {
+	if (lane1Pass || lane2Pass) && (has1DVelocity || hasRisingScore) && volDryUpPass {
 		if m.RegimeMultiplier > 0 && m.RegimeMultiplier < 0.50 {
 			return StateLaunchpadArmedGuarded
 		}

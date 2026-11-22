@@ -31,7 +31,8 @@ SELECT
   COALESCE(r.degraded, false)                                                  AS degraded,
   COALESCE(r.degraded_inferred, false)                                         AS degraded_inferred,
   COALESCE(r.bench_last_bar::VARCHAR, '')                                      AS bench_last_bar,
-  r.selected_count
+  r.selected_count,
+  r.regime_multiplier
 FROM pit_runs r
 JOIN pit_candidate_scores s
   ON r.as_of_date = s.as_of_date AND r.index_name = s.index_name AND r.method = s.method
@@ -48,7 +49,7 @@ ORDER BY r.as_of_date ASC;
 	for reconRows.Next() {
 		var asOf, pol, benchBar string
 		var rRawPtr *float64
-		var rEff, hurdlePts, eqWt, cash float64
+		var rEff, hurdlePts, eqWt, cash, origRegime float64
 		var stage1, hurdlePass, allocDrops, hystKept, selected, belowBar, pitSelected int
 		var degraded, degradedInferred bool
 
@@ -56,6 +57,7 @@ ORDER BY r.as_of_date ASC;
 			&asOf, &pol, &rRawPtr, &rEff, &hurdlePts,
 			&stage1, &hurdlePass, &allocDrops, &hystKept, &selected, &belowBar,
 			&eqWt, &cash, &degraded, &degradedInferred, &benchBar, &pitSelected,
+			&origRegime,
 		); err != nil {
 			continue
 		}
@@ -85,12 +87,8 @@ ORDER BY r.as_of_date ASC;
 		}
 
 		dataStr := "🟢 Synced"
-		if asOf == "2026-09-02" {
-			dataStr = "🟡 RECOMPUTED (orig 0.5584)"
-		} else if asOf == "2026-09-08" {
-			dataStr = "🟡 RECOMPUTED (orig 0.4129)"
-		} else if asOf == "2026-09-09" {
-			dataStr = "🟡 RECOMPUTED (orig 0.3540)"
+		if math.Abs(rEff-origRegime) > 1e-4 && origRegime > 0 {
+			dataStr = fmt.Sprintf("🟡 RECOMPUTED (orig %.4f)", origRegime)
 		} else if degraded {
 			if benchBar != "" {
 				dataStr = fmt.Sprintf("🔴 DEGRADED (bench %s)", benchBar)
@@ -125,15 +123,15 @@ ORDER BY r.as_of_date ASC;
 	if len(runs) > 0 {
 		latestRun := runs[0]
 		reEntryQuery := `
-SELECT ticker, raw_score 
+SELECT ticker, raw_score, COALESCE(smoothed_score, raw_score), COALESCE(effective_score, 0.0)
 FROM v_pit_candidate_scores 
 WHERE as_of_date = ? AND index_name = ? AND method = ? AND passed_stage1 = true 
 ORDER BY raw_score DESC 
 LIMIT 1;
 `
 		var topTicker string
-		var topRawScore float64
-		if err := p.db.QueryRowContext(ctx, reEntryQuery, latestRun.AsOfDate, indexName, method).Scan(&topTicker, &topRawScore); err == nil && topRawScore > 0 {
+		var topRawScore, topSmoothedScore, topEffScore float64
+		if err := p.db.QueryRowContext(ctx, reEntryQuery, latestRun.AsOfDate, indexName, method).Scan(&topTicker, &topRawScore, &topSmoothedScore, &topEffScore); err == nil && topRawScore > 0 {
 			latestREff := latestRun.RegimeMultiplier
 			latestRRaw := latestRun.RRaw
 			if latestRRaw < 0 {
@@ -189,6 +187,8 @@ LIMIT 1;
 				CurrentHurdle:        currentHurdle,
 				TopCandidate:         topTicker,
 				TopRawScore:          topRawScore,
+				TopSmoothedScore:     topSmoothedScore,
+				TopEffScore:          topEffScore,
 				HurdleGap:            hurdleGap,
 				RequiredR:            rReq,
 				ExpansionNeeded:      deltaR,
@@ -225,14 +225,61 @@ func RenderRegimeSentryReport(w io.Writer, report *RegimeSentryReport, latestRun
 		}
 		fmt.Fprintln(w)
 		fmt.Fprintln(w, "  --- RE-ENTRY MONITOR (Macro Regime Gate Clearance Horizon) ---")
-		fmt.Fprintf(w, "  • Current Regime Multiplier (R_eff) : %.4f (Hurdle = %.1f pts)\n", re.CurrentREff, re.CurrentHurdle)
+		fmt.Fprintf(w, "  • Current Regime Multiplier (R_eff) : %.4f (Hurdle = %.2f pts)\n", re.CurrentREff, re.CurrentHurdle)
 		fmt.Fprintf(w, "  • Top Stage-1 Candidate             : %s (Raw Score: %.1f pts)\n", re.TopCandidate, re.TopRawScore)
-		fmt.Fprintf(w, "  • Current Hurdle Gap                : %.1f pts (Hurdle %.1f - Top Score %.1f)\n", re.HurdleGap, re.CurrentHurdle, re.TopRawScore)
+		if re.TopSmoothedScore > 0 && re.TopEffScore > 0 {
+			antiWhipsaw := "ACTIVE (Smoothing Lag)"
+			if re.TopEffScore >= 30.0 {
+				antiWhipsaw = "CONFIRMED (Ready)"
+			}
+			fmt.Fprintf(w, "  • Smoothed Effective Score          : %.1f pts (30/70 Blend) | Gate: 30.0 pts | Anti-Whipsaw: %s\n", re.TopEffScore, antiWhipsaw)
+		}
+		fmt.Fprintf(w, "  • Current Hurdle Gap                : %+.2f pts (Hurdle %.2f - Top Score %.1f)\n", re.HurdleGap, re.CurrentHurdle, re.TopRawScore)
 		fmt.Fprintf(w, "  • Multiplier Required for Re-Entry  : R_req = 30.0 / %.1f = %.4f\n", re.TopRawScore, re.RequiredR)
 		fmt.Fprintf(w, "  • Expansion Needed (ΔR from Raw R)  : %+.4f (from Raw R %.4f -> Req R %.4f)\n", re.ExpansionNeeded, latestRRaw, re.RequiredR)
 		fmt.Fprintf(w, "  • 3-Session Raw Velocity (dR_raw/dt): %+.4f / session (%s)\n", re.RawVelocity, re.VelocityStatus)
 		fmt.Fprintf(w, "  • Projected Re-Entry Horizon        : %s at current velocity\n", re.SessionsToHurdle)
 	}
+}
+
+// RenderRegimeSectionC5 renders Part C5 with rolling window truncation.
+func RenderRegimeSectionC5(w io.Writer, report *RegimeSentryReport, fullHistory bool) {
+	if report == nil {
+		return
+	}
+	if fullHistory || len(report.Runs) <= 15 {
+		fmt.Fprintln(w, "\n--- C5. CONTINUOUS MARKET REGIME SENTRY & DYNAMIC CAPITAL PRESERVATION ---")
+	} else {
+		fmt.Fprintln(w, "\n--- C5. CONTINUOUS MARKET REGIME SENTRY (Baseline Anchors + Rolling 15-Session Window) ---")
+	}
+	fmt.Fprintf(w, "%-10s | %-3s | %-6s | %-6s | %-7s | %-7s | %-9s | %-11s | %-9s | %-8s | %-9s | %-5s | %-6s | %s\n",
+		"As-Of", "Pol", "R raw", "R eff", "Hurdle", "Stage-1", "Hrdl Pass", "Alloc Drops", "Hyst Kept", "Selected", "Below-Bar", "Eq Wt", "Cash", "Data")
+	fmt.Fprintln(w, "-----------------------------------------------------------------------------------------------------------------------------------------------")
+
+	if fullHistory || len(report.Runs) <= 17 {
+		for _, r := range report.Runs {
+			fmt.Fprintf(w, "%-10s | %-3s | %-6s | %6.4f | %5.1fpt | %7d | %-9s | %11d | %9d | %8d | %9d | %4.1f%% | %5.1f%% | %s\n",
+				r.AsOfDate, r.Policy, r.RRawStr, r.REff, r.Hurdle, r.Stage1Count, r.HrdlPassStr, r.AllocDrops, r.HystKept, r.SelectedCount, r.BelowBarCount, r.EqWeight*100.0, r.CashWeight*100.0, r.DataStatus)
+		}
+	} else {
+		// Anchors: first 2 runs
+		for i := 0; i < 2; i++ {
+			r := report.Runs[i]
+			status := r.DataStatus + " [Anchor]"
+			fmt.Fprintf(w, "%-10s | %-3s | %-6s | %6.4f | %5.1fpt | %7d | %-9s | %11d | %9d | %8d | %9d | %4.1f%% | %5.1f%% | %s\n",
+				r.AsOfDate, r.Policy, r.RRawStr, r.REff, r.Hurdle, r.Stage1Count, r.HrdlPassStr, r.AllocDrops, r.HystKept, r.SelectedCount, r.BelowBarCount, r.EqWeight*100.0, r.CashWeight*100.0, status)
+		}
+		omitted := len(report.Runs) - 2 - 15
+		fmt.Fprintf(w, "... (%d intermediate 100%%-cash contraction sessions omitted in daily view; pass --full-history for all %d runs) ...\n", omitted, len(report.Runs))
+		// Trailing 16 runs
+		for i := len(report.Runs) - 16; i < len(report.Runs); i++ {
+			r := report.Runs[i]
+			fmt.Fprintf(w, "%-10s | %-3s | %-6s | %6.4f | %5.1fpt | %7d | %-9s | %11d | %9d | %8d | %9d | %4.1f%% | %5.1f%% | %s\n",
+				r.AsOfDate, r.Policy, r.RRawStr, r.REff, r.Hurdle, r.Stage1Count, r.HrdlPassStr, r.AllocDrops, r.HystKept, r.SelectedCount, r.BelowBarCount, r.EqWeight*100.0, r.CashWeight*100.0, r.DataStatus)
+		}
+	}
+
+	fmt.Fprintf(w, "Reconciliation Audit: Verified %d Binary Policy runs | Reconciled %d Legacy Ladder runs.\n", report.BinaryRuns, report.LadderRuns)
 }
 
 // PrintRegimeSection executes AnalyzeRegimeSentry and renders to w.

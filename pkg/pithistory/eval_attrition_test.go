@@ -99,3 +99,52 @@ VALUES
 		t.Errorf("expected breakdown categories, got 0")
 	}
 }
+
+func TestAnalyzeAttrition_REITExemption(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "test_attrition_reit.db")
+
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("failed to open test db: %v", err)
+	}
+	defer db.Close()
+
+	// Seed candidates: SURV1 passes, NSE:BAGMANE has data_fetch_failed=true, NSE:BIRET and NSE:EMBASSY failed Stage 1
+	_, err = db.db.ExecContext(ctx, `
+INSERT INTO pit_candidate_scores 
+    (as_of_date, index_name, method, ticker, sector, passed_stage1, raw_score, effective_score, 
+     composite_rs, vcp_ratio, rvol_z_score, decayed_pp, delivery_delta, selected, final_weight, rejection_reason, data_fetch_failed)
+VALUES 
+    ('2026-08-26', 'niftytotalmarket', 'earlymb', 'SURV1', 'Tech', true, 50.0, 50.0, 0.30, 0.40, 1.5, 1.0, 0.10, true, 0.20, '', false),
+    ('2026-08-26', 'niftytotalmarket', 'earlymb', 'NSE:BAGMANE', 'Real Estate', false, 0.0, 0.0, 0.00, 0.00, 0.0, 0.0, 0.00, false, 0.0, 'DATA_FETCH_FAILED: historical price bars unavailable', true),
+    ('2026-08-26', 'niftytotalmarket', 'earlymb', 'NSE:BIRET', 'Real Estate', false, 0.0, 0.0, 0.00, 0.00, 0.0, 0.0, 0.00, false, 0.0, 'Failed Stage-1 safety criteria', false),
+    ('2026-08-26', 'niftytotalmarket', 'earlymb', 'NSE:EMBASSY', 'Real Estate', false, 0.0, 0.0, 0.00, 0.00, 0.0, 0.0, 0.00, false, 0.0, 'Failed Stage-1 safety criteria', false);
+`)
+	if err != nil {
+		t.Fatalf("seeding candidates: %v", err)
+	}
+
+	report, err := db.AnalyzeAttrition(ctx, "2026-08-26", "niftytotalmarket", "earlymb", 4, 1)
+	if err != nil {
+		t.Fatalf("AnalyzeAttrition failed: %v", err)
+	}
+
+	if report.MissingDataCount != 0 {
+		t.Errorf("expected 0 missing data count (all 3 REITs exempt), got %d", report.MissingDataCount)
+	}
+
+	foundREITCat := false
+	for _, item := range report.Breakdown {
+		if item.Category == "Structural Exemption (REIT / InvIT)" {
+			foundREITCat = true
+			if item.Count != 3 {
+				t.Errorf("expected 3 in Structural Exemption (REIT / InvIT), got %d", item.Count)
+			}
+		}
+	}
+	if !foundREITCat {
+		t.Errorf("expected 'Structural Exemption (REIT / InvIT)' category in breakdown")
+	}
+}

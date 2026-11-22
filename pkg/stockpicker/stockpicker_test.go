@@ -707,8 +707,9 @@ func TestApplyHysteresisSelectionSmart_CooldownBackfill(t *testing.T) {
 	// N4 (rank 4) should backfill the 3rd slot to satisfy topN = 3.
 	sorted := []string{"N1", "N2_CD", "N3", "N4", "N5"}
 	existing := map[string]float64{}
+	refTime := time.Date(2026, 11, 20, 17, 30, 0, 0, time.UTC)
 	recentExits := map[string]time.Time{
-		"N2_CD": time.Now().Add(-10 * 24 * time.Hour), // 10 days ago <= 30 day window
+		"N2_CD": refTime.Add(-10 * 24 * time.Hour), // 10 days ago <= 30 day window
 	}
 	cooldownDays := 30
 	bypassRank := 1
@@ -718,7 +719,7 @@ func TestApplyHysteresisSelectionSmart_CooldownBackfill(t *testing.T) {
 		tracker.RecordRawScore(sym, float64(100-idx*10), idx+1)
 	}
 
-	selected := ApplyHysteresisSelectionSmart(sorted, existing, 3, 5, tracker, recentExits, cooldownDays, bypassRank, SmartHysteresisConfig{})
+	selected := ApplyHysteresisSelectionSmart(sorted, existing, 3, 5, tracker, recentExits, cooldownDays, bypassRank, SmartHysteresisConfig{AsOf: refTime})
 
 	if len(selected) != 3 {
 		t.Fatalf("expected 3 selected to fulfill topN, got %d: %v", len(selected), selected)
@@ -1702,15 +1703,16 @@ func TestApplyHysteresisSelectionSmart_CooldownWhenPoolUnderTopN(t *testing.T) {
 	existing := map[string]float64{
 		"STOCK1": 0.50,
 	}
+	refTime := time.Date(2026, 11, 20, 17, 30, 0, 0, time.UTC)
 	recentExits := map[string]time.Time{
-		"CD_NEW": time.Now().Add(-15 * 24 * time.Hour), // 15 days ago <= 30d
+		"CD_NEW": refTime.Add(-15 * 24 * time.Hour), // 15 days ago <= 30d
 	}
 	tracker := selectiontracker.New()
 	for idx, s := range sorted {
 		tracker.RecordRawScore(s, float64(80-idx*10), idx+1)
 	}
 
-	selected := ApplyHysteresisSelectionSmart(sorted, existing, 5, 7, tracker, recentExits, 30, 1, SmartHysteresisConfig{})
+	selected := ApplyHysteresisSelectionSmart(sorted, existing, 5, 7, tracker, recentExits, 30, 1, SmartHysteresisConfig{AsOf: refTime})
 
 	// Expected: STOCK1 and STOCK2 selected; CD_NEW blocked by cooldown
 	expected := []string{"STOCK1", "STOCK2"}
@@ -1745,6 +1747,7 @@ func TestSelectTopNEarlyMultibagger_QuarantineSuppression(t *testing.T) {
 	}
 
 	smartHysteresis := SmartHysteresisConfig{
+		RawScores: scores,
 		QuarantinedTickers: map[string]string{
 			"STOCK_FADE": "FADE-SHARP score collapse (1D: -9.1pt)",
 		},
@@ -1762,5 +1765,279 @@ func TestSelectTopNEarlyMultibagger_QuarantineSuppression(t *testing.T) {
 		t.Errorf("expected STOCK_FADE to be dropped under CooldownDrops")
 	} else if !strings.Contains(reason, "Quarantined: FADE-SHARP score collapse") {
 		t.Errorf("unexpected cooldown drop reason: %s", reason)
+	}
+}
+
+func TestSelectTopNEarlyMultibagger_UnformedSuppression(t *testing.T) {
+	activeKeys := []string{"STOCK_TIGHT", "STOCK_UNFORMED", "STOCK_MOM_LOOSE"}
+	scores := map[string]float64{
+		"STOCK_TIGHT":     70.0,
+		"STOCK_UNFORMED":  75.0, // higher score, but unformed base (VCP > 0.85 without momentum)
+		"STOCK_MOM_LOOSE": 65.0,
+	}
+	fundamentals := map[string]yfinance.Fundamentals{
+		"STOCK_TIGHT":     {Sector: "Technology"},
+		"STOCK_UNFORMED":  {Sector: "Healthcare"},
+		"STOCK_MOM_LOOSE": {Sector: "Industrials"},
+	}
+	tracker := selectiontracker.New()
+	hardFilters := &config.HardFilters{
+		RegimeMinConfidenceFloor:   1.0, // force R_regime = 1.0
+		MinEffectiveScoreThreshold: 20.0,
+	}
+
+	// Build synthetic history:
+	// STOCK_TIGHT: 60 bars of tight closes (normTR low -> VCP <= 0.85)
+	// STOCK_UNFORMED: 60 bars with wide open-close swings (normTR high -> VCP > 0.85), flat return (Comp RS ~ 0%)
+	// STOCK_MOM_LOOSE: 60 bars with wide swings (VCP > 0.85), but strong upward trend (Comp RS >= 30%)
+	fullHist := make(map[string]*yfinance.HistoricalData)
+
+	tightCloses := make([]float64, 65)
+	tightOpens := make([]float64, 65)
+	unformedCloses := make([]float64, 65)
+	unformedOpens := make([]float64, 65)
+	momCloses := make([]float64, 65)
+	momOpens := make([]float64, 65)
+	ts := make([]int64, 65)
+
+	baseTime := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC).Unix()
+	for i := 0; i < 65; i++ {
+		ts[i] = baseTime + int64(i*86400)
+		// Tight: 100 +- 0.5
+		tightCloses[i] = 100.0 + float64(i%2)*0.5
+		tightOpens[i] = 100.0
+		// Unformed: 100 +- 15 (huge swings -> VCP > 1.0, but zero net trend)
+		if i%2 == 0 {
+			unformedOpens[i] = 90.0
+			unformedCloses[i] = 110.0
+		} else {
+			unformedOpens[i] = 110.0
+			unformedCloses[i] = 90.0
+		}
+		// Mom loose: trending up strongly from 100 to 250 with wide swings
+		momOpens[i] = 100.0 + float64(i)*2.0
+		momCloses[i] = 105.0 + float64(i)*2.0
+	}
+
+	fullHist["STOCK_TIGHT"] = &yfinance.HistoricalData{Closes: tightCloses, Opens: tightOpens, Timestamps: ts}
+	fullHist["STOCK_UNFORMED"] = &yfinance.HistoricalData{Closes: unformedCloses, Opens: unformedOpens, Timestamps: ts}
+	fullHist["STOCK_MOM_LOOSE"] = &yfinance.HistoricalData{Closes: momCloses, Opens: momOpens, Timestamps: ts}
+
+	selected := SelectTopNEarlyMultibaggerWithCooldown(
+		activeKeys, scores, fundamentals, fullHist, hardFilters, 5, nil, 0, tracker, nil, 0, 0,
+	)
+
+	// STOCK_UNFORMED should be barred despite having the highest raw score (75.0)
+	for _, s := range selected {
+		if s == "STOCK_UNFORMED" {
+			t.Errorf("expected STOCK_UNFORMED to be barred from selection, but it was selected")
+		}
+	}
+
+	// Verify drop was recorded in tracker.ScoreThresholdDrops
+	reason, dropped := tracker.ScoreThresholdDrops["STOCK_UNFORMED"]
+	if !dropped {
+		t.Errorf("expected STOCK_UNFORMED to be recorded in ScoreThresholdDrops")
+	} else if !strings.Contains(reason, "Disqualified: UNFORMED setup") {
+		t.Errorf("expected drop reason to mention UNFORMED setup, got: %s", reason)
+	}
+}
+
+func TestApplyEarlyMB5DSmoothing_SteadyBeatsSpikeAndZeroLagEntrant(t *testing.T) {
+	activeKeys := []string{"NSE:SPIKE", "NSE:STEADY", "NSE:NEWCOIL"}
+	spotScores := map[string]float64{
+		"NSE:SPIKE":   60.0, // Sudden pop over weak trailing avg 30 -> smoothed = 0.3*60 + 0.7*30 = 39.0
+		"NSE:STEADY":  52.0, // Steady accumulator with trailing avg 50 -> smoothed = 0.3*52 + 0.7*50 = 50.6
+		"NSE:NEWCOIL": 55.0, // Only 2 prior sessions (<3 min) -> zero lag fallback = 55.0
+	}
+	trailing := map[string]TrailingScoreStats{
+		"NSE:SPIKE":   {Avg5D: 30.0, Count: 5},
+		"NSE:STEADY":  {Avg5D: 50.0, Count: 5},
+		"NSE:NEWCOIL": {Avg5D: 20.0, Count: 2},
+	}
+	funds := map[string]yfinance.Fundamentals{
+		"NSE:SPIKE":   {MarketCap: 1000},
+		"NSE:STEADY":  {MarketCap: 1000},
+		"NSE:NEWCOIL": {MarketCap: 1000},
+	}
+
+	smoothed, avg5D, accel, sigma := ApplyEarlyMB5DSmoothing(activeKeys, spotScores, trailing, funds)
+	if sigma <= 0 {
+		t.Fatalf("expected positive pool sigma, got %.4f", sigma)
+	}
+	if math.Abs(smoothed["NSE:NEWCOIL"]-55.0) > 1e-6 {
+		t.Errorf("expected NEWCOIL fallback to spot 55.0, got %.4f", smoothed["NSE:NEWCOIL"])
+	}
+	if math.Abs(smoothed["NSE:STEADY"]-50.6) > 1e-6 {
+		t.Errorf("expected STEADY smoothed 50.6, got %.4f", smoothed["NSE:STEADY"])
+	}
+	if math.Abs(smoothed["NSE:SPIKE"]-39.0) > 1e-6 {
+		t.Errorf("expected SPIKE damped to 39.0, got %.4f", smoothed["NSE:SPIKE"])
+	}
+	if activeKeys[0] != "NSE:NEWCOIL" || activeKeys[1] != "NSE:STEADY" || activeKeys[2] != "NSE:SPIKE" {
+		t.Errorf("expected rank order [NEWCOIL, STEADY, SPIKE], got %v", activeKeys)
+	}
+	if math.Abs(avg5D["NSE:SPIKE"]-30.0) > 1e-6 || accel["NSE:SPIKE"] <= 0 {
+		t.Errorf("expected SPIKE avg5D=30 and positive accel, got avg=%.2f accel=%.2f", avg5D["NSE:SPIKE"], accel["NSE:SPIKE"])
+	}
+	if accel["NSE:NEWCOIL"] != 0.0 {
+		t.Errorf("expected NEWCOIL accel=0.0 for <3 trailing sessions, got %.4f", accel["NSE:NEWCOIL"])
+	}
+}
+
+func TestSelectTopNEarlyMultibaggerWithCooldown_DualGateWiring(t *testing.T) {
+	// Candidate pool:
+	// 1. SHRIPISTON_NEW: spot raw 36.5, smoothed 38.77.
+	//    Under R=0.79 and hurdle 37.97, fails spot hurdle (gap -1.47pt) -> MUST BE DROPPED (SPOT-DEFICIT)
+	// 2. SHRIPISTON_HOLDING: spot raw 36.5, smoothed 38.77 (identical numbers).
+	//    In existingHoldings with weight 0.20 -> MUST BE KEPT (holdings exempt from spot hurdle)
+	// 3. CLEAN_PASS: spot raw 45.0, smoothed 40.0.
+	//    Clears both gates -> MUST BE KEPT
+	// 4. BOUNDARY_EXACT: spot raw 30.0/0.79 (exact hurdle 37.97468...), smoothed 38.0.
+	//    Clears hurdle within epsilon -> MUST BE KEPT
+	// 5. EFF_DEFICIT: spot raw 45.0 (spot cleared), smoothed 37.0 (eff = 29.23 < 30.0).
+	//    Fails effective gate -> MUST BE DROPPED (EFF-DEFICIT)
+	// 6. MISSING_RAW: in smoothedScores (38.77), omitted from rawScores.
+	//    Fail-closed -> MUST BE DROPPED (MISSING-RAW-SCORE)
+	activeKeys := []string{
+		"NSE:CLEAN_PASS",
+		"NSE:BOUNDARY_EXACT",
+		"NSE:SHRIPISTON_HOLDING",
+		"NSE:SHRIPISTON_NEW",
+		"NSE:EFF_DEFICIT",
+		"NSE:MISSING_RAW",
+	}
+	smoothedScores := map[string]float64{
+		"NSE:CLEAN_PASS":         40.0,
+		"NSE:BOUNDARY_EXACT":     38.0,
+		"NSE:SHRIPISTON_HOLDING": 38.77,
+		"NSE:SHRIPISTON_NEW":     38.77,
+		"NSE:EFF_DEFICIT":        37.0,
+		"NSE:MISSING_RAW":        38.77,
+	}
+	rawScores := map[string]float64{
+		"NSE:CLEAN_PASS":         45.0,
+		"NSE:BOUNDARY_EXACT":     30.0 / 0.79,
+		"NSE:SHRIPISTON_HOLDING": 36.5,
+		"NSE:SHRIPISTON_NEW":     36.5,
+		"NSE:EFF_DEFICIT":        45.0,
+		// MISSING_RAW intentionally omitted to test fail-closed
+	}
+	fundamentals := map[string]yfinance.Fundamentals{
+		"NSE:CLEAN_PASS":         {Sector: "Industrials", MarketCap: 5000},
+		"NSE:BOUNDARY_EXACT":     {Sector: "Industrials", MarketCap: 4500},
+		"NSE:SHRIPISTON_HOLDING": {Sector: "Consumer Cyclical", MarketCap: 4000},
+		"NSE:SHRIPISTON_NEW":     {Sector: "Consumer Cyclical", MarketCap: 4000},
+		"NSE:EFF_DEFICIT":        {Sector: "Healthcare", MarketCap: 3000},
+		"NSE:MISSING_RAW":        {Sector: "Technology", MarketCap: 2000},
+	}
+	existingHoldings := map[string]float64{
+		"NSE:SHRIPISTON_HOLDING": 0.20,
+	}
+
+	tracker := selectiontracker.New()
+	hardFilters := &config.HardFilters{
+		MinEffectiveScoreThreshold: 30.0,
+		MaxStocksPerSector:         5,
+	}
+
+	smartHysteresis := SmartHysteresisConfig{
+		RawScores:             rawScores,
+		RegimeMultiplier:      0.79, // Explicit R_eff override for deterministic testing
+		AllowMissingRawScores: false, // Strict production fail-closed mode
+	}
+
+	selected := SelectTopNEarlyMultibaggerWithCooldown(
+		activeKeys, smoothedScores, fundamentals, nil, hardFilters, 10, existingHoldings, 0, tracker, nil, 0, 0, smartHysteresis,
+	)
+
+	selectedSet := make(map[string]bool)
+	for _, s := range selected {
+		selectedSet[s] = true
+	}
+
+	// 1. CLEAN_PASS must be selected
+	if !selectedSet["NSE:CLEAN_PASS"] {
+		t.Errorf("expected NSE:CLEAN_PASS to be selected, but was not. Selected: %v", selected)
+	}
+	// 2. BOUNDARY_EXACT must be selected
+	if !selectedSet["NSE:BOUNDARY_EXACT"] {
+		t.Errorf("expected NSE:BOUNDARY_EXACT to be selected, but was not. Selected: %v", selected)
+	}
+	// 3. SHRIPISTON_HOLDING must be kept via holdings exemption
+	if !selectedSet["NSE:SHRIPISTON_HOLDING"] {
+		t.Errorf("expected existing holding NSE:SHRIPISTON_HOLDING to be preserved, but was not. Selected: %v", selected)
+	}
+	// 4. SHRIPISTON_NEW must be dropped due to spot deficit
+	if selectedSet["NSE:SHRIPISTON_NEW"] {
+		t.Errorf("expected new candidate NSE:SHRIPISTON_NEW to be disqualified by dual gate (spot deficit), but was selected! Selected: %v", selected)
+	}
+	// 5. EFF_DEFICIT must be dropped
+	if selectedSet["NSE:EFF_DEFICIT"] {
+		t.Errorf("expected NSE:EFF_DEFICIT to be disqualified by effective gate deficit, but was selected! Selected: %v", selected)
+	}
+	// 6. MISSING_RAW must fail closed
+	if selectedSet["NSE:MISSING_RAW"] {
+		t.Errorf("expected NSE:MISSING_RAW to fail closed when raw score is missing, but was selected! Selected: %v", selected)
+	}
+
+	// Verify tracker drop reasons
+	if reason, ok := tracker.ScoreThresholdDrops["NSE:SHRIPISTON_NEW"]; !ok || !strings.Contains(reason, "SPOT-DEFICIT") {
+		t.Errorf("expected SPOT-DEFICIT drop reason for SHRIPISTON_NEW, got %q", reason)
+	}
+	if reason, ok := tracker.ScoreThresholdDrops["NSE:EFF_DEFICIT"]; !ok || !strings.Contains(reason, "EFF-DEFICIT") {
+		t.Errorf("expected EFF-DEFICIT drop reason for EFF_DEFICIT, got %q", reason)
+	}
+	if reason, ok := tracker.ScoreThresholdDrops["NSE:MISSING_RAW"]; !ok || !strings.Contains(reason, "MISSING-RAW-SCORE") {
+		t.Errorf("expected MISSING-RAW-SCORE drop reason for MISSING_RAW, got %q", reason)
+	}
+}
+
+func TestSelectTopNEarlyMultibaggerWithCooldown_DualGateStressRegime76(t *testing.T) {
+	// At R=0.76, the spot hurdle is 30.0 / 0.76 = 39.47368...
+	// STRESS_BELOW: raw 38.0, smoothed 40.0 -> would clear under R=0.79 (37.97), but fails at R=0.76 (39.47) -> DROPPED
+	// STRESS_ABOVE: raw 39.5, smoothed 40.0 -> clears at R=0.76 -> KEPT
+	activeKeys := []string{"NSE:STRESS_ABOVE", "NSE:STRESS_BELOW"}
+	smoothedScores := map[string]float64{
+		"NSE:STRESS_ABOVE": 40.0,
+		"NSE:STRESS_BELOW": 40.0,
+	}
+	rawScores := map[string]float64{
+		"NSE:STRESS_ABOVE": 39.5,
+		"NSE:STRESS_BELOW": 38.0,
+	}
+	fundamentals := map[string]yfinance.Fundamentals{
+		"NSE:STRESS_ABOVE": {Sector: "Industrials", MarketCap: 5000},
+		"NSE:STRESS_BELOW": {Sector: "Industrials", MarketCap: 5000},
+	}
+
+	tracker := selectiontracker.New()
+	hardFilters := &config.HardFilters{
+		MinEffectiveScoreThreshold: 30.0,
+		MaxStocksPerSector:         5,
+	}
+
+	smartHysteresis := SmartHysteresisConfig{
+		RawScores:        rawScores,
+		RegimeMultiplier: 0.76, // Lower macro regime R=0.76
+	}
+
+	selected := SelectTopNEarlyMultibaggerWithCooldown(
+		activeKeys, smoothedScores, fundamentals, nil, hardFilters, 5, nil, 0, tracker, nil, 0, 0, smartHysteresis,
+	)
+
+	selectedSet := make(map[string]bool)
+	for _, s := range selected {
+		selectedSet[s] = true
+	}
+
+	if !selectedSet["NSE:STRESS_ABOVE"] {
+		t.Errorf("expected NSE:STRESS_ABOVE to be selected at R=0.76, but was not. Selected: %v", selected)
+	}
+	if selectedSet["NSE:STRESS_BELOW"] {
+		t.Errorf("expected NSE:STRESS_BELOW to be disqualified by dual gate at R=0.76 (raw 38.0 < hurdle 39.47), but was selected! Selected: %v", selected)
+	}
+	if reason, ok := tracker.ScoreThresholdDrops["NSE:STRESS_BELOW"]; !ok || !strings.Contains(reason, "SPOT-DEFICIT") {
+		t.Errorf("expected SPOT-DEFICIT drop reason for STRESS_BELOW, got %q", reason)
 	}
 }

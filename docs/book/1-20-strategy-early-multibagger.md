@@ -175,13 +175,15 @@ $$\text{Score}(x, \, \text{target\_pts}) = \text{target\_pts} \times \text{Clamp
 ```
 
 ### Pillar 1: Idiosyncratic Momentum (40 Points)
-* **Metric**: $\text{Composite RS} = 0.40 \times \text{RS}_{1\text{M}} + 0.30 \times \text{RS}_{3\text{M}} + 0.30 \times \text{RS}_{12\text{M}}$ vs `^NSEI`.
+* **Metric**: $\text{Composite RS} = 0.40 \times \text{RS}_{1\text{M}} + 0.30 \times \text{RS}_{3\text{M}} + 0.30 \times \text{RS}_{12\text{M}}$ vs `^NSEI`, implemented with timestamp date alignment in `CalculateCompositeRSAligned` (`pkg/yfinance/metrics.go`).
+* **Date-Aligned Return Windows**: Aligns stock and benchmark end dates and matches each horizon's start calendar day across `21`, `63`, and `252` sessions (with matched-window fallback for partial listings $< 252$ bars), preventing bar-count mismatches, halted days, or missing holidays from drifting return comparisons.
 * **Empirical Validation**: Highest signal-to-noise ratio in out-of-sample attribution ($\text{IC} = +0.1808$, $t = +7.77$, $100\%$ positive hit rate at $T+21$). Weight increased from 35.0 to 40.0 pts.
 * **Reference Bounds**: $[-30\%, \, +70\%]$.
 * **Formula**: $\text{P1} = 40.0 \times \text{Clamp}\left(\frac{\text{Composite RS} - (-0.30)}{0.70 - (-0.30)}, \, 0.0, \, 1.0\right)$.
 
 ### Pillar 2: Pure Volatility Contraction Tightness (40 Points)
-* **Metric**: $\text{VCP Ratio} = \frac{\text{ATR}_{10}}{\text{ATR}_{60}}$ (Lower ratio = tighter base = higher score).
+* **Metric**: $\text{VCP Ratio} = \frac{\text{ATR}_{10}}{\text{ATR}_{60}}$ (Lower ratio = tighter base = higher score), implemented in `CalculateVCPTightness` (`pkg/yfinance/metrics.go`).
+* **Single-Day TR Outlier Cap (`0.20`)**: Each daily normalized True Range $\text{normTR}_t = \frac{\max(|C_t - O_t|, |C_t - C_{t-1}|, |O_t - C_{t-1}|)}{C_t}$ is capped at **`0.20` (`20%`)** before averaging into $\text{ATR}_{10}$ and $\text{ATR}_{60}$, preventing unadjusted corporate actions, splits, or holiday price jumps from inflating $\text{ATR}_{60}$ and fabricating phantom tight VCP ratios.
 * **Empirical Validation**: Primary structural catalyst for multi-week coil release ($\text{IC} = +0.1420$, $t = +5.82$, $88.9\%$ positive hit rate at $T+21$). Weight increased from 35.0 to 40.0 pts.
 * **Reference Bounds**: $[0.25, \, 0.75]$.
 * **Formula**: $\text{P2} = 40.0 \times \text{Clamp}\left(\frac{0.75 - \text{VCP Ratio}}{0.75 - 0.25}, \, 0.0, \, 1.0\right)$.
@@ -296,6 +298,7 @@ Executed via `mycase pick --method earlymb --analysis`, the DuckDB engine evalua
   11      | Gate Churn Rate & Pool Stability           | Boundary attribution by prior score, 52W hysteresis & flickers
   12      | Regime-Conditional Forward Returns         | Macro-conditioned return stratification & trading_days.seq tracking
   13      | Stage-2 Factor Validation (Rank IC)        | Out-of-sample Spearman IC with Newey-West serial correlation adj
+  Part E  | Second-Order Quantitative Synthesis Audit   | Deterministic synthesis (E1–E8), sidecar telemetry & pre-open brief
 ```
 
 ### 7.1. Section 0: Executive Summary & Daily Action Feed
@@ -339,9 +342,9 @@ Synthesizes **Spatial Base Anatomy** (VCP, Delivery Delta, Composite RS) and **T
      OR Section 5 Decliner ]                ──► YES ──► [ QUARANTINE ]     (Tier 9 - Suppressed)   │
          │ NO                                                                                      │
          ▼                                                                                         │
-   [ VCP <= 0.70 AND Deliv >= +6.0%                                                                │
-     AND (1D Δ >= +3.0 OR CONSEC-SURGE) ]                                                          │
-     (Defensive Healthcare: Deliv >= +8.0% & RS >= 20%) ──► YES ──► [ LAUNCHPAD-ARMED ] (Tier 1)   │
+   [ Lane 1: VCP <= 0.60 & Deliv >= +6.0% & RS >= 20% (Defensive: Deliv >= +8.0%)                  │
+     OR Lane 2: Deliv >= +10.0% & VCP <= 0.65 & RS >= 12%                                          │
+     AND Pre-Vol <= 0.85 AND (1D Δ >= +3.0 or CONSEC-SURGE) ]──► YES ──► [ LAUNCHPAD-ARMED ] (T1) │
          │ NO                                                                                      │
          ▼                                                                                         │
    [ VCP <= 0.45 AND |1D Δ| <= 2.5 ]        ──► YES ──► [ COIL-COMPRESS ]  (Tier 2)                │
@@ -370,9 +373,13 @@ Synthesizes **Spatial Base Anatomy** (VCP, Delivery Delta, Composite RS) and **T
 ```
 
 ### 8.1. State Priority & Tactical Interpretation
-1. **Tier 1: `LAUNCHPAD-ARMED`**: Coiled base ($\text{VCP} \le 0.70$) + active institutional delivery ($\Delta\text{Deliv} \ge +6.0\%$) + accelerating score ($\Delta_{1\text{D}} \ge +3.0\text{ pt}$ or `CONSEC-SURGE`). Prime setup for immediate breakout.
+1. **Tier 1: `LAUNCHPAD-ARMED`**: Two-Lane coiled breakout ignition gated by pre-ignition volume contraction (`pkg/pithistory/launchpad.go`):
+   - **Lane 1 (Standard Coils)**: $\text{VCP} \le 0.60 \land \text{Comp RS} \ge +20.0\% \land \Delta\text{Deliv} \ge +6.0\%$ (Defensive Healthcare/Pharma/Hospitals/Medical Devices: $\Delta\text{Deliv} \ge +8.0\%$).
+   - **Lane 2 (Heavy Institutional Delivery Compensatory)**: $\Delta\text{Deliv} \ge +10.0\% \land \text{VCP} \le 0.65 \land \text{Comp RS} \ge +12.0\%$.
+   - **Velocity & Ghost-Velocity Guard**: $\Delta_{1\text{D}} \ge +3.0\text{ pt}$ (with prior Stage-1 pass `S_t1 > 0`) or `CONSEC-SURGE` ($S_{t0} > S_{t1} + 0.5 \land S_{t1} > S_{t2} + 0.5$ with positive prior scores).
+   - **Pre-Ignition Volume Dry-Up Guard (`MaxPreIgnitionVolRatio = 0.85`)**: Evaluates trailing volume strictly prior to the ignition bar ($T_{-1}$, zero overlap with ignition-day volume): $\text{Pre-Vol} = \overline{\text{Vol}}_{5\text{D}}(t-1) / \overline{\text{Vol}}_{50\text{D}}(t-1) \le 0.85$ (passes gracefully as `NULL` when $< 50$ prior sessions exist). Filters out setups already churning on heavy pre-ignition volume and isolates quiet-volume supply dry-ups before institutional ignition.
    - **First-Trigger Ignition Tracking (`IgnitionStreak`)**: Stratifies candidates into **`ARMED (1d) ⚡`** (initial ignition day $\to$ peak tactical entry window) versus **`ARMED (2d+)`** (multi-day armed state $\to$ extended coiling or late-stage breakout maturity). Evaluated directly from historical PIT lags ($T_{-1}$ and $T_{-2}$ armed states).
-   - **Defensive Healthcare Guard**: Constituents classified in defensive sectors (`Healthcare`, `Pharmaceuticals`, `Hospitals`, `Medical Devices`, e.g., `NSE:SHAILY`) exhibit structural defensive beta characteristics that can trigger false launchpad alarms during risk-off rotations. To qualify as `LAUNCHPAD-ARMED`, defensive names must satisfy stricter institutional hurdles: $\Delta\text{Deliv} \ge +8.0\%$ (vs standard $+6.0\%$) and $\text{Composite RS} \ge +20.0\%$. Otherwise, they are routed to `BASE-STRONG` or `BASE-ACCUM`.
+   - **Defensive Healthcare Guard**: Constituents classified in defensive sectors (`Healthcare`, `Pharmaceuticals`, `Hospitals`, `Medical Devices`, e.g., `NSE:SHAILY`) exhibit structural defensive beta characteristics that can trigger false launchpad alarms during risk-off rotations. To qualify via Lane 1 as `LAUNCHPAD-ARMED`, defensive names must satisfy stricter institutional hurdles: $\Delta\text{Deliv} \ge +8.0\%$ (vs standard $+6.0\%$) and $\text{Composite RS} \ge +20.0\%$. Otherwise, they are routed to `BASE-STRONG` or `BASE-ACCUM`.
 2. **Tier 2: `COIL-COMPRESS`**: Extreme volatility exhaustion ($\text{VCP} \le 0.45, |\Delta_{1\text{D}}| \le 2.5\text{ pt}$). Coiled spring awaiting volume catalyst.
 3. **Tier 3A/B: `STEALTH-HIGH` / `STEALTH-LOW`**: Delivery surge ($\Delta\text{Deliv} \ge +8.0\%$) with tight base structure ($\text{VCP} \le 0.85$). Stratified by Score CV ($\le 0.08$ = high conviction methodical accumulation).
 4. **Tier 4: `BASE-STRONG`**: Relative strength leader ($\text{RS} \ge +30.0\%$) with contracted base ($\text{VCP} \le 0.85$).
@@ -388,8 +395,8 @@ Synthesizes **Spatial Base Anatomy** (VCP, Delivery Delta, Composite RS) and **T
 ### 8.2. Centralized Architecture & Canonical Definitions (`pkg/pithistory/launchpad.go`)
 To eliminate SQL logic drift and ensure strict parity between database queries and runtime Go evaluation, all Launchpad rules are centralized into `pkg/pithistory/launchpad.go`:
 * **Canonical Quarantine Clause (`SQLQuarantineClause`)**: Single source of truth for the quarantine predicate with tight-coil and rebound guards, shared across `analytics.go`, `db.go`, `eval_launchpad.go`, and `staging.go`.
-* **Canonical Launchpad Classification (`SQLLaunchpadClassificationCaseWithSector`)**: Centralized SQL `CASE` statement generating the 9 priority tiers with sector-aware healthcare guards.
-* **Go Evaluation Parity (`IsCandidateQuarantined`, `ClassifyLaunchpadState`)**: Memory-resident mirrors ensure identical classification during real-time order generation (`staging.go`) and terminal colorization (`bottleneck.go`).
+* **Canonical Launchpad Classification (`SQLLaunchpadClassificationCaseFull` / `SQLArmedPredicate` / `SQLPreIgnitionVolDryUpCTE`)**: Centralized SQL `CASE` and CTE helpers generating the 9 priority tiers with the Two-Lane `LAUNCHPAD-ARMED` predicate, sector-aware healthcare guards, and pre-ignition volume dry-up check (`Pre-Vol <= 0.85`), shared across Runway, Section 7B Alpha Audit, and `pit armed` history (`eval_launchpad.go`).
+* **Go Evaluation Parity (`IsCandidateQuarantined`, `ClassifyLaunchpad`)**: Memory-resident mirrors ensure identical classification during real-time order generation (`staging.go`) and terminal colorization (`bottleneck.go`).
 * **Velocity Patterns (`bottleneck.go`)**: `FADE-SHARP` (declines $\le -4.0\text{ pt}$ unless tight coil, or multi-day decay $\le -8.0\text{ pt}$ unless rebound), `VELOCITY-BREAKOUT` ($\ge +5.0\text{ pt}$), `CONSEC-SURGE` ($S_0 > S_1 > S_2$), `RECOVERY-ACCUM`, `STEADY-ACCUM`, `COILING`.
 * **Diagnostic Footprint**: Deterministic assessment string (e.g. `Tight coil + heavy inflows`, `Energy coil awaiting volume`, `Tight coil holding support`, `Tight coil + steady intake`, `🛑 QUARANTINE (-9.1pt)`).
 * **Launchpad Visual Cleanup**: Stripped Fair Price and Upside DCF columns from Section 7 Launchpad table to prevent visual clutter and momentum vs. valuation signal conflation.
@@ -797,7 +804,7 @@ early_multibagger:
                │
                ▼
   STEP 3: SECTION 7 LAUNCHPAD SCAN
-  ├── Priority 1: LAUNCHPAD-ARMED (VCP <= 0.70, Deliv >= +6%, CONSEC-SURGE / 1D Δ >= +3pt).
+  ├── Priority 1: LAUNCHPAD-ARMED ((VCP <= 0.60, Deliv >= +6%/+8% Def, RS >= 20%) OR (Deliv >= +10%, VCP <= 0.65, RS >= 12%), Pre-Vol <= 0.85, CONSEC-SURGE / 1D Δ >= +3pt).
   ├── Priority 2: COIL-COMPRESS (VCP <= 0.45). Add to limit-order coiling watch.
   ├── Priority 3: STEALTH-HIGH (Score CV <= 0.08, Deliv >= +8%). Methodical institutional absorption.
   └── Disqualify: FADE-SHARP, MOM-LOOSE, or ⚠ tagged stocks.
@@ -831,6 +838,8 @@ early_multibagger:
 | **v4.1** | Oct 14 | Forensic Telemetry & Quarantine Rebound Calibration | Added 1D rebound quarantine exemption ($\Delta_{1\text{D}} \ge +4.0\text{ pt}, \text{VCP} \le 0.75$), 200-SMA boundary flicker cooldown, non-linear shift-driver attribution, and dynamic Section 13C footnote | $T+10$ confirmed ($t = +2.93, 81.8\%$ hit, $N=22$), $T+21$ alpha confirmed ($+0.1925$ IC, $t = +5.07$, $N=11$), P3 RVOL exhaustion drag validated ($t = -2.93$); zero suppressed recovering leaders |
 | **v4.1.2** | Oct 17 | Standardized 3D Δ Window & Tight-Coil Quarantine Guard | Standardized $\Delta_{3\text{D}}$ to 3-session lag ($T_0 - T_{-3}$, `rn = 4`) across Section 4, 7, 9A, `db.go`, and `staging.go`. Implemented Tight-Coil Guard ($\Delta_{1\text{D}} > -10.0\text{ pt}, \text{VCP} \le 0.75, \text{Deliv} > 0$) preventing false quarantine on sweet-spot drift (`PGIL`, `KAJARIACER`); calibrated Rebound Guard ($\Delta_{1\text{D}} \ge +3.0\text{ pt}, \text{VCP} \le 0.75, \text{Deliv} > 0$) aligning `TMB` across Section 4 and 7. | Complete cross-sectional alignment between Section 4 Top-5 and Section 7 Launchpad; false quarantine suppressed count dropped 29 to 25 |
 | **v4.1.3** | Oct 17 | Centralized Launchpad, First-Trigger Tracking & Section 7B Event Study | Centralized SQL & Go quarantine/launchpad taxonomy (`pkg/pithistory/launchpad.go`), implemented First-Trigger Ignition Tracking (`1d ⚡` vs `2d+` streak), Defensive Healthcare Guard ($\text{Deliv} \ge 8\%, \text{RS} \ge 20\%$), Prior-Day Stage-1 Survivor Hysteresis ($82\%$ floor decoupling from holdings soft-bands), and automated Section 7B Alpha Audit forward event study. | `ARMED (1d)` validated with top $+2.58\%\text{ to }+2.99\%$ 10D MFE; eliminated boundary flicker; zero SQL drift across 5 modules |
+| **v4.1.4** | Nov 11 | VCP TR Outlier Cap & Pre-Ignition Volume Dry-Up Guard | Capped daily normalized True Range at `0.20` (`20%`) inside `CalculateVCPTightness` (`pkg/yfinance/metrics.go`) and enforced Two-Lane `LAUNCHPAD-ARMED` quality gate (`VCP <= 0.60`/`0.65`) + `Pre-Vol <= 0.85` (`Vol_5(t-1)/Vol_50(t-1)`) across Runway, Section 7B, and `pit armed` via `SQLPreIgnitionVolDryUpCTE` and `SQLArmedPredicate`. | Eliminated corporate-action/holiday phantom tight VCPs (`KMEW`, `CONCORDBIO`) with zero distortion across 5,205 clean observations (`n=159` unchanged); preserved 100% of curated `pit armed` setups (+6.95% avg 10D MFE) while filtering churning pre-ignition breakouts |
+| **v4.2** | Nov 20 | Decoupled Three-Tier Synthesis & Telemetry Sidecar | Decoupled architecture emitting timestamped Master Report (Parts A–E) and machine-readable Telemetry Sidecar (`report/payload/synthesis_facts_*.json` + stable symlink `report/payload/synthesis_facts.json`) with Tier 3 AI Executive Narrator. Integrated T+1 smoothed score projections, dual regime stop-loss floors, trajectory tolerance bands, pillar dominance tags, 4-band tape grading, and 8-section Part E synthesis (`eval_synthesis.go`). | Zero hallucination risk; sub-50ms local synthesis execution; deterministic stop-loss floors catch stress boundaries before clearance traps capital |
 
 ---
 
@@ -895,3 +904,7 @@ early_multibagger:
 | **BUG-027** | Launchpad Architecture Drift | Duplicate quarantine and Launchpad classification SQL logic across 5 separate modules caused maintenance divergence | Centralized canonical SQL and Go definitions into `pkg/pithistory/launchpad.go` (`SQLQuarantineClause`, `SQLLaunchpadClassificationCaseWithSector`, `IsCandidateQuarantined`) |
 | **BUG-028** | Armed Ignition Streak & Healthcare False Triggers | Unstratified `LAUNCHPAD-ARMED` lumped day-1 ignitions with aging streaks, and defensive healthcare stocks triggered without sufficient delivery or RS confirmation | Implemented `IgnitionStreak` (`1d ⚡` vs `2d+`), Defensive Healthcare Guard ($\Delta\text{Deliv} \ge +8.0\%, \text{RS} \ge +20.0\%$), and automated Section 7B forward alpha audit |
 | **BUG-029** | Stage-1 Boundary Flicker & Holdings Decoupling | Prior-day Stage-1 survivors were coupled with portfolio holdings or lacked hysteresis, risking boundary flicker during base consolidation | Decoupled `PriorStage1Survivors` with $82.0\%$ 52W-High floor and anti-oscillation cooldown guards (`CheckBoundaryFlickerCooldown`, `CheckSMA200FlickerCooldown`) |
+| **BUG-030** | VCP Corporate-Action / Holiday Inflation | Unadjusted split or holiday price jumps (e.g., `KMEW` $+400\%/-81\%$, `CONCORDBIO` $+100\%/-51\%$) inflated trailing $\text{ATR}_{60}$, producing artificially low $\text{VCP} < 0.30$ scores | Capped daily normalized True Range at `0.20` (`20%`) inside `CalculateVCPTightness` (`pkg/yfinance/metrics.go`), verified by `TestCalculateVCPTightness_OutlierCap` |
+| **BUG-031** | Pre-Ignition High-Volume Churn in Launchpad | `LAUNCHPAD-ARMED` accepted setups already trading on elevated trailing volume, diluting genuine quiet-volume supply dry-ups before institutional ignition | Enforced Two-Lane Quality Predicate (`VCP <= 0.60`/`0.65`) and `Pre-Vol <= 0.85` (`Vol_5(t-1)/Vol_50(t-1)`) via `SQLPreIgnitionVolDryUpCTE`, `SQLArmedPredicate`, and `SQLLaunchpadClassificationCaseFull` across Runway, Sec 7B, and `pit armed` |
+| **BUG-032** | Composite RS Array-Offset Date Drift | `CalculateCompositeRS` indexed `21/63/252` elements from slice ends without date matching, causing missing bars, holidays, or partial listings ($< 252$ bars) to drift relative to `^NSEI` across `31.1%` of survivor observations | Added timestamp-aligned `CalculateCompositeRSAligned` (`pkg/yfinance/metrics.go`) and wired benchmark timestamps through `ScoreEarlyMultibagger`, `RunWithResult` (`FetchBenchmarkDataResilient`), `retry.go`, and `backtest/calibrate.go` |
+| **BUG-033** | Anti-Whipsaw Smoothing Capital Entrapment | Top candidates clearing nominal deployment hurdle due to historical smoothing lag while 1D score velocity faded into macro regime stress boundaries caused capital entrapment | Implemented deterministic Part E second-order synthesis (`eval_synthesis.go`) with dual optimistic/stress stop-loss floors, lag-peak risk sentry, trajectory class tolerance bands (`[B-SURGE ⚠]` drag), and machine telemetry sidecar (`report/payload/synthesis_facts.json`) |

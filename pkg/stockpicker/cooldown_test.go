@@ -40,6 +40,15 @@ func TestIsOnCooldown(t *testing.T) {
 	if onCd {
 		t.Errorf("expected unknown ticker to not be on cooldown")
 	}
+
+	// 5. Zero asOf -> Fails closed for candidate in recent exits
+	onCd, reason = IsOnCooldown("NSE:ARVIND", recentExits, 19, 5, time.Time{}, 30)
+	if !onCd {
+		t.Errorf("expected fail-closed true when asOf is zero")
+	}
+	if reason == "" {
+		t.Errorf("expected reason for fail-closed zero asOf")
+	}
 }
 
 func TestLoadRecentExitsMock(t *testing.T) {
@@ -64,7 +73,10 @@ func TestLoadRecentExitsMock(t *testing.T) {
 	_ = os.Chdir(tempDir)
 	defer os.Chdir(origWd)
 
-	exits := LoadRecentExits("testuniverse", existing, 30, asOf)
+	exits, err := LoadRecentExits("testuniverse", existing, 30, asOf)
+	if err != nil {
+		t.Fatalf("unexpected error from LoadRecentExits: %v", err)
+	}
 	if _, ok := exits["NSE:TICKER_B"]; !ok {
 		t.Errorf("expected NSE:TICKER_B to be detected as an exit")
 	}
@@ -93,7 +105,10 @@ func TestLoadRecentExits_ArvindCooldown(t *testing.T) {
 	defer os.Chdir(origWd)
 
 	refTime := time.Date(2026, 8, 27, 0, 0, 0, 0, time.UTC)
-	exits := LoadRecentExits("microsmall", nil, 30, refTime)
+	exits, err := LoadRecentExits("microsmall", nil, 30, refTime)
+	if err != nil {
+		t.Fatalf("unexpected error from LoadRecentExits: %v", err)
+	}
 	exitDate, ok := exits["NSE:ARVIND"]
 	if !ok {
 		t.Fatalf("expected NSE:ARVIND to be identified in recent exits for microsmall")
@@ -109,5 +124,12 @@ func TestLoadRecentExits_ArvindCooldown(t *testing.T) {
 	}
 	if reason == "" {
 		t.Errorf("expected non-empty cooldown reason")
+	}
+}
+
+func TestLoadRecentExits_ZeroAsOf_FailClosed(t *testing.T) {
+	_, err := LoadRecentExits("microsmall", nil, 30, time.Time{})
+	if err == nil {
+		t.Errorf("expected error when asOf is zero (fail-closed), got nil")
 	}
 }

@@ -65,11 +65,27 @@ func PrintPreviewTable(
 	holdingDetails map[string]broker.Holding,
 ) string {
 	var currentTotalValue, finalTotalValue float64
+	var sumTargetWeights float64
 	for i, inst := range basketKeys {
 		symbol := lastSegment(inst)
 		ltp := quoteData[inst]
 		currentTotalValue += float64(currentHoldings[symbol]) * ltp
 		finalTotalValue += float64(finalQuantities[i]) * ltp
+		if w := basket[inst]; w > 0 {
+			sumTargetWeights += w
+		}
+	}
+
+	cashTargetWeight := 0.0
+	if sumTargetWeights > 0 && sumTargetWeights < 0.999 {
+		cashTargetWeight = 1.0 - sumTargetWeights
+	}
+
+	currentPortfolioDenom := currentTotalValue
+	finalPortfolioDenom := finalTotalValue
+	if cashTargetWeight > 0 {
+		currentPortfolioDenom = currentTotalValue / sumTargetWeights
+		finalPortfolioDenom = finalTotalValue / sumTargetWeights
 	}
 
 	var sb strings.Builder
@@ -102,11 +118,11 @@ func PrintPreviewTable(
 		}
 
 		var currentWt, finalWt float64
-		if currentTotalValue > 0 {
-			currentWt = (float64(currentQty) * ltp) / currentTotalValue
+		if currentPortfolioDenom > 0 {
+			currentWt = (float64(currentQty) * ltp) / currentPortfolioDenom
 		}
-		if finalTotalValue > 0 {
-			finalWt = (float64(finalQty) * ltp) / finalTotalValue
+		if finalPortfolioDenom > 0 {
+			finalWt = (float64(finalQty) * ltp) / finalPortfolioDenom
 		}
 
 		txnCost := math.Abs(float64(qtyChange)) * limitPrice
@@ -163,6 +179,27 @@ func PrintPreviewTable(
 			totalSellNetInflow += netInflow
 			sellItems = append(sellItems, item)
 		}
+	}
+
+	if cashTargetWeight > 0.0001 {
+		currentCashWt := 0.0
+		if currentPortfolioDenom > 0 {
+			currentCashWt = 1.0 - (currentTotalValue / currentPortfolioDenom)
+		} else {
+			currentCashWt = 1.0
+		}
+		finalCashWt := 0.0
+		if finalPortfolioDenom > 0 {
+			finalCashWt = 1.0 - (finalTotalValue / finalPortfolioDenom)
+		} else {
+			finalCashWt = 1.0
+		}
+		rows = append(rows, []string{
+			"CASH_RESERVE", "HOLD",
+			"-", "-", "-",
+			fmt.Sprintf("%.1f%%", currentCashWt*100), fmt.Sprintf("%.1f%%", finalCashWt*100), fmt.Sprintf("%.1f%%", cashTargetWeight*100),
+			"-", "-",
+		})
 	}
 
 	r.Table(render.TableOpts{

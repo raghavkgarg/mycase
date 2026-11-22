@@ -253,15 +253,54 @@ func (h *HistoricalData) truncateLast() {
 	}
 }
 
+// SliceAsOfDate returns a trimmed HistoricalData containing only bars whose calendar
+// date in loc (defaults to UTC) is <= asOfDate ("YYYY-MM-DD"). Never mutates the receiver.
+func (h *HistoricalData) SliceAsOfDate(asOfDate string, loc *time.Location) *HistoricalData {
+	if h == nil || asOfDate == "" || len(h.Timestamps) == 0 || len(h.Closes) == 0 {
+		return h
+	}
+	if _, err := time.Parse("2006-01-02", asOfDate); err != nil {
+		return h
+	}
+	if loc == nil {
+		loc = time.UTC
+	}
+
+	n := len(h.Closes)
+	if len(h.Timestamps) < n {
+		n = len(h.Timestamps)
+	}
+	cut := n
+	for cut > 0 {
+		barDate := time.Unix(h.Timestamps[cut-1], 0).In(loc).Format("2006-01-02")
+		if barDate <= asOfDate {
+			break
+		}
+		cut--
+	}
+
+	out := &HistoricalData{
+		Timestamps: h.Timestamps[:cut],
+		Closes:     h.Closes[:cut],
+	}
+	if len(h.Opens) >= cut {
+		out.Opens = h.Opens[:cut]
+	}
+	if len(h.Volumes) >= cut {
+		out.Volumes = h.Volumes[:cut]
+	}
+	return out
+}
+
 // The EOD-settlement time helpers below preserve the historical India (NSE)
-// behavior — a 21:00 IST daily cutoff with weekend and holiday rollback — by delegating to
+// behavior — a 17:00 IST daily cutoff with weekend and holiday rollback — by delegating to
 // pkg/marketcal.NSE. They keep their original signatures so existing call sites
 // (cmd/pick, cmd/db, cmd/pit) and tests are unchanged. New, market-aware call
 // sites should prefer the *ForTicker variants (or use marketcal directly), which
 // pick the NSE or NYSE clock from the ticker's market prefix.
 
 // LastSettledEODTime returns the most recent completed NSE (India) EOD settlement
-// cutoff (21:00 IST) at or before t. See marketcal.Clock.LastSettledEOD.
+// cutoff (17:00 IST) at or before t. See marketcal.Clock.LastSettledEOD.
 func LastSettledEODTime(t time.Time) time.Time {
 	return marketcal.NSE.LastSettledEOD(t)
 }
@@ -279,7 +318,7 @@ func IsFreshEOD(fetchedAt, now time.Time) bool {
 }
 
 // IsFreshEODForTicker is the market-aware variant: freshness is judged against
-// the ticker's own market clock (NSE 21:00 IST vs NYSE 16:00 ET).
+// the ticker's own market clock (NSE 17:00 IST vs NYSE 16:00 ET).
 func IsFreshEODForTicker(ticker string, fetchedAt, now time.Time) bool {
 	return marketcal.ClockForTicker(ticker).IsFreshEOD(fetchedAt, now)
 }
@@ -296,7 +335,7 @@ func EODSettlementDateForTicker(ticker string, t time.Time) time.Time {
 }
 
 // NextEODAvailableDate returns when the next NSE (India) EOD file will be
-// available (next 21:00 IST cutoff, skipping weekends and holidays). See
+// available (next 17:00 IST cutoff, skipping weekends and holidays). See
 // marketcal.Clock.NextEODAvailable.
 func NextEODAvailableDate(t time.Time) time.Time {
 	return marketcal.NSE.NextEODAvailable(t)
@@ -310,6 +349,36 @@ func NextEODAvailableDateForTicker(ticker string, t time.Time) time.Time {
 // IsNSEHoliday reports whether the given date (in IST) is an NSE trading holiday.
 func IsNSEHoliday(t time.Time) bool {
 	return marketcal.IsNSEHoliday(t)
+}
+
+// DeliverySettlementDate returns the trading date for which NSE delivery data has settled.
+// Official NSE Price Bhavcopy (16:33 IST) and Delivery MTO (16:53 IST) are published directly by ~17:00-17:15 IST.
+// If evaluation occurs before 17:00 IST on trading day t, delivery has settled only through trading day t-1.
+func DeliverySettlementDate(asOf time.Time) (settledDate time.Time, isProvisional bool) {
+	if asOf.IsZero() {
+		return time.Time{}, false
+	}
+	local := asOf.In(marketcal.NSE.Loc)
+	// If before 17:00 IST, delivery for today has not yet settled
+	if local.Hour() < 17 {
+		prev := local.AddDate(0, 0, -1)
+		for !marketcal.NSE.IsTradingDay(prev) {
+			prev = prev.AddDate(0, 0, -1)
+		}
+		return time.Date(prev.Year(), prev.Month(), prev.Day(), 0, 0, 0, 0, marketcal.NSE.Loc), true
+	}
+	// At or after 17:00 IST, delivery settles with price
+	return EODSettlementDate(asOf), false
+}
+
+// SessionCloseTime constructs an explicit 17:30:00 IST session close timestamp from a YYYY-MM-DD string for historical replay.
+// 17:30 IST matches the production scheduler execution time when both Bhavcopy and MTO delivery are fully settled.
+func SessionCloseTime(dateStr string) (time.Time, error) {
+	t, err := time.ParseInLocation("2006-01-02", dateStr, marketcal.NSE.Loc)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return time.Date(t.Year(), t.Month(), t.Day(), 17, 30, 0, 0, marketcal.NSE.Loc), nil
 }
 
 // FormatOrdinalDay returns e.g. "21st", "22nd", "23rd", "24th" for a day number.

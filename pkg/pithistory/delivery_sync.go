@@ -74,7 +74,7 @@ ORDER BY ticker;
 	slog.InfoContext(ctx, "pit.delivery_sync_start", "count", len(staleTickers), "as_of", asOfDate, "index", indexName)
 
 	// 2. Batch-fetch from NSE via Python script
-	delSeries, err := yfinance.FetchNselibDeliveryDataSeries(ctx, staleTickers)
+	delSeries, err := yfinance.FetchNselibDeliveryDataSeriesForDate(ctx, staleTickers, asOfDate)
 	if err != nil {
 		return 0, fmt.Errorf("fetch delivery data: %w", err)
 	}
@@ -96,6 +96,12 @@ ORDER BY ticker;
 		}
 
 		if len(series) == 0 {
+			continue
+		}
+
+		// Verify that retrieved series is actually aligned to or past asOfDate
+		if series[0].Date < asOfDate {
+			slog.WarnContext(ctx, "pit.delivery_behind_as_of", "ticker", t, "series_date", series[0].Date, "as_of", asOfDate)
 			continue
 		}
 

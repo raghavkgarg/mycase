@@ -674,11 +674,22 @@ mycase -db -u
 
 # Preview update sequence without writing to DuckDB:
 mycase db update --dry-run
+
+# Audit trailing |1D return| > 40% price spikes, remove phantom 0-volume bars, rescale splits,
+# or record/list verified corporate demerger exemptions (`price_spike_exceptions`):
+mycase db audit-prices --since 2025-10-01
+mycase db audit-prices --list-exceptions
+mycase db audit-prices --ignore-ticker NSE:TRIVENI --ignore-date 2026-07-22 --ignore-kind DEMERGER --ignore-note "1:3 TPTL spin-off"
+
+# Manage persistent manual checks (`manual_interventions`) surfaced in pit analysis System Health:
+mycase db checks
+mycase db checks --add "Verify US:MRNA gap" --id us-mrna --scope US --hint "mycase db audit-prices"
+mycase db checks --resolve us-mrna --note "Verified corporate action"
 ```
 
 The database partitions into 4 architectural domains:
-1. **Market Data Cache**: `prices`, `fundamentals`, `cache_meta`
-2. **PIT Quant Research**: `pit_runs`, `pit_candidate_scores`, `v_pit_candidate_scores`, `v_pit_runs`, `index_constituents`
+1. **Market Data Cache & Governance**: `prices`, `fundamentals`, `cache_meta`, `delivery_series`, `price_spike_exceptions`, `manual_interventions`
+2. **PIT Quant Research**: `pit_runs`, `pit_candidate_scores`, `pit_data_health`, `v_pit_candidate_scores`, `v_pit_runs`, `index_constituents`
 3. **Pipeline Staging**: `pipeline_runs`, `index_picks`, `proposals`, `selections`
 4. **Theme Lifecycle**: `theme_rebalances`, `theme_history`
 
@@ -726,8 +737,14 @@ mycase pit stats --ticker INOXINDIA
 # Targeted recovery: re-fetch and re-score failed candidates without re-evaluating 750 stocks
 mycase pit retry --index niftytotalmarket --method earlymb --date 2026-09-10
 
-# Run deep 8-section quantitative deduction analysis (funnel, sentry, quantiles, incubator, velocity)
-mycase --index niftytotalmarket --method earlymb --analysis
+# Run deep 14-section quantitative deduction analysis (Summary Box, funnel, sentry, quantiles, Launchpad 7A/7B/7C, radar, PEAD, IC)
+mycase pit analysis --index niftytotalmarket --method earlymb
+
+# Recompute only price-derived metrics (Comp RS, VCP, scores) strictly <= as_of_date without mutating Stage-1 outcomes
+mycase pit recompute-prices --index niftytotalmarket --method earlymb
+
+# Inspect standalone curated LAUNCHPAD-ARMED ignitions (or --raw for all unfiltered triggers)
+mycase pit --index niftytotalmarket --method earlymb --armed
 ```
 
 ---
@@ -752,7 +769,7 @@ make use-india    # Zerodha / NSE / niftytotalmarket / multibagger / pipeline.ya
 ```
 
 Each updates `active_market` in `config/defaults.yaml`. After switching,
-re-run `make scheduler-install` so the timer's fire time (16:15 ET for NYSE vs 21:15 IST for NSE) and pipeline pick up the change.
+re-run `make scheduler-install` so the timer's fire time (16:15 ET for NYSE vs 17:30 IST for NSE) and pipeline pick up the change.
 
 ### Run manually / recover a missed day
 
@@ -881,7 +898,7 @@ binary at `cmd/scheduler_plist.tmpl`).
 The install computes the fire time from the **active market's** close cutoff + offset and
 converts it to the **machine's local wall-clock time** (what launchd/systemd expect). For a
 machine in US Eastern time: US path fires 16:15 ET (NYSE 16:00 + 15m); India path fires
-11:45 ET (NSE 21:00 IST + 15m, converted). Re-run `make scheduler-install` after a DST
+07:00 ET (NSE 17:00 IST + 30m, converted). Re-run `make scheduler-install` after a DST
 change so the fixed local time stays aligned.
 
 ### Why a one-shot, not a resident daemon

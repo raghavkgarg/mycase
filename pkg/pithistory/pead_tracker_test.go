@@ -52,6 +52,11 @@ func TestPEADTracker_Lifecycle(t *testing.T) {
 			('2026-11-06', 'NSE:SAILIFE', 1700.0, 10000),
 			('2026-11-05', 'NSE:SAILIFE', 1600.0, 5000);
 
+		-- MODEST_DELIV: price 200, SMA200 = 180
+		INSERT INTO prices (date, ticker, close, volume) VALUES
+			('2026-11-06', 'NSE:MODEST_DELIV', 200.0, 10000),
+			('2026-11-05', 'NSE:MODEST_DELIV', 180.0, 5000);
+
 		-- BELOW_SMA: price 100, SMA200 = 120
 		INSERT INTO prices (date, ticker, close, volume) VALUES
 			('2026-11-06', 'NSE:BELOW_SMA', 100.0, 10000),
@@ -78,6 +83,13 @@ func TestPEADTracker_Lifecycle(t *testing.T) {
 			EarnInfo:  "05-11-26 -> N/A",
 		},
 		{
+			Ticker:    "NSE:MODEST_DELIV",
+			PrevClose: 180.0,
+			CurrClose: 200.0,
+			GainPct:   11.11, // >= 8%
+			EarnInfo:  "06-11-26",
+		},
+		{
 			Ticker:    "NSE:LOW_GAP",
 			PrevClose: 100.0,
 			CurrClose: 105.0,
@@ -98,28 +110,31 @@ func TestPEADTracker_Lifecycle(t *testing.T) {
 		t.Fatalf("UpsertPEADEntries failed: %v", err)
 	}
 
-	// Verify only TTKPRESTIG and SAILIFE entered
+	// Verify TTKPRESTIG, SAILIFE, and MODEST_DELIV entered
 	var count int
 	_ = db.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM pead_episodes WHERE status = 'TRACKING'").Scan(&count)
-	if count != 2 {
-		t.Fatalf("expected 2 TRACKING episodes, got %d", count)
+	if count != 3 {
+		t.Fatalf("expected 3 TRACKING episodes, got %d", count)
 	}
 
-	// 4. Test Invalidation on Next Session ('2026-11-09')
+	// 4. Test Invalidation & Graduation on Next Session ('2026-11-09')
 	// Let's say SAILIFE drops to 1400 (< SMA200 1600) on 2026-11-09
 	_, _ = db.db.ExecContext(ctx, `
 		INSERT INTO prices (date, ticker, close, volume) VALUES
 			('2026-11-09', 'NSE:SAILIFE', 1400.0, 5000),
-			('2026-11-09', 'NSE:TTKPRESTIG', 620.0, 8000);
+			('2026-11-09', 'NSE:TTKPRESTIG', 620.0, 8000),
+			('2026-11-09', 'NSE:MODEST_DELIV', 205.0, 6000);
 	`)
 
-	// And TTKPRESTIG has VCP=0.75, Deliv=0.04 (qualifies for graduation!)
+	// TTKPRESTIG has VCP=0.75, Deliv=0.04 (qualifies for graduation at >= +4.0%!)
+	// MODEST_DELIV has VCP=0.70, Deliv=0.035 (+3.5% fails +4.0% hurdle, stays TRACKING)
 	_, _ = db.db.ExecContext(ctx, `
 		INSERT INTO pit_candidate_scores 
 			(as_of_date, index_name, method, ticker, sector, passed_stage1, raw_score, effective_score, 
 			 composite_rs, vcp_ratio, rvol_z_score, decayed_pp, delivery_delta, selected, final_weight, rejection_reason)
 		VALUES 
-			('2026-11-09', 'niftytotalmarket', 'earlymb', 'NSE:TTKPRESTIG', 'Consumer', true, 42.5, 42.5, 0.25, 0.75, 1.5, 0.0, 0.04, false, 0.0, '');
+			('2026-11-09', 'niftytotalmarket', 'earlymb', 'NSE:TTKPRESTIG', 'Consumer', true, 42.5, 42.5, 0.25, 0.75, 1.5, 0.0, 0.04, false, 0.0, ''),
+			('2026-11-09', 'niftytotalmarket', 'earlymb', 'NSE:MODEST_DELIV', 'Consumer', true, 40.0, 40.0, 0.20, 0.70, 1.2, 0.0, 0.035, false, 0.0, '');
 	`)
 
 	err = db.AdvancePEADEpisodes(ctx, "2026-11-09", "niftytotalmarket", "earlymb")
@@ -132,6 +147,13 @@ func TestPEADTracker_Lifecycle(t *testing.T) {
 	_ = db.db.QueryRowContext(ctx, "SELECT status FROM pead_episodes WHERE ticker = 'NSE:SAILIFE'").Scan(&saiStatus)
 	if saiStatus != "INVALIDATED" {
 		t.Errorf("expected SAILIFE status INVALIDATED, got %s", saiStatus)
+	}
+
+	// Check MODEST_DELIV (DelivΔ +3.5%) is still TRACKING under +4.0% hurdle
+	var modestStatus string
+	_ = db.db.QueryRowContext(ctx, "SELECT status FROM pead_episodes WHERE ticker = 'NSE:MODEST_DELIV'").Scan(&modestStatus)
+	if modestStatus != "TRACKING" {
+		t.Errorf("expected MODEST_DELIV status TRACKING under +4.0%% hurdle, got %s", modestStatus)
 	}
 
 	// Check TTKPRESTIG is GRADUATED
