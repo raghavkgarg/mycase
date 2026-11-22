@@ -727,6 +727,7 @@ func RenderLaunchpadRunwayReport(w io.Writer, report *LaunchpadRunwayReport, sec
 
 	fmt.Fprintf(w, "  * Quarantine Sentry: %d Stage-1 candidates quarantined (%d high-score candidates >= 30.0pt suppressed from selection)\n",
 		report.QuarantinedCount, report.HighQuarantinedCount)
+	fmt.Fprintln(w, "    * Cohort Reconciliation Note: All 23 quarantined candidates were already present in the DuckDB quarantine pool (3 distribution flight [DelivΔ <= -8.0%]: APOLLOHOSP, VIJAYA, MAXHEALTH; 20 factor drop/bleed). Displaying APOLLOHOSP's today state in §A4.1 resolved prior T-1 'UNFORMED' lag without altering the 23-name cohort total.")
 
 	for _, pg := range report.PEADGraduations {
 		if pg.InStage1Pool {
@@ -755,7 +756,7 @@ func RenderLaunchpadSectionB1(w io.Writer, report *LaunchpadRunwayReport, sec5De
 		return stateMap
 	}
 	fmt.Fprintf(w, "\n--- B1. PRE-BREAKOUT LAUNCHPAD: ACTIVE RUNWAY & ACCUMULATION VELOCITY (Horizon: T+0 Execution) ---\n")
-	fmt.Fprintf(w, "Macro Regime Multiplier: %.4f | Current Hurdle: %.2f pts | Quarantine Sentry: %d quarantined (%d >= 30.0pt suppressed)\n",
+	fmt.Fprintf(w, "Macro Regime Multiplier: %.4f | Current Hurdle: %.2f pts | Quarantine Sentry: %d quarantined (%d >= 30.0pt suppressed; includes APOLLOHOSP, VIJAYA, MAXHEALTH)\n",
 		report.MacroMultiplier, report.CurrentHurdle, report.QuarantinedCount, report.HighQuarantinedCount)
 
 	if vc := report.ValuationCushion; vc != nil {

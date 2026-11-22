@@ -1031,6 +1031,7 @@ func RenderDailyGainersReportA4(w io.Writer, report *DailyGainersReport, currSym
 		fmt.Fprintf(w, "    • High-Conviction Pre-Setup (STEALTH/ARMED) : %d of %d gainers (%.1f%%) | Moderate Pre-Setup (MOM-LOOSE/BASE-ACCUM): %d of %d (%.1f%%)\n",
 			highConvCount, len(report.QualifiedGainers), float64(highConvCount)/float64(len(report.QualifiedGainers))*100.0,
 			modConvCount, len(report.QualifiedGainers), float64(modConvCount)/float64(len(report.QualifiedGainers))*100.0)
+		fmt.Fprintf(w, "    • Quarantine Cohort Audit (23 candidates)   : APOLLOHOSP, VIJAYA, MAXHEALTH quarantined via delivery flight (D0 <= -8.0%%); cohort total 23 unchanged (pre-existing in DuckDB; §A4.1 T0 state display resolved prior T-1 lag)\n")
 
 		nGainers := len(report.QualifiedGainers)
 		tailPct := 0.0

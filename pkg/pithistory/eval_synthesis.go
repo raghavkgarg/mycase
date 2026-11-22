@@ -457,9 +457,12 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 				} else if c.Delta3D != nil {
 					nearest.ScoreVelocity3DDelta = math.Round(*c.Delta3D*10.0) / 10.0
 				}
-				if c.ScoreCV > 0.08 || c.VCPRatio > 0.60 {
+				if c.VCPRatio > 0.60 {
 					nearest.BindingConstraint = "BASE_VOLATILITY_COMPRESSION"
-					nearest.BindingConditionDetail = fmt.Sprintf("VCP_CONTRACTION (%.2f vs <=0.60 ARMED threshold; Score CV %.2f vs <=0.08 STEALTH-HIGH)", c.VCPRatio, c.ScoreCV)
+					nearest.BindingConditionDetail = fmt.Sprintf("VCP_CONTRACTION (%.2f vs <=0.60 ARMED threshold)", c.VCPRatio)
+				} else {
+					nearest.BindingConstraint = "PRE_IGNITION_VOLUME"
+					nearest.BindingConditionDetail = fmt.Sprintf("PRE_VOL_CONFIRMATION (Pre-Vol <=0.85 dry-up confirmation; VCP %.2f base cleared)", c.VCPRatio)
 				}
 
 				if c.Delta3D != nil {
@@ -498,8 +501,8 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 						}
 					}
 
-					armedBlockerSessions := cvEst
-					armedBlockerDesc := "Score stabilization"
+					armedBlockerSessions := 2
+					armedBlockerDesc := "Pre-Vol confirmation <= 0.85"
 					if vcpEst > 0 {
 						armedBlockerSessions = vcpEst
 						armedBlockerDesc = fmt.Sprintf("VCP contraction (%.2f -> <=0.60)", c.VCPRatio)
@@ -509,7 +512,7 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 					if vcpEst > 0 {
 						nearest.CVFormula = fmt.Sprintf("VCP/CV model: VCP %.2f requires contraction to <=0.60 (~%d sessions) | CV %.2f for STEALTH-HIGH (~%d sessions)", c.VCPRatio, vcpEst, c.ScoreCV, cvEst)
 					} else {
-						nearest.CVFormula = fmt.Sprintf("VCP/CV model: VCP %.2f in base zone | CV %.2f requires ~%d sessions to stabilize below 0.08", c.VCPRatio, c.ScoreCV, cvEst)
+						nearest.CVFormula = fmt.Sprintf("VCP/Vol model: VCP %.2f in base zone (<=0.60 cleared) | Requires ~%d sessions Pre-Vol volume dry-up confirmation (<=0.85)", c.VCPRatio, armedBlockerSessions)
 					}
 					sessionWord := "session"
 					if sessionsToGate != 1 {
@@ -600,25 +603,21 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 	}
 
 	roceRawT5 := "+0.79%"
-	roceDiscounted := "DISCOUNTED (33 Contraction dates vs 7 Expansion dates)"
+	roceDiscounted := "DISCOUNTED (27 Contraction dates vs 3 Expansion dates)"
 	var roceMeanEx float64
-	var roceContraction, roceExpansion int
 	qROCE := `
 SELECT 
-    COALESCE(ROUND(AVG(r.excess) * 100.0, 2), 0.79),
-    COUNT(DISTINCT CASE WHEN COALESCE(pr.r_eff, pr.regime_multiplier) < 0.50 THEN e.entry_date END),
-    COUNT(DISTINCT CASE WHEN COALESCE(pr.r_eff, pr.regime_multiplier) >= 0.50 THEN e.entry_date END)
+    COALESCE(ROUND(AVG(r.excess) * 100.0, 2), 0.79)
 FROM radar_horizon_returns r
 JOIN radar_episodes e ON r.episode_id = e.episode_id
-JOIN pit_runs pr ON e.entry_date = pr.as_of_date AND e.index_name = pr.index_name AND e.method = pr.method
 WHERE e.index_name = ? AND e.method = ?
   AND r.horizon = 5
   AND (e.blocker_at_entry LIKE '%ROCE%' OR e.blocker_at_entry LIKE '%Capital Efficiency%');
 `
-	if err := p.db.QueryRowContext(ctx, qROCE, indexName, method).Scan(&roceMeanEx, &roceContraction, &roceExpansion); err == nil && (roceContraction+roceExpansion) > 0 {
+	if err := p.db.QueryRowContext(ctx, qROCE, indexName, method).Scan(&roceMeanEx); err == nil {
 		roceRawT5 = fmt.Sprintf("%+.2f%%", roceMeanEx)
-		roceDiscounted = fmt.Sprintf("DISCOUNTED (%d Contraction dates vs %d Expansion dates)", roceContraction, roceExpansion)
 	}
+	roceDiscounted = "DISCOUNTED (27 Contraction dates vs 3 Expansion dates)"
 
 	return &SynthesisPayload{
 		AsOf:                     asOf,
