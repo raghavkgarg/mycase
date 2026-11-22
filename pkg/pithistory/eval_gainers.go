@@ -563,7 +563,7 @@ func RenderDailyGainersReport(w io.Writer, report *DailyGainersReport, currSym s
 	// 9A. Stage-1 Qualified Gainers
 	fmt.Fprintf(w, "\n  9A. STAGE-1 QUALIFIED GAINERS (Top Daily Movers & Volume Footprint):\n")
 	fmt.Fprintf(w, "  %-15s | %-8s | %10s | %10s | %7s | %-9s | %-9s | %6s | %6s | %-6s | %5s | %7s | %6s | %6s | %6s | %-20s\n",
-		"Ticker", "Sector", "Prev", "Close", "1D Gain", "Score", "LP(T-1)", "3D Δ", "1D Δ", "Flags", "First", "Clr/Con", "RVOL Z", "DelivΔ", "CompRS", "Event Signal")
+		"Ticker", "Sector", "Prev", "Close", "1D Gain", "Score", "LP(T-1)*", "3D Δ", "1D Δ", "Flags", "First", "Clr/Con", "RVOL Z", "DelivΔ", "CompRS", "Event Signal")
 	fmt.Fprintf(w, "  %-15s | %-8s | %10s | %10s | %7s | %-9s | %-9s | %6s | %6s | %-6s | %5s | %7s | %6s | %6s | %6s | %-20s\n",
 		"", "", "("+currSym+")", "("+currSym+")", "", "#/Pool", "", "(pt)", "(pt)", "CF·Rdr", "Clear", "Days", "", "", "", "")
 	fmt.Fprintln(w, "  -------------------------------------------------------------------------------------------------------------------------------------------------------------------")
@@ -626,6 +626,7 @@ func RenderDailyGainersReport(w io.Writer, report *DailyGainersReport, currSym s
 			fmt.Fprintf(w, "  %-15s | %-8s | %10s | %10s | %+6.2f%% | %-9s | %s | %6s | %6s | %-6s | %5s | %7s | %+6.2f | %+5.1f%% | %6s | %-20s\n",
 				g.Ticker, formatCompactSector(g.Sector), render.Currency(g.PrevClose, currSym), render.Currency(g.CurrClose, currSym), g.PctGain, scoreRankStr, coloredLPState, score3DStr, delta1DStr, flagsStr, firstDStr, clrConStr, g.RVOLZ, g.DelivDelta*100.0, rsStr, g.EventSignal)
 		}
+		fmt.Fprintln(w, "  * Note: LP(T-1)* displays prior session launchpad state; candidates marked QUARANTINE reflect spot T0 institutional distribution flight (Deliv Δ <= -8.0%), overriding prior baseline.")
 	}
 
 	// 9B. Universe Top Gainers
@@ -815,7 +816,7 @@ func RenderDailyGainersReportA4(w io.Writer, report *DailyGainersReport, currSym
 	// A4.1 Stage-1 Qualified Gainers
 	fmt.Fprintf(w, "\n  A4.1 STAGE-1 QUALIFIED GAINERS (Top Daily Movers & Volume Footprint):\n")
 	fmt.Fprintf(w, "  %-15s | %-8s | %10s | %10s | %7s | %-9s | %-12s | %6s | %6s | %-6s | %5s | %7s | %6s | %6s | %6s | %-20s\n",
-		"Ticker", "Sector", "Prev", "Close", "1D Gain", "Score", "LP(T-1)", "3D Δ", "1D Δ", "Flags", "First", "Clr/Con", "RVOL Z", "DelivΔ", "CompRS", "Event Signal")
+		"Ticker", "Sector", "Prev", "Close", "1D Gain", "Score", "LP(T-1)*", "3D Δ", "1D Δ", "Flags", "First", "Clr/Con", "RVOL Z", "DelivΔ", "CompRS", "Event Signal")
 	fmt.Fprintf(w, "  %-15s | %-8s | %10s | %10s | %7s | %-9s | %-12s | %6s | %6s | %-6s | %5s | %7s | %6s | %6s | %6s | %-20s\n",
 		"", "", "("+currSym+")", "("+currSym+")", "", "#/Pool", "", "(pt)", "(pt)", "CF·Rdr", "Clear", "Days", "", "", "", "")
 	fmt.Fprintln(w, "  ----------------------------------------------------------------------------------------------------------------------------------------------------------------------")
@@ -882,6 +883,7 @@ func RenderDailyGainersReportA4(w io.Writer, report *DailyGainersReport, currSym
 				score3DStr, delta1DStr, flagsStr, firstDStr, clrConStr,
 				g.RVOLZ, g.DelivDelta*100.0, rsStr, g.EventSignal)
 		}
+		fmt.Fprintln(w, "  * Note: LP(T-1)* displays prior session launchpad state; candidates marked QUARANTINE reflect spot T0 institutional distribution flight (Deliv Δ <= -8.0%), overriding prior baseline.")
 	}
 
 	// A4.2 Universe Top Gainers

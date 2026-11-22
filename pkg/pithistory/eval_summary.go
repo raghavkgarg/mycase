@@ -1144,6 +1144,30 @@ func formatCompactAccumWatch(lpAccum string, maxWidth int) string {
 	return lpAccum
 }
 
+// formatDeclinersCatch ensures the decliners catch phrase fits within maxWidth without truncating the sentence ending.
+func formatDeclinersCatch(outflowsClean string, maxWidth int) string {
+	base := fmt.Sprintf("(%s) to catch", outflowsClean)
+	if visibleRuneLen(base) <= maxWidth {
+		return base
+	}
+	items := strings.Split(outflowsClean, ", ")
+	for k := len(items) - 1; k >= 1; k-- {
+		restCount := len(items) - k
+		candidate := fmt.Sprintf("(%s, +%d) to catch", strings.Join(items[:k], ", "), restCount)
+		if visibleRuneLen(candidate) <= maxWidth {
+			return candidate
+		}
+	}
+	if len(items) > 0 {
+		restCount := len(items) - 1
+		candidate := fmt.Sprintf("(%s, +%d) to catch", items[0], restCount)
+		if visibleRuneLen(candidate) <= maxWidth {
+			return candidate
+		}
+	}
+	return base
+}
+
 // parseCoilList parses actionable coils into concise "TICKER Xd" items.
 func parseCoilList(coils string) []string {
 	if coils == "" || coils == "None meeting criteria" {
@@ -1348,7 +1372,7 @@ func RenderExecutiveSummaryReport(w io.Writer, report *ExecutiveSummaryReport) {
 		outflowsStr = "Dynamic outflows"
 	}
 	outflowsClean := strings.ReplaceAll(strings.ReplaceAll(outflowsStr, " (", " "), ")", "")
-	declinersCatch := fmt.Sprintf("(%s) to catch", outflowsClean)
+	declinersCatch := formatDeclinersCatch(outflowsClean, 46)
 
 	// Stage 4 telemetry (Section 7 Launchpad states & breakdown)
 	lpStrong := report.LaunchpadStrong
@@ -1627,7 +1651,7 @@ func RenderSectionA3(w io.Writer, report *ExecutiveSummaryReport) {
 		outflowsStr = "Dynamic outflows"
 	}
 	outflowsClean := strings.ReplaceAll(strings.ReplaceAll(outflowsStr, " (", " "), ")", "")
-	declinersCatch := fmt.Sprintf("(%s) to catch", outflowsClean)
+	declinersCatch := formatDeclinersCatch(outflowsClean, 46)
 
 	// Stage 1 telemetry (Section 7 Launchpad states & breakdown)
 	lpStrong := report.LaunchpadStrong

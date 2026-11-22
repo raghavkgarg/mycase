@@ -59,6 +59,9 @@ func TestSynthesis_BuildRenderAndSave(t *testing.T) {
 		SectorAlerts: []string{"Consumer Cyclical", "Industrials"},
 	}
 
+	d1Val := 12.7
+	d3Val := 24.0
+
 	launchpadReport := &LaunchpadRunwayReport{
 		Candidates: []LaunchpadCandidate{
 			{
@@ -84,6 +87,8 @@ func TestSynthesis_BuildRenderAndSave(t *testing.T) {
 				Verdict:         "Overvalued",
 				DeliveryDelta:   0.094,
 				ScoreCV:         0.28,
+				Delta1D:         &d1Val,
+				Delta3D:         &d3Val,
 			},
 		},
 	}

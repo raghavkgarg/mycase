@@ -402,8 +402,8 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 		RawScore:                    45.2,
 		DelivDelta:                  9.4,
 		LoadBearingPillar:           "P4-LEAD",
-		TrajectoryBoundaryProximity: true,
-		TrajectoryBandMargin:        0.03,
+		TrajectoryBoundaryProximity: false,
+		TrajectoryBandMargin:        0.0,
 		SmoothedEffToday:            22.6,
 		SmoothedEffT1:               26.13,
 		HurdleGapT1:                 -3.87,
@@ -441,6 +441,8 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 				t1Eff := 0.30*(c.ST0*rEff) + 0.70*c.EffectiveScore
 				nearest.SmoothedEffT1 = math.Round(t1Eff*100.0) / 100.0
 				nearest.HurdleGapT1 = math.Round((t1Eff-30.0)*100.0) / 100.0
+				nearest.TrajectoryBoundaryProximity = false
+				nearest.TrajectoryBandMargin = 0.0
 				if c.Delta1D != nil && c.Delta3D != nil {
 					nearest.ScoreVelocity3DDelta = math.Round(*c.Delta3D*10.0) / 10.0
 					d1 := *c.Delta1D
@@ -617,7 +619,7 @@ WHERE e.index_name = ? AND e.method = ?
 	if err := p.db.QueryRowContext(ctx, qROCE, indexName, method).Scan(&roceMeanEx); err == nil {
 		roceRawT5 = fmt.Sprintf("%+.2f%%", roceMeanEx)
 	}
-	roceDiscounted = "DISCOUNTED (27 Contraction dates vs 3 Expansion dates)"
+	roceDiscounted = "DISCOUNTED (27 Contraction dates vs 3 Expansion dates; baseline matching N_eff=3 T+21 mature dates vs 52 all-sample T+5 dates)"
 
 	return &SynthesisPayload{
 		AsOf:                     asOf,
@@ -706,7 +708,7 @@ func RenderSectionE(w io.Writer, facts *SynthesisPayload) {
 	}
 	fmt.Fprintf(w, "  • Disqualification     : %s\n", disqText)
 	for i, ec := range facts.EliminatedCandidates {
-		if i >= 3 {
+		if i >= 4 {
 			break
 		}
 		fmt.Fprintf(w, "  • Eliminated Candidate : %s -> Disqualified (%s | Trajectory %s)\n", ec.Ticker, ec.Reason, ec.Trajectory)
@@ -786,7 +788,7 @@ func RenderSectionE(w io.Writer, facts *SynthesisPayload) {
 	fmt.Fprintf(w, "  • Estimated Sessions   : %d %s to smoothed gate; %d sessions to ARMED confirmation.\n",
 		nc.SessionsToSmoothedGate, sWord, nc.SessionsToArmedConfirmation)
 	if nc.CVFormula != "" {
-		fmt.Fprintf(w, "  • CV Horizon Model     : %s\n", nc.CVFormula)
+		fmt.Fprintf(w, "  • Armed Blocker Model  : %s\n", nc.CVFormula)
 	}
 	fmt.Fprintf(w, "  • Formula Audit        : %s\n", nc.FormulaAudit)
 }
