@@ -659,7 +659,7 @@ func RenderLaunchpadRunwayReport(w io.Writer, report *LaunchpadRunwayReport, sec
 	fmt.Fprintln(w, "  • MOM-LOOSE       : Comp RS >= +30.0% & VCP > 0.85 (high RS but base expanding/loose)")
 	fmt.Fprintln(w, "  • VELOCITY-POP    : 1D Δ >= 4.0pt & (VCP > 0.85 OR Deliv Δ < +2.0%) (score pop without base tightness)")
 	fmt.Fprintln(w, "  • BASE-ACCUM      : VCP <= 0.85 (developing structure)")
-	fmt.Fprintln(w, "  • QUARANTINE      : Score drop <= -4.0pt in 1D or <= -8.0pt in 3D (suppressed from selection)")
+	fmt.Fprintln(w, "  • QUARANTINE      : Deliv Δ <= -8.0% (distribution flight) OR Score drop <= -4.0pt in 1D / <= -8.0pt in 3D (tight coil VCP<=0.75 & Deliv>0 exempts moderate 1D dips > -10pt)")
 	fmt.Fprintln(w, "  • UNFORMED        : VCP > 0.85 without momentum")
 	fmt.Fprintln(w)
 
@@ -880,12 +880,12 @@ func RenderLaunchpadSectionB1(w io.Writer, report *LaunchpadRunwayReport, sec5De
 		fmt.Fprintln(w, "  • MOM-LOOSE       : Comp RS >= +30.0% & VCP > 0.85 (high RS but base expanding/loose)")
 		fmt.Fprintln(w, "  • VELOCITY-POP    : 1D Δ >= 4.0pt & (VCP > 0.85 OR Deliv Δ < +2.0%) (score pop without base tightness)")
 		fmt.Fprintln(w, "  • BASE-ACCUM      : VCP <= 0.85 (developing structure)")
-		fmt.Fprintln(w, "  • QUARANTINE      : Score drop <= -4.0pt in 1D or <= -8.0pt in 3D (suppressed from selection)")
+		fmt.Fprintln(w, "  • QUARANTINE      : Deliv Δ <= -8.0% (distribution flight) OR Score drop <= -4.0pt in 1D / <= -8.0pt in 3D (tight coil VCP<=0.75 & Deliv>0 exempts moderate 1D dips > -10pt)")
 		fmt.Fprintln(w, "  • UNFORMED        : VCP > 0.85 without momentum")
 	} else {
 		// Compact Taxonomy Footer
 		fmt.Fprintln(w, "  * State Taxonomy: ARMED (VCP<=0.60/0.65, Deliv>=+6%, PreVol<=0.85, rising) | COIL-COMPRESS (VCP<=0.45) | STEALTH (Deliv>=+8%, VCP<=0.85) |")
-		fmt.Fprintln(w, "    BASE-STRONG (RS>=+30%, VCP<=0.85) | MOM-LOOSE (RS>=+30%, VCP>0.85) | BASE-ACCUM (VCP<=0.85) | QUARANTINE (1D<=-4pt or 3D<=-8pt).")
+		fmt.Fprintln(w, "    BASE-STRONG (RS>=+30%, VCP<=0.85) | MOM-LOOSE (RS>=+30%, VCP>0.85) | BASE-ACCUM (VCP<=0.85) | QUARANTINE (Deliv<=-8.0% or 1D<=-4pt/3D<=-8pt with tight coil exemption).")
 	}
 
 	return stateMap

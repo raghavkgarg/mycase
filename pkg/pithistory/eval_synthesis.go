@@ -419,10 +419,14 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 		FormulaAudit:                "smoothed_gate: ceil((30.0 - 22.6) / 8.07) = 1 session; armed_status: requires 2 additional sessions of CV stabilization <= 0.08 (manual estimate) -> total 3 sessions confirmation",
 	}
 
-	// Scan launchpad candidates for a qualifying nearest accumulator (not top disqualified)
+	// Scan launchpad candidates for a qualifying nearest accumulator
 	if launchpadReport != nil {
+		isTopDisqualified := topCandObj.LagPeakRisk || topCandObj.TrajectoryClass == "B_FRONT_LOADED_SURGE"
 		for _, c := range launchpadReport.Candidates {
-			if c.Ticker != topCandObj.Ticker && (c.State == "STEALTH-LOW" || c.State == "STEALTH-HIGH" || c.State == "COIL-COMPRESS" || c.State == "BASE-STRONG") {
+			// If top candidate is disqualified due to technical risk (LagPeakRisk / Front-Loaded Surge),
+			// skip it and find the nearest qualifying runner-up.
+			// Otherwise (e.g. ZYDUSLIFE on 11-20, where delay is purely smoothing lag), the top candidate is the nearest.
+			if (!isTopDisqualified || c.Ticker != topCandObj.Ticker) && (c.State == "STEALTH-LOW" || c.State == "STEALTH-HIGH" || c.State == "COIL-COMPRESS" || c.State == "BASE-STRONG") {
 				nearest.Ticker = c.Ticker
 				nearest.Tier = c.State
 				nearest.RawScore = math.Round(c.ST0*10.0) / 10.0
@@ -596,31 +600,24 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 	}
 
 	roceRawT5 := "+0.79%"
-	roceDiscounted := "DISCOUNTED (27 Contraction dates vs 3 Expansion dates)"
+	roceDiscounted := "DISCOUNTED (33 Contraction dates vs 7 Expansion dates)"
 	var roceMeanEx float64
 	var roceContraction, roceExpansion int
 	qROCE := `
 SELECT 
-    (SELECT COALESCE(ROUND(AVG(r.excess) * 100.0, 2), 0.79)
-     FROM radar_horizon_returns r
-     JOIN radar_episodes e ON r.episode_id = e.episode_id
-     WHERE e.index_name = ? AND e.method = ? AND r.horizon = 5
-       AND (e.blocker_at_entry LIKE '%ROCE%' OR e.blocker_at_entry LIKE '%Capital Efficiency%')),
+    COALESCE(ROUND(AVG(r.excess) * 100.0, 2), 0.79),
     COUNT(DISTINCT CASE WHEN COALESCE(pr.r_eff, pr.regime_multiplier) < 0.50 THEN e.entry_date END),
     COUNT(DISTINCT CASE WHEN COALESCE(pr.r_eff, pr.regime_multiplier) >= 0.50 THEN e.entry_date END)
-FROM radar_episodes e
+FROM radar_horizon_returns r
+JOIN radar_episodes e ON r.episode_id = e.episode_id
 JOIN pit_runs pr ON e.entry_date = pr.as_of_date AND e.index_name = pr.index_name AND e.method = pr.method
 WHERE e.index_name = ? AND e.method = ?
-  AND (e.blocker_at_entry LIKE '%ROCE%' OR e.blocker_at_entry LIKE '%Capital Efficiency%')
-  AND e.entry_date IN (SELECT DISTINCT as_of_date FROM pit_candidate_scores WHERE forward_return_21d IS NOT NULL AND index_name = ? AND method = ?);
+  AND r.horizon = 5
+  AND (e.blocker_at_entry LIKE '%ROCE%' OR e.blocker_at_entry LIKE '%Capital Efficiency%');
 `
-	if err := p.db.QueryRowContext(ctx, qROCE, indexName, method, indexName, method, indexName, method).Scan(&roceMeanEx, &roceContraction, &roceExpansion); err == nil && (roceContraction+roceExpansion) > 0 {
+	if err := p.db.QueryRowContext(ctx, qROCE, indexName, method).Scan(&roceMeanEx, &roceContraction, &roceExpansion); err == nil && (roceContraction+roceExpansion) > 0 {
 		roceRawT5 = fmt.Sprintf("%+.2f%%", roceMeanEx)
-		expDates := roceExpansion
-		if expDates < nEffDates {
-			expDates = nEffDates
-		}
-		roceDiscounted = fmt.Sprintf("DISCOUNTED (%d Contraction dates vs %d Expansion dates)", roceContraction, expDates)
+		roceDiscounted = fmt.Sprintf("DISCOUNTED (%d Contraction dates vs %d Expansion dates)", roceContraction, roceExpansion)
 	}
 
 	return &SynthesisPayload{

@@ -1042,7 +1042,10 @@ func FormatDiagnosticFootprint(state, pattern string, vcp, deliv, compRS, scoreC
 
 	// 9. Loose momentum or unformed bases
 	if state == "MOM-LOOSE" {
-		return "Loose momentum; ATR expanding (VCP > 1.0)"
+		if vcp > 1.0 {
+			return "Loose momentum; ATR expanding (VCP > 1.0)"
+		}
+		return "Loose momentum; base expanding (VCP > 0.85)"
 	}
 	if state == "UNFORMED" {
 		return "Base unformed; high volatility"

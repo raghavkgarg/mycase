@@ -725,8 +725,7 @@ LIMIT 1;
 			  AND curr.raw_score > 0.0
 			  AND prev.raw_score > 0.0
 			  AND curr.raw_score - prev.raw_score >= 4.0
-			ORDER BY (curr.raw_score - prev.raw_score) DESC
-			LIMIT 2;
+			ORDER BY (curr.raw_score - prev.raw_score) DESC;
 		`, latestRun.AsOfDate, prevRun.AsOfDate, indexName, method)
 		var gainers []string
 		if gErr == nil {
@@ -759,8 +758,7 @@ LIMIT 1;
 			  AND curr.raw_score > 0.0
 			  AND prev.raw_score > 0.0
 			  AND curr.raw_score - prev.raw_score <= -4.0
-			ORDER BY (curr.raw_score - prev.raw_score) ASC
-			LIMIT 2;
+			ORDER BY (curr.raw_score - prev.raw_score) ASC;
 		`, latestRun.AsOfDate, prevRun.AsOfDate, indexName, method)
 		var decliners []string
 		if dErr == nil {
@@ -802,7 +800,11 @@ LIMIT 1;
 		report.TopInflows = strings.Join(gainers, ", ")
 		report.TopOutflows = strings.Join(decliners, ", ")
 		if len(decliners) > 0 {
-			report.ScoreShiftNote = fmt.Sprintf("Outflows noted in %s", strings.Join(decliners, ", "))
+			noteDecliners := decliners
+			if len(noteDecliners) > 2 {
+				noteDecliners = noteDecliners[:2]
+			}
+			report.ScoreShiftNote = fmt.Sprintf("Outflows noted in %s", strings.Join(noteDecliners, ", "))
 		} else {
 			report.ScoreShiftNote = "Score distributions dynamic"
 		}

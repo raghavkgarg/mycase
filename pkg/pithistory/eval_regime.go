@@ -258,24 +258,24 @@ func RenderRegimeSectionC5(w io.Writer, report *RegimeSentryReport, fullHistory 
 
 	if fullHistory || len(report.Runs) <= 17 {
 		for _, r := range report.Runs {
-			fmt.Fprintf(w, "%-10s | %-3s | %-6s | %6.4f | %5.1fpt | %7d | %-9s | %11d | %9d | %8d | %9d | %4.1f%% | %5.1f%% | %s\n",
-				r.AsOfDate, r.Policy, r.RRawStr, r.REff, r.Hurdle, r.Stage1Count, r.HrdlPassStr, r.AllocDrops, r.HystKept, r.SelectedCount, r.BelowBarCount, r.EqWeight*100.0, r.CashWeight*100.0, r.DataStatus)
+			fmt.Fprintf(w, "%-10s | %-3s | %-6s | %6.4f | %-7s | %7d | %-9s | %11d | %9d | %8d | %9d | %4.1f%% | %5.1f%% | %s\n",
+				r.AsOfDate, r.Policy, r.RRawStr, r.REff, fmt.Sprintf("%.2fpt", r.Hurdle), r.Stage1Count, r.HrdlPassStr, r.AllocDrops, r.HystKept, r.SelectedCount, r.BelowBarCount, r.EqWeight*100.0, r.CashWeight*100.0, r.DataStatus)
 		}
 	} else {
 		// Anchors: first 2 runs
 		for i := 0; i < 2; i++ {
 			r := report.Runs[i]
 			status := r.DataStatus + " [Anchor]"
-			fmt.Fprintf(w, "%-10s | %-3s | %-6s | %6.4f | %5.1fpt | %7d | %-9s | %11d | %9d | %8d | %9d | %4.1f%% | %5.1f%% | %s\n",
-				r.AsOfDate, r.Policy, r.RRawStr, r.REff, r.Hurdle, r.Stage1Count, r.HrdlPassStr, r.AllocDrops, r.HystKept, r.SelectedCount, r.BelowBarCount, r.EqWeight*100.0, r.CashWeight*100.0, status)
+			fmt.Fprintf(w, "%-10s | %-3s | %-6s | %6.4f | %-7s | %7d | %-9s | %11d | %9d | %8d | %9d | %4.1f%% | %5.1f%% | %s\n",
+				r.AsOfDate, r.Policy, r.RRawStr, r.REff, fmt.Sprintf("%.2fpt", r.Hurdle), r.Stage1Count, r.HrdlPassStr, r.AllocDrops, r.HystKept, r.SelectedCount, r.BelowBarCount, r.EqWeight*100.0, r.CashWeight*100.0, status)
 		}
 		omitted := len(report.Runs) - 2 - 15
 		fmt.Fprintf(w, "... (%d intermediate 100%%-cash contraction sessions omitted in daily view; pass --full-history for all %d runs) ...\n", omitted, len(report.Runs))
 		// Trailing 16 runs
 		for i := len(report.Runs) - 16; i < len(report.Runs); i++ {
 			r := report.Runs[i]
-			fmt.Fprintf(w, "%-10s | %-3s | %-6s | %6.4f | %5.1fpt | %7d | %-9s | %11d | %9d | %8d | %9d | %4.1f%% | %5.1f%% | %s\n",
-				r.AsOfDate, r.Policy, r.RRawStr, r.REff, r.Hurdle, r.Stage1Count, r.HrdlPassStr, r.AllocDrops, r.HystKept, r.SelectedCount, r.BelowBarCount, r.EqWeight*100.0, r.CashWeight*100.0, r.DataStatus)
+			fmt.Fprintf(w, "%-10s | %-3s | %-6s | %6.4f | %-7s | %7d | %-9s | %11d | %9d | %8d | %9d | %4.1f%% | %5.1f%% | %s\n",
+				r.AsOfDate, r.Policy, r.RRawStr, r.REff, fmt.Sprintf("%.2fpt", r.Hurdle), r.Stage1Count, r.HrdlPassStr, r.AllocDrops, r.HystKept, r.SelectedCount, r.BelowBarCount, r.EqWeight*100.0, r.CashWeight*100.0, r.DataStatus)
 		}
 	}
 

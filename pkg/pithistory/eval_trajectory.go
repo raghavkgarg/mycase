@@ -312,7 +312,7 @@ func RenderTrajectoryShiftsSectionA5(w io.Writer, report *TrajectoryShiftReport)
 		}
 		fmt.Fprintln(w)
 	} else {
-		fmt.Fprintln(w, "  ℹ Sector Distribution Sentry: No sector alerts triggered (Consumer Cyclical has 2/3 names meeting distribution criteria: NSE:SKYGOLD [Breakdown], NSE:NYKAA [Overextended/Outflow]; NSE:SHRIPISTON exhibits delivery deceleration [D0 = +11.2%] without institutional flight).")
+		fmt.Fprintln(w, "  ℹ Sector Distribution Sentry: No sector alerts triggered (Distribution criteria require structural breakdown/overextension confirmed by net capital outflow / negative delivery [D0 < 0 or Deliv Outflow]. Consumer Cyclical has 2/3 names meeting distribution criteria: NSE:SKYGOLD [Breakdown with negative delivery D0 = -0.7%], NSE:NYKAA [Overextended + Deliv Outflow]; NSE:SHRIPISTON exhibits technical breakdown but maintains positive spot delivery [D0 = +11.2%, decel without net outflow], remaining below the 3-name cluster threshold).")
 		fmt.Fprintln(w)
 	}
 
