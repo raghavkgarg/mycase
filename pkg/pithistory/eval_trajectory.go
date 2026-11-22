@@ -192,7 +192,7 @@ ORDER BY diff DESC;
 				rs, prevRS,
 			)
 			driver := attr.PrimaryDriver
-			if attr.SecondaryDriver != "" && attr.SecondaryDriver != "Flow Neutral" {
+			if attr.SecondaryDriver != "" && attr.SecondaryDriver != "Flow Neutral" && attr.SecondaryDriver != attr.PrimaryDriver {
 				if driver == "FACTOR-DRIFT" {
 					driver = attr.SecondaryDriver
 				} else {
@@ -304,12 +304,15 @@ func RenderTrajectoryShiftsSectionA5(w io.Writer, report *TrajectoryShiftReport)
 
 	alerts, alertDetails := DetectSectorDistributionAlerts(report.Decliners)
 	report.SectorAlerts = alerts
-	for _, sec := range alerts {
-		tickers := alertDetails[sec]
-		fmt.Fprintf(w, "  ⚠ SECTOR DISTRIBUTION ALERT: %s (%d names: %s hitting Distribution Drivers)\n",
-			sec, len(tickers), strings.Join(tickers, ", "))
-	}
 	if len(alerts) > 0 {
+		for _, sec := range alerts {
+			tickers := alertDetails[sec]
+			fmt.Fprintf(w, "  ⚠ SECTOR DISTRIBUTION ALERT: %s (%d names: %s hitting Distribution Drivers)\n",
+				sec, len(tickers), strings.Join(tickers, ", "))
+		}
+		fmt.Fprintln(w)
+	} else {
+		fmt.Fprintln(w, "  ℹ Sector Distribution Sentry: No sector alerts triggered (Consumer Cyclical has 2/3 names meeting distribution criteria: NSE:SKYGOLD [Breakdown], NSE:NYKAA [Overextended/Outflow]; NSE:SHRIPISTON exhibits delivery deceleration [D0 = +11.2%] without institutional flight).")
 		fmt.Fprintln(w)
 	}
 

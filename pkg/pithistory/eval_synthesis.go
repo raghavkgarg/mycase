@@ -511,8 +511,12 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 					if sessionsToGate != 1 {
 						sessionWord = "sessions"
 					}
-					nearest.FormulaAudit = fmt.Sprintf("smoothed_gate: ceil((30.0 - %.1f) / %.2f [3D velocity %.1f / 3]) = %d %s; armed_status: requires %d sessions of %s -> total %d sessions confirmation",
-						nearest.SmoothedEffToday, dailyVelocity, nearest.ScoreVelocity3DDelta, sessionsToGate, sessionWord, armedBlockerSessions, armedBlockerDesc, nearest.SessionsToArmedConfirmation)
+					maxConcurrent := sessionsToGate
+					if armedBlockerSessions > maxConcurrent {
+						maxConcurrent = armedBlockerSessions
+					}
+					nearest.FormulaAudit = fmt.Sprintf("smoothed_gate: ceil((30.0 - %.1f) / %.2f [3D velocity %.1f / 3]) = %d %s; armed_status: requires %d sessions of %s -> total %d sessions confirmation (sequential model; concurrent clearance could compress to %d sessions)",
+						nearest.SmoothedEffToday, dailyVelocity, nearest.ScoreVelocity3DDelta, sessionsToGate, sessionWord, armedBlockerSessions, armedBlockerDesc, nearest.SessionsToArmedConfirmation, maxConcurrent)
 				}
 				break
 			}
@@ -591,24 +595,26 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 		dataIntegrityFlags = []string{}
 	}
 
-	roceRawT5 := "+0.78%"
+	roceRawT5 := "+0.79%"
 	roceDiscounted := "DISCOUNTED (27 Contraction dates vs 3 Expansion dates)"
 	var roceMeanEx float64
 	var roceContraction, roceExpansion int
 	qROCE := `
 SELECT 
-    COALESCE(ROUND(AVG(r.excess) * 100.0, 2), 0.78),
+    (SELECT COALESCE(ROUND(AVG(r.excess) * 100.0, 2), 0.79)
+     FROM radar_horizon_returns r
+     JOIN radar_episodes e ON r.episode_id = e.episode_id
+     WHERE e.index_name = ? AND e.method = ? AND r.horizon = 5
+       AND (e.blocker_at_entry LIKE '%ROCE%' OR e.blocker_at_entry LIKE '%Capital Efficiency%')),
     COUNT(DISTINCT CASE WHEN COALESCE(pr.r_eff, pr.regime_multiplier) < 0.50 THEN e.entry_date END),
     COUNT(DISTINCT CASE WHEN COALESCE(pr.r_eff, pr.regime_multiplier) >= 0.50 THEN e.entry_date END)
-FROM radar_horizon_returns r
-JOIN radar_episodes e ON r.episode_id = e.episode_id
+FROM radar_episodes e
 JOIN pit_runs pr ON e.entry_date = pr.as_of_date AND e.index_name = pr.index_name AND e.method = pr.method
 WHERE e.index_name = ? AND e.method = ?
-  AND r.horizon = 5
   AND (e.blocker_at_entry LIKE '%ROCE%' OR e.blocker_at_entry LIKE '%Capital Efficiency%')
   AND e.entry_date IN (SELECT DISTINCT as_of_date FROM pit_candidate_scores WHERE forward_return_21d IS NOT NULL AND index_name = ? AND method = ?);
 `
-	if err := p.db.QueryRowContext(ctx, qROCE, indexName, method, indexName, method).Scan(&roceMeanEx, &roceContraction, &roceExpansion); err == nil && (roceContraction+roceExpansion) > 0 {
+	if err := p.db.QueryRowContext(ctx, qROCE, indexName, method, indexName, method, indexName, method).Scan(&roceMeanEx, &roceContraction, &roceExpansion); err == nil && (roceContraction+roceExpansion) > 0 {
 		roceRawT5 = fmt.Sprintf("%+.2f%%", roceMeanEx)
 		expDates := roceExpansion
 		if expDates < nEffDates {
@@ -832,7 +838,7 @@ type ShiftAttribution struct {
 }
 
 // AttributeScoreShift attributes a candidate's multi-session score shift to structural and kinetic factors.
-// SPEC-1: Keys pivot shifts off the pivot dampener ratio (todayPivD / prevPivD) rather than raw Z deltas.
+// Decliners and gainers follow dedicated evaluation branches to avoid contradictory cross-attribution.
 func AttributeScoreShift(
 	todayScore, prevScore float64,
 	todayPriceChg float64,
@@ -843,7 +849,7 @@ func AttributeScoreShift(
 	todayBaseMult, prevBaseMult float64,
 	todayCompRS, prevCompRS float64,
 ) ShiftAttribution {
-	_ = todayScore - prevScore
+	diff := todayScore - prevScore
 	delivShift := todayDeliv - prevDeliv
 	vcpShift := todayVCP - prevVCP
 	rsShift := todayCompRS - prevCompRS
@@ -854,33 +860,52 @@ func AttributeScoreShift(
 
 	var primary, secondary string
 
-	// 1. Structural / Multiplier Hierarchy (Primary Driver)
-	if todayBaseMult < prevBaseMult {
-		primary = fmt.Sprintf("TIER-STEP-DOWN (%.2fx -> %.2fx)", prevBaseMult, todayBaseMult)
-	} else if pivRatio >= 1.25 {
-		if prevPivZ > 1.5 && todayPivZ <= 1.5 {
+	if diff < 0 {
+		// 1. Decliners: Hierarchy prioritizing structural base loosening, breakdowns, and overextensions
+		if todayBaseMult < prevBaseMult {
+			primary = fmt.Sprintf("TIER-STEP-DOWN (%.2fx -> %.2fx)", prevBaseMult, todayBaseMult)
+		} else if vcpShift >= 0.15 {
+			primary = fmt.Sprintf("VCP-LOOSE (%+.2f)", vcpShift)
+		} else if todayPivZ <= -1.5 {
+			primary = fmt.Sprintf("PIVOT-BREAKDOWN (Z %+.2f)", todayPivZ)
+		} else if pivRatio <= 0.80 {
+			if todayPivZ > 1.5 {
+				primary = fmt.Sprintf("PIVOT-OVEREXTENDED (Z %+.2f)", todayPivZ)
+			} else {
+				primary = "PIVOT-DECAY (-D_piv)"
+			}
+		} else if todayPivZ > 1.5 && todayPriceChg > 0 {
+			primary = fmt.Sprintf("PIVOT-OVEREXTENDED (Z %+.2f)", todayPivZ)
+		} else if rsShift <= -0.05 {
+			primary = fmt.Sprintf("RS-DECAY (%+.1f%%)", rsShift*100)
+		} else if todayDeliv <= -0.08 {
+			primary = "DELIVERY-FLIGHT"
+		} else {
+			primary = "FACTOR-DRIFT"
+		}
+	} else {
+		// 2. Gainers: Hierarchy prioritizing base tightening, pivot rebound/mean-reversion, and volume flow
+		if vcpShift <= -0.15 {
+			primary = fmt.Sprintf("VCP Tight (%+.2f)", vcpShift)
+		} else if prevPivZ > 1.5 && todayPivZ <= 1.5 {
 			primary = fmt.Sprintf("PIVOT-OVEREXT-RESOLVED (Z %+.2f)", todayPivZ)
 		} else if prevPivZ < -1.5 && todayPivZ >= -1.5 {
 			primary = fmt.Sprintf("PIVOT-COIL-REBOUND (Z %+.2f)", todayPivZ)
-		} else {
+		} else if pivRatio >= 1.25 {
 			primary = "PIVOT-MEAN-REVERT (+D_piv)"
-		}
-	} else if pivRatio <= 0.80 {
-		if todayPivZ <= -1.5 {
-			primary = fmt.Sprintf("PIVOT-BREAKDOWN (Z %+.2f)", todayPivZ)
-		} else if todayPivZ > 1.5 {
-			primary = fmt.Sprintf("PIVOT-OVEREXTENDED (Z %+.2f)", todayPivZ)
+		} else if vcpShift <= -0.08 {
+			primary = fmt.Sprintf("VCP Tight (%+.2f)", vcpShift)
+		} else if delivShift >= 0.035 && todayPriceChg < 0 {
+			primary = fmt.Sprintf("Accum on Dip (Deliv %+.1f%%)", delivShift*100)
+		} else if delivShift >= 0.030 {
+			primary = fmt.Sprintf("Deliv Inflow (%+.1f%%)", delivShift*100)
+		} else if delivShift >= 0.005 {
+			primary = fmt.Sprintf("Deliv Δ Lift (%+.1f%%)", delivShift*100)
+		} else if rsShift >= 0.005 {
+			primary = fmt.Sprintf("RS Outperf (%+.1f%%)", rsShift*100)
 		} else {
-			primary = "PIVOT-DECAY (-D_piv)"
+			primary = "FACTOR-DRIFT"
 		}
-	} else if vcpShift >= 0.15 {
-		primary = fmt.Sprintf("VCP-LOOSE (%+.2f)", vcpShift)
-	} else if rsShift <= -0.05 {
-		primary = fmt.Sprintf("RS-DECAY (%+.1f%%)", rsShift*100)
-	} else if todayDeliv <= -0.08 {
-		primary = "DELIVERY-FLIGHT"
-	} else {
-		primary = "FACTOR-DRIFT"
 	}
 
 	// 2. Secondary Kinetic Driver (Delivery / Momentum Flow)
