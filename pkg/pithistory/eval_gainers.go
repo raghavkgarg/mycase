@@ -693,7 +693,7 @@ func RenderDailyGainersReport(w io.Writer, report *DailyGainersReport, currSym s
 				cfHits = append(cfHits, fmt.Sprintf("%s (#%d, %+.2f%%)", st.Ticker, *st.CFRank, st.PctGain))
 			}
 			if st.RadarDays > 0 {
-				radarHits = append(radarHits, fmt.Sprintf("%s (tracked %dd)", st.Ticker, st.RadarDays))
+				radarHits = append(radarHits, fmt.Sprintf("%s (tracked %dd prior radar)", st.Ticker, st.RadarDays))
 			}
 		}
 
@@ -962,7 +962,7 @@ func RenderDailyGainersReportA4(w io.Writer, report *DailyGainersReport, currSym
 				cfHits = append(cfHits, fmt.Sprintf("%s (#%d, %+.2f%%)", st.Ticker, *st.CFRank, st.PctGain))
 			}
 			if st.RadarDays > 0 {
-				radarHits = append(radarHits, fmt.Sprintf("%s (%dd)", st.Ticker, st.RadarDays))
+				radarHits = append(radarHits, fmt.Sprintf("%s (%dd prior radar)", st.Ticker, st.RadarDays))
 			}
 		}
 

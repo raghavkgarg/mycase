@@ -1277,7 +1277,7 @@ func RenderExecutiveSummaryReport(w io.Writer, report *ExecutiveSummaryReport) {
 	box1Lines := []string{
 		fmt.Sprintf("R_eff : %.4f  |  Regime : %s  |  Hurdle : %.2f pts  |  3D Velocity : %+.4f/session", report.REff, report.RegimeState, report.HurdlePts, report.RawVelocity),
 		activeAllocLine,
-		fmt.Sprintf("Sector & Guards    : %s  |  Hysteresis : %s", secStr, hystStr),
+		fmt.Sprintf("Position Guards    : %s  |  Hysteresis : %s", secStr, hystStr),
 		shadowLine,
 	}
 	fmt.Fprint(w, renderTelemetryBox("MACRO REGIME & PORTFOLIO POSTURE", box1Lines))
@@ -1525,7 +1525,7 @@ func RenderSectionA1(w io.Writer, report *ExecutiveSummaryReport) {
 		fmt.Sprintf("DATA HEALTH    : %s", report.Decision.DataWarningNotice),
 		divLine,
 		fmt.Sprintf("R_eff : %.4f  |  Regime : %s  |  Hurdle : %.2f pts  |  3D Velocity : %+.4f/session", report.REff, report.RegimeState, report.HurdlePts, report.RawVelocity),
-		fmt.Sprintf("%s  |  Sector & Guards : %s  |  Hysteresis : %s", activeAllocLine, secStr, hystStr),
+		fmt.Sprintf("%s  |  Position Guards : %s  |  Hysteresis : %s", activeAllocLine, secStr, hystStr),
 		shadowLine,
 	}
 	for i, chk := range report.Decision.ManualCheckLines {

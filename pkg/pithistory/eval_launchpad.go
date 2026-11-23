@@ -195,7 +195,8 @@ SELECT
     fair_price_ensemble,
     upside_pct,
     verdict,
-    COALESCE(rvol_z_score, 0.0) AS rvol_z
+    COALESCE(rvol_z_score, 0.0) AS rvol_z,
+    vol_ratio_t1
 FROM classified_runway
 WHERE (hurdle_gap >= -120.0)
    OR (delta_1d >= 3.0)
@@ -239,7 +240,8 @@ LIMIT 20;
 		var fpPricePtr, upsidePctPtr *float64
 		var verdictPtr *string
 		var rvolZ float64
-		if err := lRows.Scan(&ticker, &sec, &effScore, &hurdleGap, &vcpRatio, &delivDelta, &compRS, &scoreCV, &sT0, &sT1, &sT2, &delta1DPtr, &delta3DPtr, &wasArmedT1, &wasArmedT2, &launchpadState, &fpPricePtr, &upsidePctPtr, &verdictPtr, &rvolZ); err == nil {
+		var volRatioT1Ptr *float64
+		if err := lRows.Scan(&ticker, &sec, &effScore, &hurdleGap, &vcpRatio, &delivDelta, &compRS, &scoreCV, &sT0, &sT1, &sT2, &delta1DPtr, &delta3DPtr, &wasArmedT1, &wasArmedT2, &launchpadState, &fpPricePtr, &upsidePctPtr, &verdictPtr, &rvolZ, &volRatioT1Ptr); err == nil {
 			isSec5Decliner := false
 			if sec5DeclinerMap != nil {
 				isSec5Decliner = sec5DeclinerMap[ticker]
@@ -253,7 +255,7 @@ LIMIT 20;
 			trajTag, trajClass := ClassifyLaunchpadTrajectory(delta1DPtr, delta3DPtr)
 			pillarTag := ClassifyLoadBearingPillar(vcpRatio, delivDelta, compRS, rvolZ)
 
-			diagnostic := FormatDiagnosticFootprint(launchpadState, velPattern, vcpRatio, delivDelta, compRS, scoreCV, isSec5Decliner, delta1DPtr, delta3DPtr)
+			diagnostic := FormatDiagnosticFootprint(launchpadState, velPattern, vcpRatio, delivDelta, compRS, scoreCV, isSec5Decliner, delta1DPtr, delta3DPtr, volRatioT1Ptr)
 
 			verdictStr := ""
 			if verdictPtr != nil {
@@ -1612,6 +1614,7 @@ func renderArmedCuratedTable(w io.Writer, candidates []ArmedHistoryCandidate, un
 		if rawFlagHint == "" {
 			fmt.Fprintf(w, "  Total: %d unique high-conviction ignitions | Avg 10D MFE: %s | Target Hits: %d | Active Runners: %d\n",
 				len(candidates), avgMFEStr, targetHitCount, runnerActiveCount)
+			fmt.Fprintln(w, "  * Pre-Ignition Volume Guard: All triggers require Pre-Vol <= 0.85 (2026-11-20 THELEELA confirmed at Pre-Vol 0.56).")
 		} else {
 			fmt.Fprintf(w, "\n  Total: %d unique high-conviction ignitions | Avg 10D MFE: %s | Target Hits: %d | Active Runners: %d\n",
 				len(candidates), avgMFEStr, targetHitCount, runnerActiveCount)

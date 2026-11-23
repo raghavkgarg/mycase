@@ -550,6 +550,9 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 			}
 			traj := "A_STEADY"
 			reason := "SCORE_ACCUMULATION_GATE"
+			if cf.DisqualReason != "" && cf.DisqualReason != "QUALIFIED" {
+				reason = cf.DisqualReason
+			}
 			if launchpadReport != nil {
 				for _, lc := range launchpadReport.Candidates {
 					if lc.Ticker == cf.Ticker {

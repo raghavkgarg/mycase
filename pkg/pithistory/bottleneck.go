@@ -954,7 +954,7 @@ func ColorizeUpside(upsidePtr *float64, width int) string {
 }
 
 // FormatDiagnosticFootprint derives a concise, plain-English qualitative take
-func FormatDiagnosticFootprint(state, pattern string, vcp, deliv, compRS, scoreCV float64, isDecliner bool, delta1D, delta3D *float64) string {
+func FormatDiagnosticFootprint(state, pattern string, vcp, deliv, compRS, scoreCV float64, isDecliner bool, delta1D, delta3D *float64, preVol ...*float64) string {
 	// 1. Confirmed score decliners / sharp breakdowns (Quarantined)
 	if state == StateQuarantine || isDecliner || pattern == "FADE-SHARP" || IsCandidateQuarantined(delta1D, delta3D, vcp, deliv) {
 		if delta1D != nil && *delta1D <= -4.0 {
@@ -979,8 +979,18 @@ func FormatDiagnosticFootprint(state, pattern string, vcp, deliv, compRS, scoreC
 
 	// 3. Launchpad Armed
 	if state == "LAUNCHPAD-ARMED" {
+		pvStr := ""
+		if len(preVol) > 0 && preVol[0] != nil {
+			pvStr = fmt.Sprintf(" (Pre-Vol %.2f)", *preVol[0])
+		}
 		if deliv >= 0.10 {
+			if pvStr != "" {
+				return "Tight coil + inflows" + pvStr
+			}
 			return "Tight coil + heavy inflows"
+		}
+		if pvStr != "" {
+			return "Vol expansion into base" + pvStr
 		}
 		return "Volume expansion into base"
 	}
