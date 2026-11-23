@@ -372,6 +372,14 @@ func TestFormatDiagnosticFootprint(t *testing.T) {
 	if d6 != "CV 0.03: High conviction" {
 		t.Errorf("expected 'CV 0.03: High conviction', got %q", d6)
 	}
+
+	// Base Strong with negative delivery outflow (e.g. SHREEJISPG)
+	d1_pos0_2 := 0.2
+	d3_pos1_6 := 1.6
+	d7 := FormatDiagnosticFootprint("BASE-STRONG", "RECOVERY-ACCUM", 0.83, -0.043, 0.763, 0.08, false, &d1_pos0_2, &d3_pos1_6)
+	if d7 != "Base holds; deliv outflow" {
+		t.Errorf("expected 'Base holds; deliv outflow', got %q", d7)
+	}
 }
 
 func TestPadVisible(t *testing.T) {

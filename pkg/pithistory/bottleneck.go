@@ -1011,6 +1011,14 @@ func FormatDiagnosticFootprint(state, pattern string, vcp, deliv, compRS, scoreC
 
 	// 6. Base Strong
 	if state == "BASE-STRONG" {
+		if deliv < 0 {
+			if pattern == "RECOVERY-ACCUM" || pattern == "CONSEC-SURGE" {
+				return "Base holds; deliv outflow"
+			} else if pattern == "COILING" {
+				return "Tight coil; deliv drag"
+			}
+			return "High RS base; deliv drag"
+		}
 		if compRS >= 1.0 {
 			return "Mature RS leader base"
 		} else if pattern == "RECOVERY-ACCUM" || pattern == "CONSEC-SURGE" {
