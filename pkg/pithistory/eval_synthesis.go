@@ -559,12 +559,14 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 						if lc.TrajectoryClass != "" {
 							traj = lc.TrajectoryClass
 						}
-						if lc.State == "QUARANTINE" {
-							reason = "SECTOR_DISTRIBUTION_DRAG"
-						} else if lc.VelocityPattern == "FADE-SHARP" {
-							reason = "DEAD_CAT_RECOVERY"
-						} else if lc.DiagnosticFootprint != "" && strings.Contains(lc.DiagnosticFootprint, "PEAD") {
-							reason = "PEAD_GRADUATION_PARADOX_0_PCT_HIT"
+						if reason == "SCORE_ACCUMULATION_GATE" {
+							if lc.State == "QUARANTINE" {
+								reason = "SECTOR_DISTRIBUTION_DRAG"
+							} else if lc.VelocityPattern == "FADE-SHARP" {
+								reason = "DEAD_CAT_RECOVERY"
+							} else if lc.DiagnosticFootprint != "" && strings.Contains(lc.DiagnosticFootprint, "PEAD") {
+								reason = "PEAD_GRADUATION_PARADOX_0_PCT_HIT"
+							}
 						}
 						break
 					}
@@ -643,10 +645,10 @@ JOIN pit_runs r ON c.as_of_date = r.as_of_date AND c.index_name = r.index_name A
 WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward_return_21d IS NOT NULL;
 `
 	if err := p.db.QueryRowContext(ctx, qRegimeDates, indexName, method).Scan(&nSevere, &nTrans, &nExp); err == nil && (nSevere+nTrans+nExp) > 0 {
-		roceDiscounted = fmt.Sprintf("DISCOUNTED (%d Contraction + %d Transitional dates vs %d Expansion dates; %d T+21 mature dates matching N_eff=%d vs 52 all-sample T+5 dates)",
-			nSevere, nTrans, nExp, nSevere+nTrans+nExp, nExp)
+		roceDiscounted = fmt.Sprintf("DISCOUNTED (%d Contraction, %d Transitional, %d Expansion = %d mature T+21 dates | T+5 baseline: 52 dates)",
+			nSevere, nTrans, nExp, nSevere+nTrans+nExp)
 	} else {
-		roceDiscounted = "DISCOUNTED (28 Contraction + 5 Transitional dates vs 3 Expansion dates; 36 T+21 mature dates matching N_eff=3 vs 52 all-sample T+5 dates)"
+		roceDiscounted = "DISCOUNTED (28 Contraction, 5 Transitional, 3 Expansion = 36 mature T+21 dates | T+5 baseline: 52 dates)"
 	}
 
 	return &SynthesisPayload{
