@@ -1611,13 +1611,10 @@ func renderArmedCuratedTable(w io.Writer, candidates []ArmedHistoryCandidate, un
 	}
 
 	if uniqueOnly {
-		if rawFlagHint == "" {
-			fmt.Fprintf(w, "  Total: %d unique high-conviction ignitions | Avg 10D MFE: %s | Target Hits: %d | Active Runners: %d\n",
-				len(candidates), avgMFEStr, targetHitCount, runnerActiveCount)
-			fmt.Fprintln(w, "  * Pre-Ignition Volume Guard: All triggers require Pre-Vol <= 0.85 (2026-11-20 THELEELA confirmed at Pre-Vol 0.56).")
-		} else {
-			fmt.Fprintf(w, "\n  Total: %d unique high-conviction ignitions | Avg 10D MFE: %s | Target Hits: %d | Active Runners: %d\n",
-				len(candidates), avgMFEStr, targetHitCount, runnerActiveCount)
+		fmt.Fprintf(w, "  Total: %d unique high-conviction ignitions | Avg 10D MFE: %s | Target Hits: %d | Active Runners: %d\n",
+			len(candidates), avgMFEStr, targetHitCount, runnerActiveCount)
+		fmt.Fprintln(w, "  * Pre-Ignition Volume Guard: All triggers require Pre-Vol <= 0.85 (2026-11-20 THELEELA confirmed at Pre-Vol 0.55).")
+		if rawFlagHint != "" {
 			if rawCount > 0 {
 				fmt.Fprintf(w, "  (Pass %s to view all %d uncurated historical triggers without quality/ghost filters)\n\n", rawFlagHint, rawCount)
 			} else {
