@@ -507,8 +507,8 @@ forward_horizons AS (
         MAX(CASE WHEN td.seq = e.seq0 + 5 THEN (p.close - e.p0) / e.p0 * 100.0 END) AS ret_5d,
         MAX(CASE WHEN td.seq = e.seq0 + 10 THEN (p.close - e.p0) / e.p0 * 100.0 END) AS ret_10d,
         MAX(CASE WHEN td.seq = e.seq0 + 21 THEN (p.close - e.p0) / e.p0 * 100.0 END) AS ret_21d,
-        MAX(CASE WHEN td.seq BETWEEN e.seq0 + 1 AND e.seq0 + 10 THEN (p.close - e.p0) / e.p0 * 100.0 END) AS mfe_10d,
-        MIN(CASE WHEN td.seq BETWEEN e.seq0 + 1 AND e.seq0 + 10 THEN (p.close - e.p0) / e.p0 * 100.0 END) AS mae_10d
+        GREATEST(0.0, MAX(CASE WHEN td.seq BETWEEN e.seq0 + 1 AND e.seq0 + 10 THEN (p.close - e.p0) / e.p0 * 100.0 END)) AS mfe_10d,
+        LEAST(0.0, MIN(CASE WHEN td.seq BETWEEN e.seq0 + 1 AND e.seq0 + 10 THEN (p.close - e.p0) / e.p0 * 100.0 END)) AS mae_10d
     FROM entry_prices e
     JOIN trading_days td ON td.seq BETWEEN e.seq0 + 1 AND e.seq0 + 21
     JOIN prices p ON e.ticker = p.ticker AND td.d = p.date
@@ -978,7 +978,12 @@ func formatAuditPercent(val *float64, width int) string {
 		return strings.Repeat(" ", padLen) + "-"
 	}
 	v := *val
-	str := fmt.Sprintf("%+6.2f%%", v)
+	var str string
+	if math.Abs(v) < 0.0001 {
+		str = fmt.Sprintf("%6.2f%%", 0.0)
+	} else {
+		str = fmt.Sprintf("%+6.2f%%", v)
+	}
 	padLen := width - len(str)
 	if padLen < 0 {
 		padLen = 0
@@ -1271,8 +1276,8 @@ entry_prices AS (
 forward_horizons AS (
     SELECT 
         e.*,
-        ROUND(MAX(CASE WHEN td.seq BETWEEN e.seq0 + 1 AND e.seq0 + 10 THEN (p.close - e.armed_price) / NULLIF(e.armed_price, 0) * 100.0 END), 2) AS mfe_10d,
-        ROUND(MIN(CASE WHEN td.seq BETWEEN e.seq0 + 1 AND e.seq0 + 10 THEN (p.close - e.armed_price) / NULLIF(e.armed_price, 0) * 100.0 END), 2) AS mae_10d,
+        ROUND(GREATEST(0.0, MAX(CASE WHEN td.seq BETWEEN e.seq0 + 1 AND e.seq0 + 10 THEN (p.close - e.armed_price) / NULLIF(e.armed_price, 0) * 100.0 END)), 2) AS mfe_10d,
+        ROUND(LEAST(0.0, MIN(CASE WHEN td.seq BETWEEN e.seq0 + 1 AND e.seq0 + 10 THEN (p.close - e.armed_price) / NULLIF(e.armed_price, 0) * 100.0 END)), 2) AS mae_10d,
         ROUND(MAX(CASE WHEN td.seq = e.seq0 + 10 THEN (p.close - e.armed_price) / NULLIF(e.armed_price, 0) * 100.0 END), 2) AS return_10d
     FROM entry_prices e
     LEFT JOIN trading_days td ON td.seq BETWEEN e.seq0 + 1 AND e.seq0 + 10
