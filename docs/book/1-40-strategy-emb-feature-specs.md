@@ -657,3 +657,38 @@ Following the initial deployment of the EarlyMB quantitative radar, model attrib
 * **The Live Resolution (v3.7)**:
   - Built `pithistory.DB.RecomputeHistoricalScores` executing vectorized DuckDB window functions to update trailing SMA20, ATR10, and non-linear modifiers across all historical records.
   - Automatically triggered via `mycase pit update --index niftytotalmarket --method earlymb --force`, successfully synchronizing **18,745 historical candidate records**.
+
+---
+
+### 6. Phase 0–3 Sharpening Filters, Downsizing-Only Sizing & Exit Specs (v4.1 / `1bf64e1`)
+
+To turn Sections C, D, and E into sharper, statistically honest filters feeding Sections A and B without overfitting small samples, the following feature specifications were implemented and frozen at commit `1bf64e1` (Config SHA `277462bc22a4b600`):
+
+1. **`ENH-00` — `CUPID` `T21_DECAY` Discretionary Trailing Override (`pkg/pithistory/paper_ledger.go`):**
+   - **Governance Classification:** One-off discretionary risk-adding exception (since deferring an exit adds exposure).
+   - **Exit Precedence:** `HARD_STOP` / `STAGE1_FAIL` **>** `DISCRETIONARY_OVERRIDE` (Trailing Stop) **>** `T21_DECAY`.
+   - **Arming & Non-Decreasing Ratchet:** Armed on **Day 21 only** when unrealized gain `>= +15.0%`, latching ON for Day 22+ regardless of subsequent gain fluctuations, subject to a hard max-hold review at **Day 42 (`2 * T21`)**. Price-level stop:
+     $$\text{Trail\_Stop}_t = \max\left(\text{Trail\_Stop}_{t-1},\; \text{Entry\_Price},\; \text{Peak\_Close} - k_{\text{atr}} \cdot \text{ATR}_{14},\; 0.85 \cdot \text{Peak\_Close}\right)$$
+     with **`k_atr = 3.0` locked** (widened from `2.5` after the `2026-12-04` dry run on `NSE:CUPID` showed `ATR(14) = ₹7.97`, placing `2.5x` at `₹419.97` / `4.53%` below `₹439.90` vs. `₹415.99` / `5.44%` at `3.0x`).
+   - **Held Delivery Flight & Counterfactuals:** Held positions breaching `Deliv Δ <= -8.0%` do not auto-exit unless `HARD_STOP`, `STAGE1_FAIL`, or `Trail_Stop` triggers, but are flagged `HELD_DELIV_FLIGHT` in `§A6`/`§A7`/`§B0.0` (add-ons blocked). Both `§A6` and `§A7` log the counterfactual `T21_DECAY` exit price/date alongside live trail tracking.
+
+2. **`ENH-1.2` — Policy-Split Expansion Readiness & Floor Artifact (`pkg/pithistory/stats_rigor.go`, `eval_regime.go`, `eval_stratification.go`):**
+   - Splits `R_eff >= 0.50` Expansion Readiness by policy version (`LEGACY_LADDER` vs. `BINARY_POLICY`).
+   - Defines **one independent Expansion block** strictly as `21` consecutive `R_eff >= 0.50` sessions whose `T+21` outcomes have all matured (partial blocks are discarded if `R_eff` dips below `0.50`). Sets `regime_policy_supported = (binary_expansion_blocks_fully_matured >= 1)` (remaining `False` until the `11-06`–`12-08` block matures `~mid-2027-01`).
+   - Explicitly surfaces the Contraction `0.20` floor artifact (`10` Legacy + `26` Binary Contraction dates, `25/26` Binary `@ 0.20` floor).
+
+3. **`ENH-2.1` — De-Biased Diagnostics & `§E8` Fragility Sizing (`pkg/pithistory/phase2_helpers.go`, `eval_gainers.go`, `eval_synthesis.go`):**
+   - **Regime Exit Buffer (`§E1`):** Retires the `0.9494 / 1.1169` `REGIME-FRAGILE` stress floor in favor of `R_eff - 0.50` exit distance (`+0.5000` on `2026-12-04`).
+   - **Rolling Tape Z-Score (`§A4.3`, `§E4`, `§E8`):** Computes `ComputeTapeZScore` over a trailing `60`-session lookback (`min 20` obs) of top-10 gainers' tail share (`Rank > #66`). Redefines `MAXIMUM_SEVERITY_BETA_BOUNCE` as `z > 2.0` (`z = +2.51` to `+2.57` on `2026-12-04`).
+   - **`§E8` Fragility Multiplier (`PROVISIONAL`):** Evaluates `0.50x` before `0.75x`: `0.50x` if `R_eff - 0.50 < 0.10 || z > 2.0`; else `0.75x` if `R_eff - 0.50 < 0.25 || z > 1.5`; else `1.00x`.
+   - **Valuation Percentile (`§E7`):** Replaces static `OVERVALUED` (`114/132`) with within-pool `PERCENT_RANK()` (`ValPct`, display-only until validated in `§D`).
+
+4. **`ENH-3.3` — Tier-Based `Conviction Grade` & Clean `T+21` Queue (`pkg/pithistory/phase2_helpers.go`, `eval_synthesis.go`):**
+   - Applies to **new entries only** in **downsizing-only mode** (`effective_mult <= 1.0x`), cutting max deployed exposure from `~50%` to `~25%` (`5 × ₹10,000`) while `A`/`B` remain unreachable until `n_eff >= 10` and `regime_policy_supported` clear.
+   - **Deterministic Lookup (`PROVISIONAL` cuts `60/80/90th`, `0.50x/0.75x/1.00x`):**
+     - `Avoid (0.0x)`: Flagged `§C3` flickerer (`>= 2` crossings in `10` sessions) with `< 2` consecutive `IN` sessions (never blocks Day-1 non-flickerers), OR `5D ScoreAccel >= 90th pct` across Stage-1 survivors (`CHASE`).
+     - `C (0.50x)`: `!regime_policy_supported`, OR spot tier `n_eff < 10`, OR weak tier base rate (`T+21` median CI upper bound `<= 0`), OR `PEAD-CAUTION` alone.
+     - `B (0.75x)`: `regime_policy_supported`, `n_eff >= 10` with positive CI, `ScoreAccel < 80th pct`, `PEAD` clear.
+     - `A (1.00x)`: All `B` + `n_eff >= 30` with CI lower `> 0` & `q < 0.10`, `ScoreAccel < 60th pct`.
+   - **Sizing & Shadow Logging:** `effective_mult = min(grade_mult, e8_fragility_mult)` applied to `full_slot_allocation = ₹20,000` (`10%` of `₹2,00,000` `BaseCapital`), capped by `sector_remaining_cap` (`₹10,000` on `SECTOR_SPLIT`), then `floor()` whole-share rounded (`SKIP_MIN_LOT` if `< 1` share or `< ₹5,000`). Every downsized/avoided entry emits a `1.0x` shadow record (`Shadow1xLogged`).
+   - **Clean `T+21` Queue (`§E8`):** Filters out `QUARANTINE`, `< Hurdle`, `OVEREXT-DEFER`, and `Avoid`, attaches display-only `ValPct` (without filtering `negative-MoS`), and orders by `Grade` then `Score` (`[NSE:THELEELA | Grade C | 0.50x | ValPct 60 | Shadow1x=true]` on `2026-12-04`).

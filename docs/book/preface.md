@@ -60,6 +60,9 @@ tuned to a universe or asset class, sharing one scoring-and-selection engine.
 
 - **[12 · Multibagger](1-10-strategy-multibagger.md)** — India micro/small/mid-cap growth: hard quality
   filters plus a 100-point multi-factor score.
+- **[US Quality-Momentum & Execution Flow](1-11-US-flow-analysis-strategy-multibagger.md)** — the
+  active US strategy (`us_quality_momentum`): S&P 500 hard filters, 6-factor ROIC/FCF/Sloan/momentum
+  scoring, and the Schwab + SEC EDGAR ingestion pipeline (`--profile us-momentum`).
 - **[13 · Early Multibagger](1-20-strategy-early-multibagger.md)** — the `earlymb` regime-gated
   pre-breakout engine (VCP tightness, relative strength, delivery accumulation), catching
   compounders 1–3 weeks before markup.
@@ -79,10 +82,6 @@ And the reasoning that ties the family together:
 
 - **[27 · Philosophy](1-48-philosophy.md)** — why momentum and deep value select opposite
   stocks, and how the Golden Triangle reconciles them into a single view.
-
-> The active US strategy, **US Quality-Momentum**, is currently specced inline in
-> [Architecture](2-10-architecture.md); extracting it into its own chapter here is a tracked
-> follow-up, so the family reads complete.
 
 Around the strategies sit the **portfolio decisions and their audit trail**:
 
@@ -125,6 +124,8 @@ serves:
   `data/`: what it is, where it comes from, and whether it's safe to delete.
 - **[Configuration Directory Inventory](2-75-config-inventory.md)** — every file under
   `config/`: the two-file YAML core, Schwab credentials, and the `reference/` tree.
+- **[Report Subsystem Inventory](2-76-report-inventory.md)** — `report/` directory taxonomy,
+  provenance, consumers, retention, and Phase 0–3 section schema additions.
 
 **Execution & output** — turning selections into orders and results into readable output:
 
@@ -158,7 +159,7 @@ serves:
 
 *Empirical factor validation, hypothesis testing, and rejection archives.*
 
-- **[Research Studies: RDM_10 & ScoreAccel](5-10-Research-RDM.md)** — empirical factor study across 86,000+
+- **[Research Studies: RDM_10 & ScoreAccel](5-20-Refinement-RDM.md)** — empirical factor study across 86,000+
   delivery records evaluating Rolling Delivery Momentum ($\text{RDM}_{10}$) and Score Acceleration ($\text{ScoreAccel}$),
   Wyckoff microstructural mechanics, and statistical confirmation of the frozen spot 1D delivery delta foundation.
 
@@ -181,5 +182,4 @@ own front page.)
 *Retired: the R-numbered refactor history (formerly `05-refactor.md`) is not a chapter —
 structural-change history lives in git, and the durable rules it once held now live in the
 [Principles](0-30-principles.md) and [Architecture](2-10-architecture.md) chapters and
-`.kiro/steering/`. The resolved-bug tracker (formerly `25-Bugs.md`) moved out of the book to
-`docs/emb-bug-tracker.md` — a ledger of fixed bugs is a working document, not a chapter.*
+`.kiro/steering/`. The resolved-bug history (formerly `25-Bugs.md` / `docs/emb-bug-tracker.md`) lives in git history, while durable regression invariants and refinement milestones live in [Testing](3-20-testing.md) and [Refinement](5-10-Refinement.md).*

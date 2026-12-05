@@ -46,57 +46,57 @@ View the coverage report: `go tool cover -html=coverage.out`.
 
 ## 4. Master Package Test Registry & Coverage Audit
 
-Following the test expansion on **September 27, 2026**, **100% of all runtime application and library packages (45/45)** are covered by automated unit test suites and pass under `make test`:
+Following the test expansion on **September 27, 2026** (with core analytical, cost, tax, and PIT suites refreshed as of **December 5, 2026**), **100% of all runtime application and library packages (45/45)** have automated unit test suites:
 
 | # | Package | Layer | Test File(s) | Status | Coverage | Capabilities Verified |
 | :-: | :--- | :---: | :--- | :---: | :---: | :--- |
 | 1 | `github.com/raghavkgarg/mycase` | CLI Root | `main_test.go` | `ok` | **4.4%** | CLI version string assembly, root & subcommand resolution |
-| 2 | `github.com/raghavkgarg/mycase/cmd` | L6 | `pipeline_test.go`, `cmd_test.go`, etc. | `ok` | **0.5%** | CLI command routing, flag validation, pipeline args |
-| 3 | `pkg/alert` | L0 Leaf | `alert_test.go` | `ok` | **87.9%** | Discord webhook HTTP mock (200/204), Telegram bot client, network errors |
-| 4 | `pkg/attribution` | L1 | `attribution_test.go` | `ok` | **92.8%** | Brinson-Fachler asset allocation and selection attribution |
-| 5 | `pkg/autopilot` | L5 | `autopilot_test.go`, `schedule_test.go` | `ok` | **8.6%** | Autonomous rebalance proposals, scheduled timer cadences |
-| 6 | `pkg/backtest` | L4 | `calibrate_test.go`, `backtest_test.go` | `ok` | **48.7%** | Historical backtest simulator, rolling Spearman Rank IC |
-| 7 | `pkg/broker` | L2 | `broker_test.go` | `ok` | **41.0%** | Broker interface abstractions, mock broker operations |
-| 8 | `pkg/broker/schwab` | L1 | `schwab_test.go`, `client_test.go` | `ok` | **46.1%** | Schwab OAuth token refresh, order placement, quote fetching |
+| 2 | `github.com/raghavkgarg/mycase/cmd` | L6 | `cmd_test.go`, `basket_shared_test.go` | `ok`\* | **0.5%** | CLI command routing, flag validation, shared holdings reconciliation |
+| 3 | `pkg/alert` | L0 Leaf | `alert_test.go` | `ok`† | **87.9%** | Discord webhook HTTP mock (200/204), Telegram bot client, network errors |
+| 4 | `pkg/attribution` | L1 | `decompose_test.go`, `nudge_test.go`, `store_test.go`, `tracker_test.go` | `ok` | **92.8%** | Brinson-Fachler asset allocation and selection attribution |
+| 5 | `pkg/autopilot` | L5 | `alert_test.go`, `proposal_test.go` | `ok` | **8.6%** | Autonomous rebalance proposals, scheduled timer cadences |
+| 6 | `pkg/backtest` | L4 | `calibrate_test.go`, `backtest_test.go` | `ok` | **49.1%** | Historical backtest simulator, rolling Spearman Rank IC |
+| 7 | `pkg/broker` | L2 | `holidays_test.go` | `ok` | **41.0%** | Broker interface abstractions, holiday-aware mock broker operations |
+| 8 | `pkg/broker/schwab` | L1 | `6` `*_test.go` files (`auth`, `broker`, `inspect`, `market`, `ratelimit`, `transactions`) | `ok`† | **46.1%** | Schwab OAuth token refresh, order placement, quote fetching |
 | 9 | `pkg/broker/types` | L-1 Leaf | `types_test.go` | `ok` | *Pure DTOs* | Broker-agnostic DTOs (`Holding`, `Order`, `OrderResult`, `MarketConfig`) |
 | 10 | `pkg/broker/zerodha` | L1 | `zerodha_test.go` | `ok` | **20.4%** | Kite IP whitelisting error enrichment, mock fallback, credential checks |
-| 11 | `pkg/cache` | L0 | `cache_test.go`, `prices_test.go` | `ok` | **78.7%** | DuckDB price/fundamental caching, freshness sentry, TTL buffers |
-| 12 | `pkg/config` | L0 Leaf | `config_test.go`, `defaults_yaml_test.go` | `ok` | **59.7%** | YAML master configuration loader, defaults migration, validation |
-| 13 | `pkg/costs` | L-1 Leaf | `costs_test.go` | `ok` | **95.2%** | STT, stamp duty, exchange turnover, broker commissions |
-| 14 | `pkg/csvloader` | L0 Leaf | `csvloader_test.go` | `ok` | **60.6%** | Constituent CSV parsing, ticker normalization, golden file loading |
-| 15 | `pkg/daemon` | L4 | `daemon_test.go` | `ok` | **29.9%** | Background drift monitoring daemon, alert throttling |
-| 16 | `pkg/datafetcher` | L1 | `router_test.go` | `ok` | **65.4%** | Market-routed data fetching (US to Schwab, India to Yahoo/NSE) |
-| 17 | `pkg/edgar` | L0 | `edgar_test.go`, `facts_test.go` | `ok` | **58.9%** | SEC EDGAR XBRL company facts parsing, financial ratios |
-| 18 | `pkg/eod` | L5 | `eod_test.go` | `ok` | **21.6%** | Unified EOD update orchestrator, clock injection, stdout capture |
+| 11 | `pkg/cache` | L0 | `cache_test.go`, `prices_test.go`, `manual_checks_test.go`, `runs_test.go` | `ok`\* | **80.0%** | DuckDB price/fundamental caching, freshness sentry, TTL buffers |
+| 12 | `pkg/config` | L0 Leaf | `config_test.go`, `defaults_yaml_test.go`, `alerts_test.go`, `paths_test.go` | `ok` | **58.4%** | YAML master configuration loader, defaults migration, validation |
+| 13 | `pkg/costs` | L-1 Leaf | `costs_test.go`, `us_test.go` | `ok` | **88.5%** | STT, stamp duty, exchange turnover, broker commissions, US/India parity |
+| 14 | `pkg/csvloader` | L0 Leaf | `comparison_test.go`, `loader_test.go` | `ok` | **62.2%** | Constituent CSV parsing, ticker normalization, golden file loading |
+| 15 | `pkg/daemon` | L4 | `drift_test.go` | `ok` | **29.5%** | Background drift monitoring daemon, alert throttling |
+| 16 | `pkg/datafetcher` | L1 | `datafetcher_test.go`, `merger_test.go`, `router_test.go` | `ok`† | **65.4%** | Market-routed data fetching (US to Schwab, India to Yahoo/NSE) |
+| 17 | `pkg/edgar` | L0 | `client_test.go`, `concepts_test.go`, `edgar_integration_test.go` | `ok`† | **58.9%** | SEC EDGAR XBRL company facts parsing, financial ratios |
+| 18 | `pkg/eod` | L5 | `eod_test.go` | `ok` | **18.5%** | Unified EOD update orchestrator, clock injection, stdout capture |
 | 19 | `pkg/excel` | L0 Leaf | `excel_test.go` | `ok` | **90.4%** | Raw XLSX parsing, cell ticker extraction, portfolio CSV conversion |
-| 20 | `pkg/executor` | L4 | `executor_test.go` | `ok` | **37.3%** | Batch order execution, order state verification, retry loops |
-| 21 | `pkg/golden` | L1 | `golden_test.go` | `ok` | **9.0%** | Golden model portfolio reconciliation, drift baseline |
-| 22 | `pkg/kiteauth` | L0 Leaf | `kiteauth_test.go` | `ok` | **26.0%** | Zerodha Kite Connect login and automated TOTP handling |
+| 20 | `pkg/executor` | L4 | `executor_test.go` | `ok` | **40.2%** | Batch order execution, order state verification, retry loops |
+| 21 | `pkg/golden` | L1 | `analytics_test.go` | `ok` | **9.0%** | Golden model portfolio reconciliation, drift baseline |
+| 22 | `pkg/kiteauth` | L0 Leaf | `totp_test.go` | `ok` | **26.0%** | Zerodha Kite Connect login and automated TOTP handling |
 | 23 | `pkg/kiteclient` | L0 Leaf | `client_test.go` | `ok` | **100.0%** | Kite client factory, HTTP proxy routing, mock credential guards |
 | 24 | `pkg/logging` | L-1 Leaf | `logging_test.go` | `ok` | **92.6%** | Structured JSONL logger, request ID tracing, log rotation |
 | 25 | `pkg/market` | L0 Leaf | `market_test.go` | `ok` | **94.6%** | IST market hours check, GTT trigger/limit prices, buffer ticks |
 | 26 | `pkg/marketcal` | L-1 Leaf | `marketcal_test.go` | `ok` | **87.5%** | Exchange settlement calendar, holiday aware EOD cutoff |
-| 27 | `pkg/marketdata` | L0 | `marketdata_test.go` | `ok` | **11.8%** | Market data structures, Bhavcopy formatters, settlement dates |
+| 27 | `pkg/marketdata` | L0 | `marketdata_test.go` | `ok` | **18.9%** | Market data structures, Bhavcopy formatters, settlement dates |
 | 28 | `pkg/marketfmt` | L-1 Leaf | `marketfmt_test.go` | `ok` | **98.4%** | Currency and numeric formatting for INR (₹ Lakh/Cr) and USD ($) |
-| 29 | `pkg/monitoring` | L3 | `monitoring_test.go` | `ok` | **55.2%** | Portfolio drift index calculation, rebalance triggers |
-| 30 | `pkg/optimizer` | L1 Leaf | `optimizer_test.go` | `ok` | **26.6%** | Inverse-volatility weighting, sector caps, transaction threshold |
-| 31 | `pkg/pithistory` | L4 | `pithistory_test.go`, `health_test.go` | `ok` | **29.0%** | Point-in-Time DuckDB history, data integrity sentry, entropy checks |
+| 29 | `pkg/monitoring` | L3 | `simulator_test.go` | `ok` | **55.2%** | Portfolio drift index calculation, rebalance triggers |
+| 30 | `pkg/optimizer` | L1 Leaf | `optimizer_test.go`, `cap_weights_test.go`, `math_test.go`, `rebalance_test.go` | `ok` | **27.7%** | Inverse-volatility weighting, sector caps, transaction threshold |
+| 31 | `pkg/pithistory` | L4 | `35` `*_test.go` files (incl. `phase0_enh00_test.go`–`phase3_enhancements_test.go`) | `ok` | **65.5%** | Point-in-Time DuckDB history, 3-Tier analytics, Phase 0–3 statistical & golden shields |
 | 32 | `pkg/portfolio` | L-1 Leaf | `portfolio_test.go` | `ok` | **100.0%** | Portfolio model structures, weight rebalancing normalization |
-| 33 | `pkg/printer` | L-1 Leaf | `printer_test.go` | `ok` | **89.7%** | Terminal table rendering, factor score heatmaps |
-| 34 | `pkg/rawcapture` | L-1 Leaf | `rawcapture_test.go` | `ok` | **97.3%** | Transparent HTTP response body capture hooks |
-| 35 | `pkg/rawstore` | L0 Leaf | `rawstore_test.go` | `ok` | **93.2%** | Raw HTTP payload archive storage, size-bounded pruning |
+| 33 | `pkg/printer` | L-1 Leaf | `printer_test.go` | `ok` | **87.1%** | Terminal table rendering, factor score heatmaps |
+| 34 | `pkg/rawcapture` | L-1 Leaf | `export_test.go`, `rawcapture_test.go` | `ok` | **97.3%** | Transparent HTTP response body capture hooks |
+| 35 | `pkg/rawstore` | L0 Leaf | `integration_test.go`, `rawstore_test.go` | `ok` | **93.2%** | Raw HTTP payload archive storage, size-bounded pruning |
 | 36 | `pkg/render` | L-1 Leaf | `render_test.go` | `ok` | **89.0%** | KV pair rendering, terminal styling |
-| 37 | `pkg/scheduler` | L6 | `scheduler_test.go`, `lock_test.go` | `ok` | **70.9%** | Autonomous daily one-shot scheduler, lock mutual exclusion |
-| 38 | `pkg/selectiontracker` | L0 Leaf | `tracker_test.go` | `ok` | **10.7%** | Selection funnel tracking, attrition reason recording |
-| 39 | `pkg/server` | L5 | `server_test.go`, `handlers_test.go` | `ok` | **11.4%** | Web dashboard HTTP server, SSE live updates, REST APIs |
-| 40 | `pkg/stockpicker` | L3 | `stockpicker_test.go`, `scoring_test.go` | `ok` | **33.9%** | EarlyMB, Multibagger, Fair Price, Value, USQM scoring & gates |
-| 41 | `pkg/tax` | L-1 Leaf | `tax_test.go` | `ok` | **89.3%** | FIFO lot matching, wash sale detection, tax-loss harvesting |
-| 42 | `pkg/themedb` | L1 | `themedb_test.go` | `ok` | **52.2%** | Theme lifecycle tracking, rebalance versioning in DuckDB |
-| 43 | `pkg/themereturn` | L2 | `themereturn_test.go` | `ok` | **61.3%** | Audited Triple Returns (HPR, MWR/XIRR, TWR), dividends |
-| 44 | `pkg/universe` | L0 Leaf | `resolver_test.go` | `ok` | **86.9%** | Historical constituent snapshot persistence, point-in-time lookup |
-| 45 | `pkg/yfinance` | L1 | `yfinance_test.go`, `metrics_test.go` | `ok` | **41.6%** | Yahoo Finance scraper, delivery delta, Composite RS, VCP, RVOL |
+| 37 | `pkg/scheduler` | L6 | `failure_alert_test.go`, `lock_test.go`, `report_test.go`, `scheduler_test.go` | `ok` | **70.6%** | Autonomous daily one-shot scheduler, lock mutual exclusion |
+| 38 | `pkg/selectiontracker` | L0 Leaf | `tracker_test.go` | `ok` | **10.2%** | Selection funnel tracking, attrition reason recording |
+| 39 | `pkg/server` | L5 | `performance_handler_test.go` | `ok` | **11.4%** | Web dashboard HTTP server, SSE live updates, REST APIs |
+| 40 | `pkg/stockpicker` | L3 | `21` `*_test.go` files (incl. `pit_ast_test.go`, `quarantine_test.go`, `scoring_test.go`) | `ok`\* | **52.2%** | EarlyMB, Multibagger, Fair Price, Value, USQM scoring, gates & AST wall-clock shield |
+| 41 | `pkg/tax` | L-1 Leaf | `fifo_test.go`, `sequence_test.go`, `store_test.go`, `tlh_test.go` | `ok` | **89.3%** | FIFO lot matching, wash sale detection, tax-loss harvesting |
+| 42 | `pkg/themedb` | L1 | `db_test.go`, `sync_test.go` | `ok` | **65.2%** | Theme lifecycle tracking, rebalance versioning in DuckDB |
+| 43 | `pkg/themereturn` | L2 | `themereturn_test.go` | `ok` | **8.9%** | Audited Triple Returns (HPR, MWR/XIRR, TWR), dividends |
+| 44 | `pkg/universe` | L0 Leaf | `resolver_test.go` | `ok` | **84.4%** | Historical constituent snapshot persistence, point-in-time lookup |
+| 45 | `pkg/yfinance` | L1 | `11` `*_test.go` files (`yfinance_test.go`, `metrics_*_test.go`, `prices_test.go`, `screener_test.go`) | `ok` | **43.3%** | Yahoo Finance scraper, delivery delta, Composite RS, VCP, RVOL |
 
-*(Note: Internal build & architecture linters in `devtools/checkdeps`, `devtools/depsgraph`, and `devtools/internal/layers` are developer tooling excluded from runtime binaries and unit test suites.)*
+*(Note: Internal build & architecture linters in `devtools/checkdeps`, `devtools/depsgraph`, and `devtools/internal/layers` are developer tooling excluded from runtime binaries and unit test suites. \*As of the `2026-12-05` audit: `pkg/stockpicker` `TestNoWallClockCallsInEvaluation` flags `pkg/pithistory/delivery_sync.go:216` (`time.Now()`), `pkg/cache` `TestIsFreshToday/NSE_start_of_today_IST` is weekend-sensitive on Saturday IST, and `cmd/basket_shared_test.go:199` fails on `TestReconcileSharedHoldings_ExitProtection_Netweb`. †Loopback `httptest` suites in `pkg/alert`, `pkg/broker/schwab`, `pkg/datafetcher`, and `pkg/edgar` require local `127.0.0.1` socket binding outside restricted sandboxes.)*
 
 ---
 
@@ -207,6 +207,12 @@ Following the test expansion on **September 27, 2026**, **100% of all runtime ap
 
 8. **Zero-Weight Exit Order Shield**:
    - [`pkg/csvloader/loader_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/csvloader/loader_test.go) (`TestHasExitHoldings`): Confirms `0.0000` weight exit rows are detected even when active holding count is zero, preventing skipped broker sell orders.
+
+9. **Phase 0–3 Statistical Rigor, Trailing Override & Golden/Synthetic Fixture Shields (`1bf64e1`)**:
+   - [`pkg/pithistory/phase0_enh00_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/phase0_enh00_test.go): Verifies `ENH-00` `computeT21TrailStop` (`₹415.99` on `12-04` `CUPID` inputs, `k_atr = 3.0`), non-decreasing ratchet, Day-21-only arming & latch, `HELD_DELIV_FLIGHT`, counterfactual `T21_DECAY` logging, and `DISCRETIONARY_OVERRIDE` exit across both `§A6` and `§A7`.
+   - [`pkg/pithistory/phase1_enhancements_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/phase1_enhancements_test.go): Verifies `ENH-1.1` `UNKNOWN` backfill + `EvaluateRegimeFreeze` (`0.20`/`1.00` saturation, `SLEW_HOLD`, `FROZEN_STALE`), `ENH-1.2` `ComputePolicyReadiness` (`10` Legacy + `26` Binary `25/26 @ 0.20` floor, partial-block discard), and `ENH-1.3` `DynamicNBlocks` (`NO BLOCK STATS` `< 3`, `PROVISIONAL (per-block)` `3–4`, bootstrap `>= 5`), `TwoWayClusteredMeanCI` (`INSUFFICIENT CLUSTERS` `< 10/10`), and `ComputeBHFDR`.
+   - [`pkg/pithistory/phase2_enhancements_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/phase2_enhancements_test.go): Verifies `ENH-2.2` ADV-tiered `V2` slippage (`25/50/75 bps`), `floor()` rounding / `SKIP_MIN_LOT` (`SHRIPISTON` `₹8,433`, `DIVISLAB` skipped), `₹18`/scrip/day DP charge, `ComputePortfolioNetTax` (portfolio STCG `20%+4%` cess vs. `LIQUIDCASE` `30%+4%` slab), `n < 10` scorecard suppression, `ENH-2.1` `ComputeTapeZScore` & `ReconcileDisqualReason`, and `ENH-3.3` against the `EMB_120526_110340.txt` golden fixture (`[NSE:THELEELA]` Grade `C`, `GODREJAGRO` `CHASE`, `OVEREXT-DEFER` excluded) plus synthetic fixtures (`A`, `B`, `Avoid` flicker, Day-1 non-flicker entrant, `SKIP_MIN_LOT`, `1.0x` shadow logging).
+   - [`pkg/pithistory/phase3_enhancements_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/phase3_enhancements_test.go): Verifies `ENH-2.3` `EvaluateStopCalibration`, `ENH-3.1` `ComputeAllNamesSoleBlockerLedger` (sole vs. multi-blocker separation), and `ENH-3.2` `ComputeShadowScoreWithoutP3`.
 
 ---
 

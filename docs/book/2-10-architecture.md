@@ -39,7 +39,7 @@ Universe (NSE index or CSV)
   → daemon    watch live      → drift alerts
 ```
 
-Each step is a `mycase` subcommand that can run independently or as part of `mycase pipeline` (all steps from config). The engine handles two Indian equity strategies: **Multibagger** (high-quality compounders, small/mid-cap focused) and **MFS-style multi-factor** (quality + value + momentum composite).
+Each step is a `mycase` subcommand that can run independently or as part of `mycase pipeline` (all steps from config). The engine handles multiple equity strategies across India and US universes: **Multibagger** (`multibagger`), **Early Multibagger** (`earlymb`), **Value** (`value`), **Fair Price** (`fairprice`), **US Quality-Momentum** (`us_quality_momentum`), baseline **MFS** (`standard`), and **Golden Triangle** (`golden`) cross-strategy convergence.
 
 ---
 
@@ -94,11 +94,10 @@ Live holdings (`GetHoldings`), positions (`GetPositions`), quotes (`GetQuotes`),
 
 | File | What it controls |
 |------|-----------------|
-| `config/pipeline.yaml` | Run parameters: index, strategy, top-N, capital, tolerances, alert credentials |
-| `config/mfs.json` | Factor weights per strategy (balanced / aggressive / conservative / multibagger) |
-| `config/themes.json` | Portfolio name → CSV path mapping |
-| `config/csvlinks.json` | Index name → NSE constituent download URL |
-| `config/governance.json` | Per-sector governance score overrides |
+| `config/defaults.yaml` | Master dual-country config: active market, per-strategy gates/weights, calendars, logging, scheduler |
+| `config/pipeline.yaml` | Profile-driven end-to-end pipeline runs: index, strategy, top-N, capital, tolerances, alerts |
+| `config/reference/india/` | India reference tables (`csvlinks.json`, `governance.json`, `management_alerts.json`, `sector_tam.json`, `themes.json`) |
+| `config/reference/us/` | US reference tables (`csvlinks.json`, `schwab.json.example`) |
 
 ---
 

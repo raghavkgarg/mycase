@@ -34,7 +34,7 @@ just adds any missing tables.
   to the DB behind an editing UI).
 - **Human-readable reports** (`report/…/*.txt`) — opened in an editor.
 - **Backups** (`data/backups/*.csv`) — exist for manual `cp`-based recovery.
-- **Config files** (`pipeline.yaml`, `mfs.json`, …) — version-controlled, not runtime data.
+- **Config files** (`defaults.yaml`, `pipeline.yaml`, …) — version-controlled, not runtime data.
 
 ---
 

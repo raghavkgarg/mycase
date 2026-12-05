@@ -16,7 +16,7 @@ The design constraint that shaped everything: it must be transparent enough that
 
 The core workflow is implemented and working end-to-end:
 
-**Stock Selection**: Two strategies — Multibagger (11 hard filters + 100-point scoring, focused on small/mid-cap quality compounders) and MFS multi-factor (16-factor scoring covering return quality, risk, valuation, and fundamentals). Both strategies are parameterized, not hardcoded — factor weights live in `config/mfs.json` and can be adjusted without touching code.
+**Stock Selection**: Multiple strategies — Multibagger (11 hard filters + 100-point scoring), Early Multibagger (`earlymb`), Value, Fair Price, US Quality-Momentum, and MFS multi-factor. All strategies are parameterized, not hardcoded — factor weights and gates live in `config/defaults.yaml` and can be adjusted without touching code.
 
 **Weight Optimization**: Inverse-volatility and MFS-score-proportional weighting, both with iterative sector caps (25% max per sector, max 3 stocks per sector) and per-stock caps. The optimizer prevents concentration in any single sector or stock without requiring the investor to manually balance.
 

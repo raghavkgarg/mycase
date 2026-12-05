@@ -81,7 +81,7 @@ Golden-copy CSVs are mutated only through the explicit `mycase merge golden` com
 - User preferences (`config/defaults.json`) provide convenience defaults; explicit flags always override — config never forces behavior.
 - Config files are read-only at runtime; the system never writes back to its own config as a side effect.
 - Config structs are additive/backward-compatible: new fields default to zero-value and don't break existing files (cf. EBM `HardFilters` fields, `AllowCashOnSectorCapExhaustion`; `LoggingConfig.File` is a `*bool` so absence ≠ false).
-- Strategy/behavior config (`mfs.json`, `pipeline.yaml`) is version-controlled; secrets/tokens are separate, gitignored files referenced by key name.
+- Strategy/behavior config (`defaults.yaml`, `pipeline.yaml`) is version-controlled; secrets/tokens are separate, gitignored files referenced by key name.
 - Method/name aliasing handled at the config-load boundary, not scattered through call sites (`earlymb`→`early_multibagger` normalized in `LoadHardFilters`, `pkg/config/config.go`).
 - Config loading is a leaf concern (`pkg/config`, zero internal imports); it parses, it doesn't orchestrate.
 - Absent/malformed optional config degrades to zero-value defaults, never panics (`LoadUserDefaults` returns `defaults` on any open/decode error).
@@ -94,11 +94,10 @@ There is **no dedicated validation layer**. Loaders (`LoadUserDefaults`, `LoadHa
 
 | File | Owner (loader/struct) | Scope | Content |
 |------|-----------------------|-------|---------|
-| `config/defaults.json` | `config.UserDefaults` / `LoggingConfig` | per-user | broker/market/index/method/topN/range convenience defaults + logging block |
-| `config/mfs.json` | `LoadHardFilters` → `MFSStrategies` | per-strategy | `filters.<method>` hard-filter thresholds + factor `score_weight_*`; `strategies.<name>` MFS optimizer weights |
-| `config/governance.json` | `LoadGovernance` | per-strategy input | promoter-pledge percentages |
-| `config/pipeline.yaml`, `config/pipeline_us.yaml` | `UserDefaults.PipelineConfig` | per-market pipeline | pipeline stage config |
-| `config/themes.json`, `csvlinks.json`, `sector_tam.json`, `customer_concentration.json`, `management_alerts.json` | strategy inputs | per-strategy | domain reference data |
+| `config/defaults.yaml` | `pkg/config/defaults_yaml.go` | global + per-market | `active_market`, `system` (logging, raw_capture, scheduler), `markets.<country>.strategies.<name>` hard filters + `score_weight_*` + `mfs_weights` |
+| `config/pipeline.yaml` | `UserDefaults.PipelineConfig` | per-profile pipeline | pipeline stage config (`india-multibagger`, `india-earlymb`, `us-momentum`) |
+| `config/reference/india/` | `LoadGovernance`, theme/CSV loaders | India strategy inputs | `themes.json`, `csvlinks.json`, `governance.json`, `sector_tam.json`, `management_alerts.json` |
+| `config/reference/us/` | constituent loader | US strategy inputs | `csvlinks.json`, `schwab.json.example` |
 | `config/schwab.json` (+ `.example`), Zerodha creds | `config.Config` / `LoadConfig` | per-user secret | credentials; **gitignored**, referenced by key name, never logged by value |
 
 Rule of thumb: **authored/behavioral inputs and credentials → config files; derived/fetched/run-tracked state → DuckDB.**
@@ -178,7 +177,7 @@ Each `SelectTopN*` records raw ranks, applies per-sector caps (`maxPerSector`, `
 
 ### Factor-weight config conventions
 
-Weights live in `config/mfs.json`, loaded by `LoadStrategyConfig(opts.Method)`, in two blocks: `filters.<method>` carries hard-filter thresholds *and* `score_weight_*` factor weights (e.g. US quality-momentum: ROIC 20, FCF-yield 20, 12m-momentum 15, earnings-quality 15, shareholder-yield 15, low-vol 15); `strategies.<name>` carries the MFS optimizer weights consumed as `cfg.Weights` by the standard/EBM path. A new strategy adds its own block here and its own Score/Select/Normalize trio — no IO or data-layer change.
+Weights live in `config/defaults.yaml` (under `markets.<country>.strategies.<method>`), loaded by `LoadStrategyConfig(opts.Method)`: hard-filter thresholds sit alongside `score_weight_*` factor weights (e.g. US quality-momentum: ROIC 20, FCF-yield 20, 12m-momentum 15, earnings-quality 15, shareholder-yield 15, low-vol 15) and `mfs_weights` consumed as `cfg.Weights` by the standard/EBM path. A new strategy adds its own block here and its own Score/Select/Normalize trio — no IO or data-layer change.
 
 ### Where derived metrics live — and the RSI/momentum-persists-zero bug
 

@@ -103,6 +103,8 @@ the guide (see the [preface](preface.md)).
 | CLI rendering layer (`pkg/render`) | Ch. 6 Rendering |
 | Hysteresis / anti-churn cooldown; market-aware EOD settlement; standardized rate limiting; home-relative config resolution | Ch. 2, Ch. 4 |
 | **Indian-equity strategies & infra:** Multibagger, Early Multibagger, Value, MFS, Zerodha execution, India cost model, Screener/nselib, Themes | Ch. 12–14, 16, 17, 22 |
+| **Autonomous Scheduler & Recovery:** unified daily EOD/drift/rebalance orchestrator (`pkg/scheduler`) and operational recovery playbook | [Scheduler](4-10-scheduler.md), [Contingency](4-20-contingency.md) |
+| **EarlyMB Phase 0–3 Sharpening & Governance:** Three-Tier `pkg/pithistory` engine, canonical portfolio state, policy-split regimes, statistical rigor (`VAR-001`–`VAR-008`) | [Feature Specs](1-40-strategy-emb-feature-specs.md), [Arch Specs](1-41-strategy-emb-architecture-specs.md), [Refinement](5-10-Refinement.md) |
 
 ### Specced but not built
 
@@ -203,7 +205,7 @@ Observability**. Remaining open items:
   is gated on that. See **Ch. 10 Storage**.
 
 ---
-### Phase 12: Autonomous Scheduler (design — not yet built)
+### Phase 12: Autonomous Scheduler *(shipped)*
 
 **Goal**: the system runs itself at the right cadence without a human remembering to
 invoke commands — while preserving the investor-in-the-loop rule for anything that

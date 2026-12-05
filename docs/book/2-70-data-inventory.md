@@ -89,11 +89,12 @@ execution/                              # Live Broker Execution & Operational St
 
 #### `data/mycase.db` (~69.5 MB)
 * **Status**: **CRITICAL / REQUIRED**
-* **What it is**: The unified, master DuckDB analytical database for the entire project. It contains all 14 tables and views:
-  - **Market data**: `prices`, `fundamentals`, `cache_meta`, `holidays`
-  - **Research & PIT**: `pit_runs`, `pit_candidate_scores`, `v_pit_candidate_scores`, `v_pit_runs`, `index_constituents`
+* **What it is**: The unified, master DuckDB analytical database for the entire project, containing all market, EDGAR, PIT, paper-ledger, pipeline, and theme tables and views:
+  - **Market data & ops**: `prices`, `fundamentals`, `cache_meta`, `holidays`, `delivery_series`, `trading_days`, `price_spike_exceptions`, `manual_interventions`
+  - **US SEC EDGAR**: `edgar_cik_map`, `edgar_facts`
+  - **Research, PIT & Paper Ledger**: `pit_runs`, `pit_candidate_scores`, `pit_holdings`, `pit_data_health`, `pit_fairprice_scores`, `index_constituents`, `stage1_shadow_results`, `radar_episodes`, `radar_horizon_returns`, `pead_episodes`, `pead_horizon_returns`, `paper_ledger_positions`, `paper_ledger_events`, `paper_ledger_daily`, and views `v_pit_candidate_scores`, `v_pit_runs`, `v_fairprice_alpha_tracking`, `v_data_integrity_check`, `v_strategy_consensus`, `v_pit_data_health`
   - **Pipeline & Portfolios**: `pipeline_runs`, `index_picks`, `proposals`, `selections`
-  - **Themes**: `theme_rebalances`, `theme_history`
+  - **Themes & Attribution**: `theme_rebalances`, `theme_history`, `nav_history`
 * **Provenance**: Initialized and maintained by `pkg/themedb`, `pkg/cache`, and `pkg/pithistory`. Consolidated from legacy `cache.db` and `pit_history.db`.
 * **Consumers**: Core CLI and packages (`main.go`, `cmd/*`, `pkg/cache`, `pkg/pithistory`, `pkg/themedb`, `pkg/server`, `pkg/themereturn`).
 * **Recreation / Recovery**:
@@ -114,7 +115,7 @@ These CSV files represent the active golden copy of holdings and weights for con
 | `data/aitheme.csv` | **REQUIRED** | Theme AI Advice | 20% | `cmd/pipeline.go`, `pkg/themereturn`, `pkg/server` |
 | `data/modularmicro.csv` | **REQUIRED** | Theme Micro Advice | 30% | `cmd/pipeline.go`, `pkg/themereturn`, `pkg/server` |
 | `data/myall.csv` | **REQUIRED** | Theme KK Advise | 30% | `cmd/pipeline.go`, `pkg/themereturn`, `pkg/server` |
-| `data/hydrogen.csv` | **REQUIRED** | Theme Hydrogen Nuclear | 0% (satellite) | `config/themes.json`, `pkg/themedb` |
+| `data/hydrogen.csv` | **REQUIRED** | Theme Hydrogen Nuclear | 0% (satellite) | `config/reference/india/themes.json`, `pkg/themedb` |
 | `data/earlymb_live.csv` | **REQUIRED** | Early Multibagger Live Satellite Basket | Satellite | `config/pipeline.yaml`, `pkg/stockpicker` |
 | `data/us_microsmall.csv` | **REQUIRED** | US S&P 500 Quality Momentum Portfolio | US Account | `config/pipeline.yaml`, `pkg/stockpicker` |
 

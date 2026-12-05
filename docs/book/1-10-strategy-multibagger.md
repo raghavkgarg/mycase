@@ -245,7 +245,7 @@ flowchart TD
         I --> I1["Calculate raw technical & fundamental indicators"]
         I1 --> I2["Impute missing values using cohort averages"]
         I2 --> I3["Min-Max Normalization via scaleMinMax"]
-        I3 --> I4["Apply weights from config/mfs.json"]
+        I3 --> I4["Apply weights from config/defaults.yaml"]
         I4 --> I5["SelectTopNStandard & Normalize weights with 25% sector caps"]
     end
 
@@ -275,10 +275,10 @@ flowchart TD
 
 ### Configuration vs. Hardcoded Logic
 
-To maintain flexibility, the engine balances configurable settings in mfs.json with hardcoded quantitative checks in the Go packages.
+To maintain flexibility, the engine balances configurable settings in `config/defaults.yaml` with hardcoded quantitative checks in the Go packages.
 
-#### 1. Configurable Criteria (mfs.json)
-The 11 absolute safety/hard filters and strategy scoring weights are fully adjustable in the `config/mfs.json` file. 
+#### 1. Configurable Criteria (`defaults.yaml`)
+The 11 absolute safety/hard filters and strategy scoring weights are fully adjustable under `markets.india.strategies.multibagger` in `config/defaults.yaml`.
 
 For the `multibagger` method, the following filter parameters are mapped:
 * `"min_market_cap"`: Minimum company size (in Rupees, default `5,000,000,000` / ₹500 Cr).
@@ -310,7 +310,7 @@ For the `multibagger` method, the following filter parameters are mapped:
 * `"hysteresis_require_growth_acceleration"`: If true, existing holdings in the buffer zone forfeit buffer protection if sales growth decelerates ($TTM \le 3Y\text{ CAGR}$) (default `true` in `config/pipeline.yaml`).
 
 #### 2. Hardcoded Rules & Logics
-While all parameters and thresholds are now configurable in mfs.json, the underlying core mathematical check logic remains built into the Go packages:
+While all parameters and thresholds are configurable in `defaults.yaml`, the underlying core mathematical check logic remains built into the Go packages:
 * **Operational Metrics Check (Asymmetric Entry vs. Exit Gate)**:
   - **New Candidate Entry Gate ($\ge 2/3$)**: A new entrant must satisfy at least **2 out of the following 3** conditions to qualify:
     1. **Sales Growth Accelerator**: TTM Revenue Growth exceeds 3-Year CAGR (`TTM Growth > 3-Year CAGR`).

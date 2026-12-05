@@ -482,3 +482,21 @@ The `report/` tree is not an isolated output sink; several core Go packages and 
 | **Customer Concentration Scanner** | `python3 scripts/check_customer_concentration.py ACUTAAS` | Resolved PDF from `report/annual_reports/` and extracted Ind AS 108 data | **PASSED** |
 | **Portfolio Report Command** | `go run . report -f data/microsmall.csv -m multibagger` | Generated formatted `03_portfolio_report.txt` | **PASSED** |
 | **Go Test Suite** | `go test ./pkg/csvloader ./pkg/stockpicker ./pkg/selectiontracker` | All tests passed with 0 failures | **PASSED** |
+
+---
+
+## 9. Phase 0–3 Section Schema & Telemetry Additions (`1bf64e1`)
+
+The Master PIT Report (`report/EMB_MMDDYY_HHMMSS.txt`) and `synthesis_facts_*.json` sidecar were extended with the following verified fields and sections (reference run: `report/EMB_120526_152854.txt`):
+
+| Section | Added / Updated Telemetry | Source File |
+|---|---|---|
+| **Header** | Clean `commit <sha>` (without `+dirty` on clean tree) + `Config SHA` | `analytics.go` |
+| **`§A4.3`** | Rolling `60`-session `TapeZScore` (`z=+2.51..+2.57`, `MAXIMUM_SEVERITY_BETA_BOUNCE` when `z > 2.0`) | `eval_gainers.go`, `phase2_helpers.go` |
+| **`§A5`** | Reframed positive gainers as chase/mean-reversion risk (`ScoreAccel T+21 OLS -1.04%/SD`) & decliners for mean-reversion | `eval_trajectory.go` |
+| **`§A6` / `§A7`** | `Ex-Top Attribution`, `Net-of-Friction/Tax` (`STT 0.1%/side`, `₹18/scrip/day DP`, `20%+4%` STCG, `30%+4%` `LIQUIDCASE` slab), `Stop Calibration (ENH-2.3)` (`73.2%` illustrative `n=6`), suppressed scorecard (`n < 10`), `ENH-00` `DISCRETIONARY_OVERRIDE` + `HELD_DELIV_FLIGHT` + `CF T21_DECAY` | `eval_paper_ledger.go`, `paper_ledger.go` |
+| **`§B1` / `§B6`** | `↑PEAD-CAUT` badge (`§B1`) and `Signal Posture: PEAD-CAUTION` header (`§B6`) | `eval_launchpad.go`, `eval_pead.go` |
+| **`§C5`** | `Policy-Split Expansion Readiness (R_eff >= 0.50)` (`LEGACY_LADDER` vs. `BINARY_POLICY`), `regime_policy_supported`, post-`0.50` drawdown, and `0.20` Contraction floor artifact note | `eval_regime.go`, `stats_rigor.go` |
+| **`§D1`** | `Run Provenance & Mix` + `Regime Input Sentry` (`SATURATED 0.20/1.00`, `SLEW_HOLD`, `FROZEN_STALE`) | `eval_health.go`, `history_queries.go` |
+| **`§D2`–`§D7`** | `Provenance Mix` header; `§D2` `n_eff`, `T+21 W%`, `T+21 Liq`, `21D MAE`, `Clust 95% CI`, `BH q`; `§D3` separate `All-Names Sole-Blocker Ledger`; `§D4` `Abs Ret`, `LiqRel`, `Clustered 95% CI`, `BH q`, `PEAD-CAUTION`; `§D5` two-way `Clust 95% CI` (`INSUFF_CLUST` `<10/10`) + `MFE%`/`MAE%`; `§D6` policy-split rows + `LiqRel` + `0.20` floor note; `§D7` dynamic `NO BLOCK STATS (n_blocks=2)` + `Pillar 3` multi-horizon shadow line | `eval_launchpad.go`, `eval_radar.go`, `eval_pead_alpha.go`, `eval_shadow.go`, `eval_stratification.go`, `eval_rank_ic.go` |
+| **`§E1`–`§E8`** | `§E1` `Regime Exit Buffer` (`R_eff - 0.50`); `§E2` reconciled single primary reason (`OVEREXT-DEFER [PEAD-CAUTION]`); `§E4` live `z` reading; `§E7` `Within-Pool ValPct` (display-only); `§E8` `E8 Fragility Sizing` (`0.50x`) + `Clean T+21 Queue` (`[NSE:THELEELA \| Grade C \| 0.50x \| ValPct 60 \| Shadow1x=true]`) | `eval_synthesis.go` |

@@ -240,7 +240,7 @@ To ensure that selected large-cap stocks are genuinely cheap (and not just cheap
 
 ---
 
-## 11. Configuration Schema (`config/mfs.json`)
+## 11. Configuration Schema (`config/defaults.yaml` — `markets.india.strategies.value`)
 
 ```json
 {

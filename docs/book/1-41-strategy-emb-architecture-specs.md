@@ -49,12 +49,18 @@ The subsystem is architected into three distinct tiers to decouple data modeling
 1. **Tier 1 (Domain Models)**: Located in [`models_analytics.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/models_analytics.go), domain structs define all intermediate and final outputs (`AttritionReport`, `RegimeSentryReport`, `SectorDefenseReport`, `TrajectoryShiftReport`, `LaunchpadRunwayReport`, `NearMissRadarReport`, `DailyGainersReport`, `ShadowDivergenceReport`, `GateChurnReport`, `RegimeStratificationReport`, etc.). They carry standard JSON tags for export to external reporting tools or front-ends.
 2. **Tier 2 (Analytical Engines)**: Functions prefixed with `Analyze*` accept a `context.Context` and parameter inputs, execute parameterized SQL queries against DuckDB, apply mathematical bounds and statistical filters, and return typed Tier 1 report pointers.
 3. **Tier 3 (Decoupled Renderers)**: Functions prefixed with `Render*Report` take `io.Writer` and a typed report pointer. They handle ANSI color formatting, monospace column alignment, and terminal presentation. Wrapper methods prefixed with `Print*` combine Tier 2 analysis with Tier 3 rendering to `os.Stdout`.
+4. **Core Support & State Modules**:
+   - [`portfolio_state.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/portfolio_state.go) (`CanonicalPortfolioState`, `BuildCanonicalPortfolioState`, `ApplyCanonicalPortfolioState`): Single canonical portfolio state uniting `§A1`/`§A2`, `§C4`, `§C5`, and `Part E` with `§B0.0` active holdings and `T+1` queue.
+   - [`entry_hygiene.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/entry_hygiene.go) (`IsPivotOverextended`, `EvaluateEntryOverextension`): Anti-chase `OVEREXT-DEFER` guard using `(close - sma20) / atr10`.
+   - [`delivery_backfill.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/delivery_backfill.go) (`BackfillDeliveryAndScoreAccel`, `SyncSmoothedAndAccelScores`): Historical delivery-delta, `ScoreAccel`, and smoothed-score backfill across `pit_candidate_scores`.
+   - [`recompute_prices.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/recompute_prices.go) (`RecomputePriceDerivedMetrics`): Powers `mycase pit recompute-prices`, recomputing price-derived metrics strictly `<= asOfDate` without mutating Stage-1 gate outcomes.
+   - [`bottleneck.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/bottleneck.go) (`BottleneckDetail`, `classifyCashFlowWithContext`, `classifyROCE`, `classify52WHigh`, `classifySMA`, `classifyDebt`): Shared Stage-1 failure diagnostics and near-miss distance classifiers.
 
 ---
 
 ## 2. Declarative Pipeline Orchestration
 
-The top-level orchestration lives in [`analytics.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/analytics.go). Through `p.RunDeepAnalysis(ctx, indexName, method, lookbackDays)`, the entire analytical deduction pipeline executes as an explicit, 200-line sequence:
+The top-level orchestration lives in [`analytics.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/analytics.go). `p.RunDeepAnalysisWithOptions(ctx, indexName, method, opts, w)` (and its wrapper `RunDeepAnalysis`) drives the full `§A`–`§E` pipeline in `--mode daily` (default: Parts A–C + E) or `--mode audit`/`full` (`--audit`/`--full`, Parts A–E), historically sequenced as:
 
 ```go
 func (p *DB) RunDeepAnalysis(ctx context.Context, indexName, method string, lookbackDays int, marketOverride ...string) error {
@@ -663,4 +669,25 @@ Defined in [`eval_synthesis.go`](file:///Users/raghavgarg/Projects/myGo/mycase/p
 | **Machine Telemetry Sidecar** | `report/payload/synthesis_facts_MMDDYY_HHMMSS.json` | Compact JSON Payload | Tier 3 AI Narrator / Dashboards / APIs |
 | **Symlink to Latest Telemetry** | `report/payload/synthesis_facts.json` | Symlink / Copy | Automated Morning CRON Scripts |
 | **Executive Morning Verdict** | Terminal / Chat UI (Tier 3 LLM) | 1-Paragraph Text (<160w) | Portfolio Manager Pre-Open Directive |
+
+---
+
+### Phase 1–3 Statistical, Provenance & Execution Architecture (`1bf64e1`)
+
+1. **Provenance Schema & Safe View Projection ([`db.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/db.go), [`history_queries.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/history_queries.go), [`eval_health.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/eval_health.go)):**
+   - Added `config_sha` and `capture_mode` (`LIVE` | `RECOMPUTED` | `UNKNOWN`) to `pit_runs` with automatic `UNKNOWN` backfill for historical rows.
+   - Replaced `SELECT * FROM pit_runs` in `v_pit_runs` with explicit column projection across all `UNION ALL` branches so `ALTER TABLE` migrations never cause view column-count mismatches.
+   - `GetProvenanceSummary` surfaces `ProvenanceMix` (`LIVE`, `RECOMP`, `UNK`, `+dirty`, `ConfigSHAs`, `Clean-LIVE`) across `§D1`, `§D2`, `§D4`, `§D5`, `§D6`, and `§D7` without emptying `§D` tables; formal promotion checks filter strictly to clean `LIVE` runs.
+   - `EvaluateRegimeFreeze` (`§D1`) inspects `R_eff` alongside `r_raw`, `stage1_survivors`, `bench_last_bar`, and `breadth_last_bar`, exempting `0.20`-floor / `1.00`-cap saturation and labeling `SLEW_HOLD` vs. `FROZEN_STALE`.
+
+2. **Statistical Rigor Engine ([`stats_rigor.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/stats_rigor.go)):**
+   - **Dynamic Block Display (`DynamicNBlocks`, `FormatBlockStatsDisplay`):** `n_blocks = floor(matured_T21_dates / 21)`. Prints `NO BLOCK STATS (n_blocks=N)` when `< 3`, per-block values + sign-consistency tagged `PROVISIONAL (per-block, n_blocks=N)` for `3 <= n_blocks < 5`, and deterministic bootstrap `95%` CIs from `n_blocks >= 5` (promotion gated at `>= 8`).
+   - **Two-Way Clustered Variance (`TwoWayClusteredMeanCI`):** Cameron–Gelbach–Miller (`date + ticker`) clustering with a strict `>= 10` clusters per dimension floor; emits `INSUFFICIENT CLUSTERS` when `< 10/10` (`§D2`, `§D4`, `§D5`, `§D6`).
+   - **BH FDR & `LIQUIDCASE`-Relative Joins:** `ComputeBHFDR` computes Benjamini–Hochberg `q`-values across `§D2`, `§D4`, `§D5`, `§D6`, and `§D3` sole-blockers. `LookupLiquidCaseHorizonReturns` joins `NSE:LIQUIDCASE` horizon returns, backed by automatic `NSE:LIQUIDCASE` bhavcopy healing in [`delivery_sync.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/delivery_sync.go).
+
+3. **Disqualification Reconciliation & Portfolio Friction ([`eval_synthesis.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/eval_synthesis.go), [`phase2_helpers.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/phase2_helpers.go), [`tax.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/costs/tax.go), [`phase3_helpers.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/phase3_helpers.go)):**
+   - Removed the hardcoded `"SCORE_ACCUMULATION_GATE"` fallback in `§E2` synthesis; `ReconcileDisqualReason` enforces `QUARANTINE > OVEREXT-DEFER > DEFICIT > ALLOC BUFFER` (precomputing `EvaluateEntryOverextension` before `§E2` and reconciling `CleanT21Queue` + `ValPctMap` in `ReconcileSynthesisWithPortfolio`).
+   - Added `PortfolioTaxConfig` & `ComputePortfolioNetTax` (`20%` STCG + configurable surcharge + `4%` cess with portfolio loss set-off; separate `30%` + `4%` `LIQUIDCASE` slab-rate tax; `₹18` GST-inclusive DP per scrip per day via `ComputeSellDPCharge`; `0.1%` delivery STT) and ADV-tiered `V2` fallback slippage (`25 / 50 / 75 bps` on `T+1 Open`).
+   - Added `ComputeAllNamesSoleBlockerLedger` (`§D3`), `EvaluateStopCalibration` (`§A6`/`§A7`), and `FormatP3MultiHorizonShadow` (`§D7`).
+   - **DuckDB Single-Connection Discipline:** Queries in `pkg/pithistory` close `sql.Rows` before issuing nested lookups (`GetProvenanceSummary`, `epQuery`) to avoid deadlocking DuckDB's `MaxOpenConns(1)` pool.
 

@@ -13,7 +13,7 @@ Practical usage guide: common workflows, every command with realistic examples, 
 5. [Portfolio Health & Drift Monitoring](#5-portfolio-health--drift-monitoring)
 6. [Cache Management & Consolidated DuckDB](#6-cache-management)
 7. [Pipeline (Full Automation)](#7-pipeline-full-automation)
-7b. [Tax-Loss Harvesting (US)](#7b-tax-loss-harvesting-us)
+7b. [Tax-Loss Harvesting (US)](#7c-tax-loss-harvesting-us)
 8. [Unified Database Operations (`db`)](#8-unified-database-operations-db)
 9. [Theme Lifecycle & Versioning (`theme`)](#9-theme-lifecycle--versioning-theme)
 10. [Point-in-Time Quantitative Research (`pit`)](#10-point-in-time-quantitative-research-pit)
@@ -292,7 +292,7 @@ mycase basket --live --tax-optimize data/us_quality
 ```
 
 The basket command automatically:
-- **Cross-Theme Shared Holding Audit & Protection**: When multiple themes in `themes.json` share securities (e.g. `LIQUIDCASE` cash ETF or overlapping equities like `NETWEB`), prints an upfront audit table reconciling gross vs net baseline value, isolates other themes' units, and protects other themes' active holdings from being accidentally liquidated upon an exit.
+- **Cross-Theme Shared Holding Audit & Protection**: When multiple themes in `config/reference/india/themes.json` share securities (e.g. `LIQUIDCASE` cash ETF or overlapping equities like `NETWEB`), prints an upfront audit table reconciling gross vs net baseline value, isolates other themes' units, and protects other themes' active holdings from being accidentally liquidated upon an exit.
 - Filters micro-transactions where `cost/value > 0.5%` (DP charge dominates small sell orders)
 - Prints STCG/LTCG warnings for sell orders based on Finance Act 2024 rates (India) or federal ST/LT rates (US)
 - Shows total transaction cost summary
@@ -349,7 +349,7 @@ For purchase dates > 7 days ago, the command automatically switches to daily clo
 
 ### Holdings Snapshot
 
-View current Zerodha portfolio holdings grouped by theme (`config/themes.json`) with P&L and allocation breakdown:
+View current Zerodha portfolio holdings grouped by theme (`config/reference/india/themes.json`) with P&L and allocation breakdown:
 
 ```bash
 # Dry-run / mock holdings snapshot
@@ -623,7 +623,7 @@ schedule:
 
 ---
 
-## 7b. Tax-Loss Harvesting (US)
+## 7c. Tax-Loss Harvesting (US)
 
 FIFO lot tracking and tax-loss harvesting for US portfolios. Requires Schwab auth (`mycase auth --broker schwab`).
 
@@ -697,7 +697,7 @@ The database partitions into 4 architectural domains:
 
 ## 9. Theme Lifecycle & Versioning (`theme`)
 
-Manage active investment themes (configured in `config/themes.json`) with version-controlled constituent turnover and rebalance history.
+Manage active investment themes (configured in `config/reference/india/themes.json`) with version-controlled constituent turnover and rebalance history.
 
 ```bash
 # Display active constituent roster and weight breakdown for a theme
@@ -737,13 +737,15 @@ mycase pit stats --ticker INOXINDIA
 # Targeted recovery: re-fetch and re-score failed candidates without re-evaluating 750 stocks
 mycase pit retry --index niftytotalmarket --method earlymb --date 2026-09-10
 
-# Run deep 14-section quantitative deduction analysis (Summary Box, funnel, sentry, quantiles, Launchpad 7A/7B/7C, radar, PEAD, IC)
+# Run deep quantitative deduction analysis (daily Parts A-C/E default, or --audit/--full for Parts A-E + --report auto)
 mycase pit analysis --index niftytotalmarket --method earlymb
+mycase pit analysis --index niftytotalmarket --method earlymb --audit --report auto
+mycase pit analysis --index niftytotalmarket --method earlymb --full-history
 
 # Recompute only price-derived metrics (Comp RS, VCP, scores) strictly <= as_of_date without mutating Stage-1 outcomes
 mycase pit recompute-prices --index niftytotalmarket --method earlymb
 
-# Inspect standalone curated LAUNCHPAD-ARMED ignitions (or --raw for all unfiltered triggers)
+# Inspect standalone curated LAUNCHPAD-ARMED ignitions (--all for every session, --raw for unfiltered triggers)
 mycase pit --index niftytotalmarket --method earlymb --armed
 ```
 
