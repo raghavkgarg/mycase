@@ -92,8 +92,24 @@ func TestRenderDailyGainersReport_Synthetic(t *testing.T) {
 	if !strings.Contains(out, "Model Attribution & Predictive Readout") {
 		t.Errorf("expected readout section, got:\n%s", out)
 	}
-	if !strings.Contains(out, "CF#1") {
-		t.Errorf("expected CF#1 attribution for Trent, got:\n%s", out)
+	if !strings.Contains(out, "CF#1·B5") {
+		t.Errorf("expected CF#1·B5 attribution for Trent, got:\n%s", out)
+	}
+	if strings.Contains(out, "8A-") || strings.Contains(out, "·8A") {
+		t.Errorf("did not expect legacy 8A radar label in report, got:\n%s", out)
+	}
+
+	var a4Buf bytes.Buffer
+	RenderDailyGainersReportA4(&a4Buf, report, "₹")
+	a4Out := a4Buf.String()
+	if !strings.Contains(a4Out, "CF#1·B5") {
+		t.Errorf("expected CF#1·B5 attribution in A4 report, got:\n%s", a4Out)
+	}
+	if !strings.Contains(a4Out, "B5-Nd = cumulative historical days on radar") {
+		t.Errorf("expected B5-Nd footnote in A4 report, got:\n%s", a4Out)
+	}
+	if strings.Contains(a4Out, "8A-") || strings.Contains(a4Out, "·8A") {
+		t.Errorf("did not expect legacy 8A radar label in A4 report, got:\n%s", a4Out)
 	}
 }
 

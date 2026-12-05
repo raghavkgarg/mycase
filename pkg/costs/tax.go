@@ -90,3 +90,40 @@ func ClassifySell(ticker string, qty int, sellPrice, avgCost float64, purchaseDa
 
 	return w
 }
+
+// PortfolioTaxConfig configures portfolio-level India equity STCG (with surcharge & cess),
+// separate LIQUIDCASE slab-rate taxation, and per-scrip-per-day DP charges (ENH-2.2).
+type PortfolioTaxConfig struct {
+	STCGRate            float64 // default 0.20 (20%)
+	SurchargeRate       float64 // default 0.0 (configurable)
+	CessRate            float64 // default 0.04 (4% health & education cess)
+	LiquidCaseSlabRate  float64 // default 0.30 (slab rate for debt/liquid ETFs like LIQUIDCASE)
+	DPChargePerScripDay float64 // default 18.0 (₹18 GST-inclusive per scrip per day on sells)
+	STTRate             float64 // default 0.001 (0.1% per side on delivery)
+}
+
+// DefaultPortfolioTaxConfig returns the default ENH-2.2 portfolio tax & friction configuration.
+func DefaultPortfolioTaxConfig() PortfolioTaxConfig {
+	return PortfolioTaxConfig{
+		STCGRate:            STCGRate,
+		SurchargeRate:       0.0,
+		CessRate:            0.04,
+		LiquidCaseSlabRate:  0.30,
+		DPChargePerScripDay: 18.0,
+		STTRate:             0.001,
+	}
+}
+
+// ComputePortfolioNetTax computes portfolio-level equity STCG (with loss set-off, surcharge & cess)
+// and separate LIQUIDCASE slab-rate tax (ENH-2.2).
+func ComputePortfolioNetTax(equityRealizedGain, liquidCaseGain float64, cfg PortfolioTaxConfig) (equitySTCG, liquidCaseTax, totalTax float64) {
+	mult := (1.0 + cfg.SurchargeRate) * (1.0 + cfg.CessRate)
+	if equityRealizedGain > 0 {
+		equitySTCG = equityRealizedGain * cfg.STCGRate * mult
+	}
+	if liquidCaseGain > 0 {
+		liquidCaseTax = liquidCaseGain * cfg.LiquidCaseSlabRate * mult
+	}
+	totalTax = equitySTCG + liquidCaseTax
+	return equitySTCG, liquidCaseTax, totalTax
+}

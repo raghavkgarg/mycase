@@ -225,8 +225,8 @@ func TestRenderExecutiveSummaryReport_NoBoxTruncationOnLongFields(t *testing.T) 
 	if !strings.Contains(out, "VCP (+0.0592)") {
 		t.Errorf("expected full T+21 VCP IC without truncation, got:\n%s", out)
 	}
-	if !strings.Contains(out, "Inflow: GABRIEL (+6.8), ZYDUSLIFE (+5.6)") {
-		t.Errorf("expected full Inflow cell without clipping, got:\n%s", out)
+	if !strings.Contains(out, "Gainer: GABRIEL (+6.8), ZYDUSLIFE (+5.6)") {
+		t.Errorf("expected full Gainer cell without clipping, got:\n%s", out)
 	}
 	if !strings.Contains(out, "(CUPID -41.0, TIMEX -17.6) to catch") || strings.Contains(out, "to catch      ...") {
 		t.Errorf("expected unclipped declinersCatch cell, got:\n%s", out)
@@ -276,6 +276,42 @@ func TestRenderSectionA3_CashPreservation(t *testing.T) {
 	}
 	if !strings.Contains(out, "41 tracking (5 grad: BALRAMCHIN") {
 		t.Errorf("expected reconciled PEAD count '41 tracking (5 grad: BALRAMCHIN', got:\n%s", out)
+	}
+}
+
+func TestRenderSectionA1_ActiveHoldingOwnScores(t *testing.T) {
+	report := &ExecutiveSummaryReport{
+		AsOfDate:           "2026-11-27",
+		REff:               0.9100,
+		RegimeState:        "Expansion (Aggressive)",
+		HurdlePts:          32.97,
+		RawVelocity:        0.0300,
+		TopCandidateText:   "NSE:ACUTAAS (Raw: 35.5 / Eff: 32.3, Gap: QUALIFIED)",
+		TopCandidateGap:    2.53,
+		TopCandidateRaw:    35.5,
+		TopCandidateEff:    32.3,
+		ActiveHoldingCount: 1,
+		ActiveHoldingsText: "1 holding(s) (NSE:THELEELA @ 20.0%)",
+		ActiveHoldingItems: []ActiveHoldingItem{
+			{Ticker: "NSE:THELEELA", Weight: 0.20, Sector: "Consumer Cyclical", Score: 31.2, RawScore: 44.9},
+		},
+		CashPct:        80.0,
+		SectorCapsText: "Consumer Cyclical 20.0% (Cap: 25.0%, Headroom: 5.0%)",
+		HysteresisText: "0 buffer-guarded positions",
+	}
+
+	var buf bytes.Buffer
+	RenderSectionA1(&buf, report)
+	out := buf.String()
+
+	if !strings.Contains(out, "NSE:THELEELA @ 20.0%, Raw: 44.9 / Eff: 31.2, QUALIFIED") {
+		t.Errorf("expected A1 to render THELEELA's own Raw 44.9 / Eff 31.2 scores, got:\n%s", out)
+	}
+	if strings.Contains(out, "35.5") || strings.Contains(out, "32.3") {
+		t.Errorf("expected A1 NOT to leak ACUTAAS's 35.5 / 32.3 scores onto THELEELA, got:\n%s", out)
+	}
+	if !strings.Contains(out, "Cash : 80.0% [EOD]") {
+		t.Errorf("expected A1 to label EOD Snapshot [EOD], got:\n%s", out)
 	}
 }
 

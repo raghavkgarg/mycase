@@ -54,9 +54,9 @@ A single scheduler pass evaluates up to three distinct cadences based on configu
 
 ### Daily EOD Update (`CadenceEOD`)
 Fires every settled trading day. It delegates to `pkg/eod` (`eod.Run`), performing the following operations:
-- Updates historical price bars and volume data in DuckDB (`data/mycase.db`).
+- Updates historical price bars and volume data in DuckDB (`data/mycase.db`), automatically backfilling any Yahoo Finance `null` bars for NSE equities from local Bhavcopy caches.
 - Runs the active strategy screening models (such as `earlymb` and `multibagger` for Indian equities, or `us_quality_momentum` for US markets).
-- Resolves Point-in-Time (PIT) delivery volume and technical metrics.
+- Resolves Point-in-Time (PIT) delivery volume (including `BE`/`BZ`/`ST` Trade-to-Trade series from `BhavCopy_NSE_CM`) and technical metrics, then runs `HealStalePricesFromDelivery` to heal any remaining stale OHLCV series in DuckDB.
 - Reconciles active theme portfolios and persists daily valuation snapshots into the theme database.
 - Redirects stdout screening tables to debug log channels to keep scheduler logs clean and parseable.
 
@@ -248,17 +248,26 @@ Use this section to verify scheduled execution or swiftly resolve any anomalies 
 
 Once the clock passes 17:30 IST on a trading session:
 
-1. **Check OS Scheduler Execution**:
+1. **Run Scheduler Health & Status First**:
+   ```bash
+   # Verify LaunchAgent registration, DB access, lock state, and holiday calendar
+   mycase scheduler doctor
+
+   # Verify last EOD/drift/rebalance dates vs latest settled trading day
+   mycase scheduler status
+   ```
+
+2. **Check OS Scheduler Execution & Logs**:
    ```bash
    # Check if launchd job is registered and clean (last exit code 0)
    launchctl list | grep com.mycase.scheduler
 
    # Check recent scheduler execution logs
    tail -n 30 data/logs/scheduler-runs.log
-   tail -n 50 data/logs/scheduler.log
+   tail -n 50 data/scheduler.log
    ```
 
-2. **Verify Point-in-Time Health**:
+3. **Verify Point-in-Time Health**:
    ```bash
    mycase pit --index niftytotalmarket --method earlymb --analysis | head -n 30
    ```
@@ -272,14 +281,15 @@ Once the clock passes 17:30 IST on a trading session:
 
 ### 9.2 Troubleshooting Scenarios & Instant Fixes
 
-#### Scenario A: `⚠ Stale feed(s): 747 delivery behind <Date>` or `🔴 Critical frozen pillar metric(s)`
+#### Scenario A: `⚠ Stale feed(s): delivery behind <Date>` or `🔴 Critical frozen pillar metric(s)`
 - **Symptom**: Analysis Section A1 or Section D1 alerts that delivery dates are lagging behind the run date, or Pillar 4 (Deliv Δ) is marked `CRITICAL_FROZEN` (>10% flat).
-- **Root Cause**: The scheduled run executed before the exchange finished writing the MTO delivery file, or a temporary network drop interrupted ingestion.
+- **Root Cause**: The scheduled run executed before the exchange finished writing the MTO delivery file, `nsearchives.nseindia.com` timed out, or `BE`/`BZ`/`ST` (Trade-to-Trade) stocks were omitted from `MTO`.
+- **Diagnostics**: Check `data/logs/mycase-YYYY-MM-DD.jsonl` for `nselib.delivery_diag` (surfaces Python `stderr` HTTP status, `Last-Modified`, and timeouts via `slog.WarnContext`) and `pit.delivery_behind_as_of`.
 - **One-Command Fix**:
   ```bash
   mycase pit sync-delivery --index niftytotalmarket --date $(date +%Y-%m-%d)
   ```
-  *What this does*: Directly downloads `BhavCopy_NSE_CM_...zip` and `MTO_<date>.DAT`, merges deliverable volume for all 750 tickers into DuckDB, and recalculates health metrics in ~6 seconds.
+  *What this does*: Downloads `MTO_<date>.DAT` + `BhavCopy_NSE_CM_...zip` (using atomic bulk cache `_bulk_<date>.json` and backfilling `BE`/`BZ`/`ST` series at 100% gross delivery), merges deliverable volume into DuckDB, runs `HealStalePricesFromDelivery`, and recalculates health metrics.
 
 #### Scenario B: Machine Slept or Powered Down Through 17:30 IST
 - **Symptom**: `mycase scheduler status` reports `Last EOD` as the prior trading day.
@@ -302,16 +312,40 @@ Once the clock passes 17:30 IST on a trading session:
   rm -f data/scheduler.lock
   ```
 
-#### Scenario D: Manual EOD Screening & Snapshot Recovery
-If the automated scheduler was disabled or needs to be completely re-run for a specific strategy:
+#### Scenario D: Manual EOD Screening & Historical Date Backfill
+If the automated scheduler was disabled or needs to be re-run for a specific date (e.g., yesterday's settled session after an overnight network failure):
 ```bash
-# Force fresh screening and DuckDB snapshot generation
-mycase pit --index niftytotalmarket --method earlymb --force
-mycase pit --index niftytotalmarket --method multibagger --force
+# Run full 3-stage EOD pipeline for the current settled date
+mycase db update --index niftytotalmarket --method earlymb,multibagger --top 20 --force
+
+# Or backfill a specific historical settled date (YYYY-MM-DD)
+mycase pit update --index niftytotalmarket --method earlymb --top 20 --date YYYY-MM-DD --force
+mycase pit update --index niftytotalmarket --method multibagger --top 20 --date YYYY-MM-DD --force
+mycase pit sync-delivery --index niftytotalmarket --date YYYY-MM-DD
 
 # Verify audit appendix
 mycase pit --index niftytotalmarket --method earlymb --analysis --audit | grep -A 10 "D1. DATA INTEGRITY"
 ```
+
+#### Scenario E: `STALE_OHLCV_FEED` (Yahoo Finance `null` Bars on `.NS` Tickers)
+- **Symptom**: Section A1 shows `HOLD / DO NOT DEPLOY — DATA INTEGRITY GATE (STALE_OHLCV_FEED:...)` and Section D1 shows `N stale` OHLCV with `0 Deliv stale`.
+- **Root Cause**: Yahoo Finance occasionally returns `null` (`0`) close for recent settled `.NS` daily bars while NSE's official `BhavCopy_NSE_CM` already has the settled OHLCV.
+- **Built-In Resilience**:
+  1. At fetch time, `pkg/yfinance/prices.go` (`LoadCachedDeliveryByDate`) backfills any `null` NSE bar from `data/cache/delivery/<SYM>.json`.
+  2. Post-screening, `HealStalePricesFromDelivery` (`pkg/pithistory/delivery_sync.go`) upserts any remaining missing settled bars (`source = 'nse_bhavcopy'`) into DuckDB's `prices` table and refreshes `AuditDataHealth`.
+- **One-Command Fix**:
+  ```bash
+  mycase pit sync-delivery --index niftytotalmarket --date YYYY-MM-DD
+  ```
+
+#### Scenario F: Scheduler Did Not Fire (`LaunchAgent com.mycase.scheduler is NOT loaded`)
+- **Symptom**: `mycase-YYYY-MM-DD.jsonl` is empty (`0` bytes) and `scheduler-runs.log` has no entry for today.
+- **Root Cause**: `~/Library/LaunchAgents/com.mycase.scheduler.plist` is missing or unloaded (`mycase scheduler doctor` reports `Scheduler LaunchAgent com.mycase.scheduler is NOT loaded`).
+- **One-Command Fix**:
+  ```bash
+  mycase scheduler install
+  mycase scheduler run-now
+  ```
 
 ---
 
@@ -369,6 +403,23 @@ launchctl unload ~/Library/LaunchAgents/com.mycase.scheduler.plist
 # Update ~/Library/LaunchAgents/com.mycase.scheduler.plist to Hour 21, Minute 15
 launchctl load ~/Library/LaunchAgents/com.mycase.scheduler.plist
 ```
+
+---
+
+### 9.5 Ingestion & Resilience Enhancements (Nov–Dec 2026)
+
+Following production observations across late November and early December 2026, the following hardening updates were applied to the EOD & delivery pipeline:
+
+1. **Decoupled NSE Cookie Preflight (`scripts/fetch_nse_data.py`)**:
+   - Removed the blocking `https://www.nseindia.com` (`403` / timeout) preflight from `sync_bhavcopy_delivery_bulk`; `nsearchives.nseindia.com` is queried directly without requiring homepage cookies.
+2. **Atomic Per-Date Bulk Cache (`data/cache/delivery/_bulk_<date>.json`)**:
+   - Single-ticker `count: 1` calls from `fundamentals_fetch` (`pkg/yfinance/yfinance.go`) previously re-downloaded `MTO` and `CM Bhavcopy` up to 750 times per run. The first call now writes `_bulk_<date>.json` atomically (`tmp` + `os.replace`), and subsequent calls read it locally.
+3. **`BE`/`BZ`/`ST` Trade-to-Trade Series Backfill (`scripts/fetch_nse_data.py`)**:
+   - NSE's `MTO` report omits Trade-to-Trade (`BE`/`BZ`/`ST`) securities. `sync_bhavcopy_delivery_bulk` now backfills them directly from `BhavCopy_NSE_CM` (`SctySrs`, `TtlTradgVol`) with `deliverable_qty = total_traded_qty` and `delivery_pct = 100.0`.
+4. **Structured Python-to-Go Diagnostics (`pkg/yfinance/screener.go`)**:
+   - `FetchNselibDeliveryDataSeriesForDate` captures `cmd.Stderr` and emits `nselib.delivery_diag` warnings via `slog.WarnContext` even when the Python script exits `0`.
+5. **Two-Layer Bhavcopy OHLCV Fallback (`pkg/yfinance/prices.go`, `pkg/pithistory/delivery_sync.go`, `pkg/eod/eod.go`, `cmd/pit.go`)**:
+   - Fetch-time `LoadCachedDeliveryByDate` fills Yahoo Finance `null` `.NS` bars from `data/cache/delivery/<SYM>.json`, and post-sync `HealStalePricesFromDelivery` backfills any remaining stale DuckDB `prices` rows (`source = 'nse_bhavcopy'`) and refreshes `AuditDataHealth`.
 
 
 

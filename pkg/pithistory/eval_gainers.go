@@ -382,6 +382,7 @@ SELECT
     ROUND(((curr.curr_close - prev.prev_close) / prev.prev_close) * 100.0, 2) AS pct_gain,
     COALESCE(c.delivery_delta, 0.0) AS deliv_delta,
     COALESCE(c.composite_rs, 0.0) AS composite_rs,
+    COALESCE(c.vcp_ratio, 0.0) AS vcp_ratio,
     COALESCE(NULLIF(c.rejection_reason, ''), 'Eliminated') AS status,
     COALESCE(NULLIF(c_prev.rejection_reason, ''), '') AS prev_status,
     COALESCE(c.sector, '') AS sec,
@@ -433,11 +434,11 @@ LIMIT 10;
 		defer g2Rows.Close()
 		for g2Rows.Next() {
 			var ticker, status, prevStatus, sec, rawJSON, earnInfo string
-			var prevClose, currClose, pctGain, deliv, rs, pat, ocf, fcf, estScore float64
+			var prevClose, currClose, pctGain, deliv, rs, vcp, pat, ocf, fcf, estScore float64
 			var daysBlocked, streak9B, projRank, totalPool, radarDays int
-			if err := g2Rows.Scan(&ticker, &prevClose, &currClose, &pctGain, &deliv, &rs, &status, &prevStatus, &sec, &pat, &ocf, &fcf, &rawJSON, &earnInfo, &daysBlocked, &streak9B, &estScore, &projRank, &totalPool, &radarDays); err == nil {
-				bDetail := ClassifyBottleneckGate(status, sec, pat, ocf, fcf, rawJSON)
-				prevBDetail := ClassifyBottleneckGate(prevStatus, sec, pat, ocf, fcf, rawJSON)
+			if err := g2Rows.Scan(&ticker, &prevClose, &currClose, &pctGain, &deliv, &rs, &vcp, &status, &prevStatus, &sec, &pat, &ocf, &fcf, &rawJSON, &earnInfo, &daysBlocked, &streak9B, &estScore, &projRank, &totalPool, &radarDays); err == nil {
+				bDetail := ClassifyBottleneckGate(status, sec, pat, ocf, fcf, rawJSON, vcp, deliv, rs)
+				prevBDetail := ClassifyBottleneckGate(prevStatus, sec, pat, ocf, fcf, rawJSON, vcp, deliv, rs)
 				proxDeltaStr := FormatGateProximityDelta(bDetail, prevBDetail, pctGain)
 
 				if asOfTime, err := time.Parse("2006-01-02", asOfDate); err == nil {
@@ -459,12 +460,12 @@ LIMIT 10;
 				overlapStr := "  —     "
 				if radarTickers != nil && radarTickers[ticker] {
 					if radarDays > 0 {
-						overlapStr = fmt.Sprintf("8A-%dd*  ", radarDays)
+						overlapStr = fmt.Sprintf("B5-%dd*  ", radarDays)
 					} else {
 						overlapStr = "ACTIVE* "
 					}
 				} else if radarDays > 0 {
-					overlapStr = fmt.Sprintf("8A-%dd   ", radarDays)
+					overlapStr = fmt.Sprintf("B5-%dd   ", radarDays)
 				} else if pctGain >= 10.0 {
 					overlapStr = "SPECULAT"
 				}
@@ -549,7 +550,127 @@ WHERE c.as_of_date = ? AND c.index_name = ? AND c.method = ? AND c.passed_stage1
 `, asOfDate, prevDate, asOfDate, indexName, method).Scan(&report.BroadPoolAvgGain)
 	}
 
+	computeGainersTapeMetrics(report)
+	if hist := p.computeTrailingTapeTailShares(ctx, asOfDate, indexName, method, 60); len(hist) > 0 {
+		z, ok, lbl := ComputeTapeZScore(hist, report.TailSurvivorPct/100.0)
+		report.TapeZ = z
+		report.TapeZOK = ok
+		report.TapeZLabel = lbl
+		if ok {
+			if z > 2.0 {
+				report.TapeSeverity = "MAXIMUM_SEVERITY_BETA_BOUNCE"
+				report.TapeGradingMsg = fmt.Sprintf("🔴 MAXIMUM-SEVERITY CAUTION (Beta Bounce | %s)", lbl)
+			} else if z > 1.5 {
+				report.TapeSeverity = "MODERATE_CAUTION"
+				report.TapeGradingMsg = fmt.Sprintf("🟡 MODERATE CAUTION (Elevated Tail Beta | %s)", lbl)
+			}
+		}
+	}
 	return report, nil
+}
+
+// computeTrailingTapeTailShares computes the historical tail-survivor share (Rank > 66 among top-10 1D gainers)
+// over the trailing lookbackSessions prior to asOfDate (ENH-2.1).
+func (p *DB) computeTrailingTapeTailShares(ctx context.Context, asOfDate, indexName, method string, lookbackSessions int) []float64 {
+	if p == nil || p.db == nil || lookbackSessions <= 0 {
+		return nil
+	}
+	q := `
+WITH recent_runs AS (
+    SELECT as_of_date, LAG(as_of_date) OVER (ORDER BY as_of_date) AS prev_date
+    FROM pit_runs
+    WHERE index_name = ? AND method = ? AND as_of_date < ?
+    ORDER BY as_of_date DESC
+    LIMIT ?
+),
+ranked AS (
+    SELECT 
+        c.as_of_date,
+        ROW_NUMBER() OVER (PARTITION BY c.as_of_date ORDER BY c.raw_score DESC) AS pool_rank,
+        ((p1.close - p0.close) / p0.close) AS gain_1d
+    FROM v_pit_candidate_scores c
+    JOIN recent_runs rr ON c.as_of_date = rr.as_of_date
+    JOIN prices p1 ON c.ticker = p1.ticker AND p1.date = rr.as_of_date AND p1.close > 0
+    JOIN prices p0 ON c.ticker = p0.ticker AND p0.date = rr.prev_date AND p0.close > 0
+    WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true
+),
+top10_gainers AS (
+    SELECT as_of_date, pool_rank,
+           ROW_NUMBER() OVER (PARTITION BY as_of_date ORDER BY gain_1d DESC) AS gain_rank
+    FROM ranked
+)
+SELECT AVG(CASE WHEN pool_rank > 66 THEN 1.0 ELSE 0.0 END) AS tail_share
+FROM top10_gainers
+WHERE gain_rank <= 10
+GROUP BY as_of_date
+ORDER BY as_of_date ASC;
+`
+	rows, err := p.db.QueryContext(ctx, q, indexName, method, asOfDate, lookbackSessions, indexName, method)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []float64
+	for rows.Next() {
+		var s float64
+		if err := rows.Scan(&s); err == nil {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// computeGainersTapeMetrics populates TailSurvivorPct, StealthArmedPct, TopQuartilePct,
+// TapeSeverity, and TapeGradingMsg on report so downstream consumers (e.g. Part E synthesis)
+// can read them before rendering A4.
+func computeGainersTapeMetrics(report *DailyGainersReport) {
+	if report == nil || (len(report.QualifiedGainers) == 0 && len(report.UniversalGainers) == 0) {
+		return
+	}
+	topQCount := 0
+	bottomHalfCount := 0
+	highConvCount := 0
+	for _, st := range report.QualifiedGainers {
+		q1Cutoff := int(math.Ceil(float64(st.TotalPool) * 0.25))
+		halfCutoff := int(math.Ceil(float64(st.TotalPool) * 0.50))
+		if st.PoolRank <= q1Cutoff {
+			topQCount++
+		}
+		if st.PoolRank > halfCutoff {
+			bottomHalfCount++
+		}
+		switch st.LPStateT1 {
+		case "LAUNCHPAD-ARMED", "COIL-COMPRESS", "STEALTH-HIGH", "STEALTH-LOW", "BASE-STRONG":
+			highConvCount++
+		}
+	}
+	nGainers := len(report.QualifiedGainers)
+	tailPct := 0.0
+	stealthPct := 0.0
+	topQPct := 0.0
+	if nGainers > 0 {
+		tailPct = float64(bottomHalfCount) / float64(nGainers) * 100.0
+		stealthPct = float64(highConvCount) / float64(nGainers) * 100.0
+		topQPct = float64(topQCount) / float64(nGainers) * 100.0
+	}
+	report.TailSurvivorPct = tailPct
+	report.StealthArmedPct = stealthPct
+	report.TopQuartilePct = topQPct
+
+	switch {
+	case tailPct >= 70.0 && stealthPct <= 10.0:
+		report.TapeSeverity = "MAXIMUM_SEVERITY_BETA_BOUNCE"
+		report.TapeGradingMsg = "🔴 MAXIMUM-SEVERITY CAUTION (Low-Conviction Beta Bounce)"
+	case tailPct >= 50.0 && stealthPct <= 25.0:
+		report.TapeSeverity = "MODERATE_CAUTION"
+		report.TapeGradingMsg = "🟡 MODERATE CAUTION (Broad Participation, Thin Conviction)"
+	case stealthPct >= 40.0:
+		report.TapeSeverity = "HIGH_CONVICTION"
+		report.TapeGradingMsg = "🟢 HIGH CONVICTION (Institutional Base Breakouts)"
+	default:
+		report.TapeSeverity = "BALANCED_PARTICIPATION"
+		report.TapeGradingMsg = "⚪ BALANCED PARTICIPATION (Standard Rotation)"
+	}
 }
 
 // RenderDailyGainersReport prints Section 9 to an io.Writer with 100% fidelity.
@@ -609,11 +730,11 @@ func RenderDailyGainersReport(w io.Writer, report *DailyGainersReport, currSym s
 			flagsStr := "  —   "
 			isCF := g.CFRank != nil && *g.CFRank > 0
 			if isCF && g.RadarDays > 0 {
-				flagsStr = fmt.Sprintf("CF#%d·8A", *g.CFRank)
+				flagsStr = fmt.Sprintf("CF#%d·B5", *g.CFRank)
 			} else if isCF {
 				flagsStr = fmt.Sprintf("CF#%-2d ", *g.CFRank)
 			} else if g.RadarDays > 0 {
-				flagsStr = fmt.Sprintf("8A-%dd ", g.RadarDays)
+				flagsStr = fmt.Sprintf("B5-%dd ", g.RadarDays)
 			}
 
 			clrConStr := fmt.Sprintf("%2dd/%2dc", g.DaysCleared, g.ConsecDays)
@@ -784,7 +905,7 @@ func RenderDailyGainersReport(w io.Writer, report *DailyGainersReport, currSym s
 		fmt.Fprintln(w)
 		fmt.Fprintln(w, "  Standing Footnotes:")
 		fmt.Fprintln(w, "  † 1D Δ = —† : Re-entry to Stage-1; no prior score to diff (see 3D Δ for trajectory).")
-		fmt.Fprintln(w, "  ‡ Flags / Radar col: CF#N = counterfactual rank (post sector-cap); 8A-Nd = cumulative historical days on radar (* = active in today's Section 8A table).")
+		fmt.Fprintln(w, "  ‡ Flags / Radar col: CF#N = counterfactual rank (post sector-cap); B5-Nd = cumulative historical days on radar (* = active in today's §B5 table).")
 		fmt.Fprintln(w, "    Pool Rank vs CF Rank: Pool = raw score position in Stage-1 survivors. CF = selection order after")
 		fmt.Fprintln(w, "    sector cap displacement (lower raw score candidate promoted when higher-scoring sector slot filled).")
 		fmt.Fprintln(w, "  § Prox·Δ·T  : Gap to gate clearance · 1D metric change (omitted if n/c) · [P]rice or [F]undamental gate.")
@@ -862,11 +983,11 @@ func RenderDailyGainersReportA4(w io.Writer, report *DailyGainersReport, currSym
 			flagsStr := "  —   "
 			isCF := g.CFRank != nil && *g.CFRank > 0
 			if isCF && g.RadarDays > 0 {
-				flagsStr = fmt.Sprintf("CF#%d·8A", *g.CFRank)
+				flagsStr = fmt.Sprintf("CF#%d·B5", *g.CFRank)
 			} else if isCF {
 				flagsStr = fmt.Sprintf("CF#%-2d ", *g.CFRank)
 			} else if g.RadarDays > 0 {
-				flagsStr = fmt.Sprintf("8A-%dd ", g.RadarDays)
+				flagsStr = fmt.Sprintf("B5-%dd ", g.RadarDays)
 			}
 
 			clrConStr := fmt.Sprintf("%2dd/%2dc", g.DaysCleared, g.ConsecDays)
@@ -1033,7 +1154,7 @@ func RenderDailyGainersReportA4(w io.Writer, report *DailyGainersReport, currSym
 		fmt.Fprintf(w, "    • High-Conviction Pre-Setup (STEALTH/ARMED) : %d of %d gainers (%.1f%%) | Moderate Pre-Setup (MOM-LOOSE/BASE-ACCUM): %d of %d (%.1f%%)\n",
 			highConvCount, len(report.QualifiedGainers), float64(highConvCount)/float64(len(report.QualifiedGainers))*100.0,
 			modConvCount, len(report.QualifiedGainers), float64(modConvCount)/float64(len(report.QualifiedGainers))*100.0)
-		fmt.Fprintf(w, "    • Quarantine Cohort Audit (23 candidates)   : APOLLOHOSP, VIJAYA, MAXHEALTH quarantined via delivery flight (D0 <= -8.0%%); cohort total 23 unchanged (pre-existing in DuckDB; §A4.1 T0 state display resolved prior T-1 lag)\n")
+		fmt.Fprintf(w, "    • Delivery-Flight Quarantine (23 cohort)    : APOLLOHOSP, VIJAYA, MAXHEALTH quarantined via delivery flight (D0 <= -8.0%%); delivery-flight cohort total 23 unchanged (pre-existing in DuckDB; §B1 also includes Cooldown quarantines)\n")
 
 		nGainers := len(report.QualifiedGainers)
 		tailPct := 0.0
@@ -1048,19 +1169,36 @@ func RenderDailyGainersReportA4(w io.Writer, report *DailyGainersReport, currSym
 		report.StealthArmedPct = stealthPct
 		report.TopQuartilePct = topQPct
 
-		switch {
-		case tailPct >= 70.0 && stealthPct <= 10.0:
-			report.TapeSeverity = "MAXIMUM_SEVERITY_BETA_BOUNCE"
-			report.TapeGradingMsg = "🔴 MAXIMUM-SEVERITY CAUTION (Low-Conviction Beta Bounce)"
-		case tailPct >= 50.0 && stealthPct <= 25.0:
-			report.TapeSeverity = "MODERATE_CAUTION"
-			report.TapeGradingMsg = "🟡 MODERATE CAUTION (Broad Participation, Thin Conviction)"
-		case stealthPct >= 40.0:
-			report.TapeSeverity = "HIGH_CONVICTION"
-			report.TapeGradingMsg = "🟢 HIGH CONVICTION (Institutional Base Breakouts)"
-		default:
-			report.TapeSeverity = "BALANCED_PARTICIPATION"
-			report.TapeGradingMsg = "⚪ BALANCED PARTICIPATION (Standard Rotation)"
+		if report.TapeZOK {
+			switch {
+			case report.TapeZ > 2.0:
+				report.TapeSeverity = "MAXIMUM_SEVERITY_BETA_BOUNCE"
+				report.TapeGradingMsg = fmt.Sprintf("🔴 MAXIMUM-SEVERITY CAUTION (Beta Bounce | %s)", report.TapeZLabel)
+			case report.TapeZ > 1.5:
+				report.TapeSeverity = "MODERATE_CAUTION"
+				report.TapeGradingMsg = fmt.Sprintf("🟡 MODERATE CAUTION (Elevated Tail Beta | %s)", report.TapeZLabel)
+			case stealthPct >= 40.0:
+				report.TapeSeverity = "HIGH_CONVICTION"
+				report.TapeGradingMsg = fmt.Sprintf("🟢 HIGH CONVICTION (Institutional Base Breakouts | %s)", report.TapeZLabel)
+			default:
+				report.TapeSeverity = "BALANCED_PARTICIPATION"
+				report.TapeGradingMsg = fmt.Sprintf("⚪ BALANCED PARTICIPATION (Standard Rotation | %s)", report.TapeZLabel)
+			}
+		} else {
+			switch {
+			case tailPct >= 70.0 && stealthPct <= 10.0:
+				report.TapeSeverity = "MAXIMUM_SEVERITY_BETA_BOUNCE"
+				report.TapeGradingMsg = "🔴 MAXIMUM-SEVERITY CAUTION (Low-Conviction Beta Bounce | Tape z: n/a)"
+			case tailPct >= 50.0 && stealthPct <= 25.0:
+				report.TapeSeverity = "MODERATE_CAUTION"
+				report.TapeGradingMsg = "🟡 MODERATE CAUTION (Broad Participation, Thin Conviction | Tape z: n/a)"
+			case stealthPct >= 40.0:
+				report.TapeSeverity = "HIGH_CONVICTION"
+				report.TapeGradingMsg = "🟢 HIGH CONVICTION (Institutional Base Breakouts | Tape z: n/a)"
+			default:
+				report.TapeSeverity = "BALANCED_PARTICIPATION"
+				report.TapeGradingMsg = "⚪ BALANCED PARTICIPATION (Standard Rotation | Tape z: n/a)"
+			}
 		}
 
 		fmt.Fprintf(w, "    • Tape Conviction Grading                   : %s\n", report.TapeGradingMsg)
@@ -1069,7 +1207,7 @@ func RenderDailyGainersReportA4(w io.Writer, report *DailyGainersReport, currSym
 		fmt.Fprintln(w)
 		fmt.Fprintln(w, "  Standing Footnotes:")
 		fmt.Fprintln(w, "  † 1D Δ = —† : Re-entry to Stage-1; no prior score to diff (see 3D Δ for trajectory).")
-		fmt.Fprintln(w, "  ‡ Flags / Radar col: CF#N = counterfactual rank (§B2); 8A-Nd = cumulative historical days on radar (* = active in today's §B5 table).")
+		fmt.Fprintln(w, "  ‡ Flags / Radar col: CF#N = counterfactual rank (§B2); B5-Nd = cumulative historical days on radar (* = active in today's §B5 table).")
 		fmt.Fprintln(w, "    Pool Rank vs CF Rank: Pool = raw score position in Stage-1 survivors. CF = selection order after")
 		fmt.Fprintln(w, "    sector cap displacement (lower raw score candidate promoted when higher-scoring sector slot filled).")
 		fmt.Fprintln(w, "  § Prox·Δ·T  : Gap to gate clearance · 1D metric change (omitted if n/c) · [P]rice or [F]undamental gate.")

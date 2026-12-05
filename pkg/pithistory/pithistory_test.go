@@ -1,9 +1,11 @@
 package pithistory
 
 import (
+	"bytes"
 	"context"
 	"math"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/raghavkgarg/mycase/pkg/stockpicker"
@@ -506,6 +508,7 @@ SELECT
     COUNT(CASE WHEN s.outcome = 'CAP_DROP' THEN 1 END)          AS cnt_cap_drop,
     COUNT(CASE WHEN s.outcome = 'RANK_DROP' THEN 1 END)         AS cnt_rank_drop,
     COUNT(CASE WHEN s.outcome = 'EQUITY_CUT' THEN 1 END)        AS cnt_equity_cut,
+    COUNT(CASE WHEN s.outcome IN ('ALLOC_DROPS', 'ALLOC_DROP', 'QUARANTINE_DROP') THEN 1 END) AS cnt_alloc_drops,
     COUNT(CASE WHEN s.outcome = 'LEGACY_SELECTED' THEN 1 END)   AS cnt_legacy_selected,
     COUNT(CASE WHEN s.outcome = 'LEGACY_NOT_TOP_N' THEN 1 END)  AS cnt_legacy_not_top_n
 FROM pit_runs r
@@ -533,6 +536,7 @@ ORDER BY r.as_of_date;
 		capDrop          int
 		rankDrop         int
 		equityCut        int
+		allocDrops       int
 		legacySelected   int
 		legacyNotTopN    int
 	}
@@ -543,7 +547,7 @@ ORDER BY r.as_of_date;
 		if err := rows.Scan(
 			&r.asOfDate, &r.policy, &r.stage1, &r.pitRunsSelected, &r.holdingsRecorded,
 			&r.selected, &r.hystKept, &r.hurdleReject, &r.capDrop, &r.rankDrop, &r.equityCut,
-			&r.legacySelected, &r.legacyNotTopN,
+			&r.allocDrops, &r.legacySelected, &r.legacyNotTopN,
 		); err != nil {
 			t.Fatalf("scan error: %v", err)
 		}
@@ -554,10 +558,10 @@ ORDER BY r.as_of_date;
 		switch r.policy {
 		case "BINARY_SENTRY_V1":
 			// Identity 1: All Stage-1 survivors must partition exactly into outcomes
-			sumOutcomes := r.selected + r.hystKept + r.hurdleReject + r.capDrop + r.rankDrop + r.equityCut
+			sumOutcomes := r.selected + r.hystKept + r.hurdleReject + r.capDrop + r.rankDrop + r.equityCut + r.allocDrops
 			if r.stage1 != sumOutcomes {
-				t.Fatalf("RECON-ERR [BINARY_SENTRY_V1] on %s: Stage-1 (%d) != Sum of Outcomes (%d) [Sel:%d, Hyst:%d, Rej:%d, Cap:%d, Rank:%d, EqCut:%d]",
-					r.asOfDate, r.stage1, sumOutcomes, r.selected, r.hystKept, r.hurdleReject, r.capDrop, r.rankDrop, r.equityCut)
+				t.Fatalf("RECON-ERR [BINARY_SENTRY_V1] on %s: Stage-1 (%d) != Sum of Outcomes (%d) [Sel:%d, Hyst:%d, Rej:%d, Cap:%d, Rank:%d, EqCut:%d, AllocDrop:%d]",
+					r.asOfDate, r.stage1, sumOutcomes, r.selected, r.hystKept, r.hurdleReject, r.capDrop, r.rankDrop, r.equityCut, r.allocDrops)
 			}
 
 			// Identity 2: Selected portfolio must equal SELECTED + HYST_KEPT, matching pit_runs.selected_count
@@ -853,6 +857,60 @@ VALUES ('NSE:TEST', '2026-10-08', 5000.0, 10000.0, 50.0);
 	}
 	if math.Abs(vSigma-10.0) > 1e-4 {
 		t.Errorf("expected view pool_sigma=10.0, got %f", vSigma)
+	}
+}
+
+func TestRunDeepAnalysis_TotalRunCountHeader(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	db, err := Open(filepath.Join(tmpDir, "header_count.db"))
+	if err != nil {
+		t.Fatalf("failed to open test pit db: %v", err)
+	}
+	defer db.Close()
+
+	for _, d := range []string{"2026-12-02", "2026-12-03", "2026-12-04"} {
+		snap := &stockpicker.PITRunSnapshot{
+			AsOfDate:          d,
+			IndexName:         "microcap250_smallcap250",
+			Method:            "earlymb",
+			RegimeMultiplier:  0.80,
+			TotalConstituents: 1,
+			Stage1Count:       1,
+			SelectedCount:     1,
+			Candidates: map[string]stockpicker.CandidateScoreDetail{
+				"STOCK1": {Ticker: "STOCK1", PassedStage1: true, RawScore: 45.0, Selected: true},
+			},
+		}
+		if err := db.SaveRunSnapshot(ctx, snap); err != nil {
+			t.Fatalf("failed to save snapshot %s: %v", d, err)
+		}
+	}
+
+	var buf bytes.Buffer
+	err = db.RunDeepAnalysisWithOptions(ctx, "microcap250_smallcap250", "earlymb", AnalysisOptions{
+		Mode:         "daily",
+		LookbackDays: 2,
+	}, &buf)
+	if err != nil {
+		t.Fatalf("RunDeepAnalysisWithOptions (windowed) failed: %v", err)
+	}
+	wantWindowed := "Total PIT Runs: 3 recorded runs (Showing latest 2 | Latest As-Of: 2026-12-04)"
+	if !strings.Contains(buf.String(), wantWindowed) {
+		t.Errorf("expected header %q in output:\n%s", wantWindowed, buf.String())
+	}
+
+	buf.Reset()
+	err = db.RunDeepAnalysisWithOptions(ctx, "microcap250_smallcap250", "earlymb", AnalysisOptions{
+		Mode:         "daily",
+		LookbackDays: 0,
+	}, &buf)
+	if err != nil {
+		t.Fatalf("RunDeepAnalysisWithOptions (all) failed: %v", err)
+	}
+	wantAll := "Total PIT Runs: 3 recorded runs (Latest As-Of: 2026-12-04)"
+	if !strings.Contains(buf.String(), wantAll) {
+		t.Errorf("expected header %q in output:\n%s", wantAll, buf.String())
 	}
 }
 

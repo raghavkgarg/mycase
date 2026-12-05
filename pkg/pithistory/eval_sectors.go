@@ -467,6 +467,12 @@ func RenderCounterfactualTop5B2(w io.Writer, report *SectorDefenseReport, launch
 		if lpState == "" {
 			lpState = "UNFORMED"
 		}
+		displayLPState := lpState
+		statusStr := "[COUNTERFACTUAL]"
+		if lpState == "QUARANTINE" {
+			displayLPState = "🛑 QUARANTINE"
+			statusStr = "[QUARANTINE VETO]"
+		}
 		cleanSector := cand.Sector
 		if cleanSector == "Communication" {
 			cleanSector = "Communication"
@@ -499,8 +505,8 @@ func RenderCounterfactualTop5B2(w io.Writer, report *SectorDefenseReport, launch
 				disqual = "QUALIFIED"
 			}
 		}
-		fmt.Fprintf(w, "  #%-3d | %-15s | %-18s | %6.1fpt | %6.1fpt  | %6.1fpt  | %8.2fpt   | %+6.1fpt  | %-13s | %-15s | [COUNTERFACTUAL]\n",
-			cand.Rank, cand.Ticker, cleanSector, cand.RawScore, smScore, effScore, spotHurdle, spotGap, disqual, lpState)
+		fmt.Fprintf(w, "  #%-3d | %-15s | %-18s | %6.1fpt | %6.1fpt  | %6.1fpt  | %8.2fpt   | %+6.1fpt  | %-13s | %-15s | %s\n",
+			cand.Rank, cand.Ticker, cleanSector, cand.RawScore, smScore, effScore, spotHurdle, spotGap, disqual, displayLPState, statusStr)
 	}
 
 	if len(report.SkippedNames) > 0 {

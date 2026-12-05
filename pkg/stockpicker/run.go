@@ -472,6 +472,28 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 			outcome = "STAGE1_REJECT"
 		}
 
+		if !selectedSet[t] && reason == "" {
+			if stReason, ok := tracker.ScoreThresholdDrops[t]; ok && stReason != "" {
+				reason = stReason
+			} else if scReason, ok := tracker.SectorCapDrops[t]; ok && scReason != "" {
+				reason = scReason
+			} else if cdReason, ok := tracker.CooldownDrops[t]; ok && cdReason != "" {
+				reason = cdReason
+			} else if hyReason, ok := tracker.HysteresisDrops[t]; ok && hyReason != "" {
+				reason = hyReason
+			} else if opts.QuarantinedTickers != nil {
+				cleanSym := strings.TrimPrefix(t, "NSE:")
+				cleanSym = strings.TrimPrefix(cleanSym, "BSE:")
+				if qR, ok := opts.QuarantinedTickers[t]; ok && qR != "" {
+					reason = fmt.Sprintf("Quarantined: %s", qR)
+				} else if qR, ok := opts.QuarantinedTickers[cleanSym]; ok && qR != "" {
+					reason = fmt.Sprintf("Quarantined: %s", qR)
+				} else if qR, ok := opts.QuarantinedTickers["NSE:"+cleanSym]; ok && qR != "" {
+					reason = fmt.Sprintf("Quarantined: %s", qR)
+				}
+			}
+		}
+
 		candidateMap[t] = CandidateScoreDetail{
 			Ticker:                     t,
 			PassedStage1:               passedStage1,

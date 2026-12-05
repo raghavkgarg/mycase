@@ -227,6 +227,8 @@ ORDER BY diff DESC;
 		return report.Decliners[i].ScoreShift < report.Decliners[j].ScoreShift
 	})
 
+	alerts, _ := DetectSectorDistributionAlerts(report.Decliners)
+	report.SectorAlerts = alerts
 	report.TotalShifts = len(report.Gainers) + len(report.Decliners)
 	return report, nil
 }
@@ -300,7 +302,7 @@ func RenderTrajectoryShiftsSectionA5(w io.Writer, report *TrajectoryShiftReport)
 		}
 	}
 
-	printShiftTable("Top Positive Score Gainers (Institutional Accumulation & Base Tightening)", report.Gainers, 10, true)
+	printShiftTable("Top Positive Score Gainers (Chase / Mean-Reversion Risk: ScoreAccel T+21 OLS -1.04%/SD)", report.Gainers, 10, true)
 
 	alerts, alertDetails := DetectSectorDistributionAlerts(report.Decliners)
 	report.SectorAlerts = alerts
@@ -316,7 +318,7 @@ func RenderTrajectoryShiftsSectionA5(w io.Writer, report *TrajectoryShiftReport)
 		fmt.Fprintln(w)
 	}
 
-	printShiftTable("Top Negative Score Decliners (Early-Warning Distribution / Overextension Guard)", report.Decliners, 10, false)
+	printShiftTable("Top Negative Score Decliners (Distribution Flight vs. Mean-Reversion Candidates)", report.Decliners, 10, false)
 	fmt.Fprintln(w, "  * Shift Driver Convention: All deltas Δ = Curr - Prev. VCP Loose (+Δ) / Tight (-Δ). Deliv Inflow (+Δ) / Outflow (-Δ).")
 }
 func RenderTrajectoryShiftsReport(w io.Writer, report *TrajectoryShiftReport) {

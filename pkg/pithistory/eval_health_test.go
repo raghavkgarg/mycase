@@ -79,7 +79,8 @@ INSERT INTO pit_candidate_scores
 VALUES 
     ('2026-08-26', 'niftytotalmarket', 'earlymb', 'HEALTHY1', 'Tech', true, 45.0, 45.0, 0.25, 0.45, 1.2, 1.0, 0.10, true, 0.2, '', false),
     ('2026-08-26', 'niftytotalmarket', 'earlymb', 'NSE:BIRET', 'Real Estate', false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, 0.0, '', false),
-    ('2026-08-26', 'niftytotalmarket', 'earlymb', 'NSE:BAGMANE', 'Real Estate', false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, 0.0, 'DATA_FETCH_FAILED: historical price bars unavailable', true);
+    ('2026-08-26', 'niftytotalmarket', 'earlymb', 'NSE:BAGMANE', 'Real Estate', false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, 0.0, 'DATA_FETCH_FAILED: historical price bars unavailable', true),
+    ('2026-08-26', 'niftytotalmarket', 'earlymb', 'CASH_RESERVE', 'Cash', false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, 0.0, 'DATA_FETCH_FAILED: historical price bars unavailable', false);
 `)
 	if err != nil {
 		t.Fatalf("seeding candidates: %v", err)
@@ -90,8 +91,8 @@ VALUES
 		t.Fatalf("AuditDataHealth failed: %v", err)
 	}
 
-	if rep.TotalCandidates != 3 {
-		t.Errorf("expected 3 candidates, got %d", rep.TotalCandidates)
+	if rep.TotalCandidates != 4 {
+		t.Errorf("expected 4 candidates, got %d", rep.TotalCandidates)
 	}
 	// NSE:BIRET and NSE:BAGMANE are exempt REITs, so stale and missing counts should be 0.
 	if rep.PricesStaleCount != 0 {
@@ -232,5 +233,24 @@ func TestAuditDataHealth_ManualInterventions(t *testing.T) {
 	}
 	if len(repResolved.PendingManualActions) != 0 {
 		t.Errorf("expected 0 pending manual actions after resolve, got %v", repResolved.PendingManualActions)
+	}
+}
+
+func TestRenderDataHealthSectionD1_SpikeMismatchRegression(t *testing.T) {
+	rep := &DataHealthReport{
+		TotalCandidates:          100,
+		PriceSpikeCount:          10,
+		PriceSpikeExceptionCount: 3,
+		HealthStatus:             "DEGRADED",
+	}
+	latestRun := &RunSummaryRow{AsOfDate: "2026-11-30"}
+	var buf bytes.Buffer
+	RenderDataHealthSectionD1(&buf, rep, latestRun, nil, "niftytotalmarket", 0, 0)
+	out := buf.String()
+	if strings.Contains(out, "0 unverified bars") {
+		t.Errorf("D1 must not report 0 unverified bars when PriceSpikeCount=10; got:\n%s", out)
+	}
+	if !strings.Contains(out, "10 unverified bar(s)") || !strings.Contains(out, "3 verified exceptions") {
+		t.Errorf("expected both 10 unverified and 3 verified exceptions in D1 output, got:\n%s", out)
 	}
 }

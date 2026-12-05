@@ -159,7 +159,15 @@ func (p *DB) RunDeepAnalysisWithOptions(ctx context.Context, indexName, method s
 		opts.ReportTimestamp = ts
 	}
 	fmt.Fprintf(w, "Telemetry Link: report/payload/synthesis_facts_%s.json\n", ts)
-	fmt.Fprintf(w, "Total PIT Runs: %d recorded runs (Latest As-Of: %s)\n", len(runs), latestRun.AsOfDate)
+	var totalRuns int
+	if err := p.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM v_pit_runs WHERE index_name = ? AND method = ?", indexName, method).Scan(&totalRuns); err != nil || totalRuns < len(runs) {
+		totalRuns = len(runs)
+	}
+	if totalRuns > len(runs) {
+		fmt.Fprintf(w, "Total PIT Runs: %d recorded runs (Showing latest %d | Latest As-Of: %s)\n", totalRuns, len(runs), latestRun.AsOfDate)
+	} else {
+		fmt.Fprintf(w, "Total PIT Runs: %d recorded runs (Latest As-Of: %s)\n", len(runs), latestRun.AsOfDate)
+	}
 	fmt.Fprintln(w, "-----------------------------------------------------------------------------------------------------------------------")
 
 	// Pre-gather analytical models
@@ -219,11 +227,44 @@ func (p *DB) RunDeepAnalysisWithOptions(ctx context.Context, indexName, method s
 		nearMissReport.TapeAvgDelivery = quantilesReport.Historical[len(quantilesReport.Historical)-1].AvgDeliv
 	}
 	launchpadReport, _ := p.AnalyzeLaunchpadRunway(ctx, indexName, method, &latestRun, sec5DeclinerMap)
+	healthRep, _ := p.AuditDataHealth(ctx, latestRun.AsOfDate, prevDate, indexName, method)
+	if healthRep != nil {
+		_ = p.SaveDataHealth(ctx, healthRep)
+	}
 	armedCandidates, _ := p.GetArmedHistory(ctx, indexName, method, true, false)
 	rawArmedCount := 0
 	if rawCandidates, rErr := p.GetArmedHistory(ctx, indexName, method, true, true); rErr == nil {
 		rawArmedCount = len(rawCandidates)
 	}
+
+	// Compute unified Part E synthesis / DeploymentStatus BEFORE A1 and the paper ledgers
+	// so A1, B, the ledgers, and E8 all honor the exact same gate.
+	synthesisFacts := p.BuildSynthesisFacts(
+		ctx, indexName, method,
+		&latestRun, prevRun, runs,
+		execReport, dailyGainers, shiftReport,
+		launchpadReport, nearMissReport, peadReport,
+		regimeReport, sectorReport, quantilesReport,
+		armedCandidates, opts,
+	)
+	dataIntegrityGated := synthesisFacts != nil && synthesisFacts.DeploymentStatus == "DEPLOYMENT_GATED_DATA_INTEGRITY"
+	if dataIntegrityGated && execReport != nil {
+		execReport.Decision.ExecutionDirective = fmt.Sprintf("HOLD / DO NOT DEPLOY — DATA INTEGRITY GATE (%s)", strings.Join(synthesisFacts.DataIntegrityFlags, ", "))
+	}
+
+	ledgerCfg := DefaultPaperLedgerConfig()
+	ledgerCfg.DataIntegrityGated = dataIntegrityGated
+	ledgerCfg.IsBetaBounceTape = synthesisFacts != nil && synthesisFacts.TapeSeverity == "MAXIMUM_SEVERITY_BETA_BOUNCE"
+	_ = p.SyncPaperLedger(ctx, indexName, method, latestRun.AsOfDate, ledgerCfg)
+	paperLedgerSummary, _ := p.AnalyzePaperLedger(ctx, latestRun.AsOfDate, indexName, method)
+	portfolioState := BuildCanonicalPortfolioState(latestRun.AsOfDate, paperLedgerSummary, execReport)
+	ApplyCanonicalPortfolioState(portfolioState, execReport, sectorReport, regimeReport)
+	ReconcileSynthesisWithPortfolio(synthesisFacts, portfolioState, launchpadReport)
+	b2Method := method + "_b2probe"
+	b2Cfg := DefaultB2ProbePaperLedgerConfig(method)
+	b2Cfg.DataIntegrityGated = dataIntegrityGated
+	_ = p.SyncPaperLedger(ctx, indexName, b2Method, latestRun.AsOfDate, b2Cfg)
+	b2ProbeSummary, _ := p.AnalyzePaperLedger(ctx, latestRun.AsOfDate, indexName, b2Method)
 
 	// =======================================================================================================================
 	// PART A — EXECUTIVE COMMAND & TODAY'S TAPE (Daily Fast-Read: ~90s)
@@ -250,6 +291,13 @@ func (p *DB) RunDeepAnalysisWithOptions(ctx context.Context, indexName, method s
 		RenderTrajectoryShiftsSectionA5(w, shiftReport)
 	}
 
+	if paperLedgerSummary != nil {
+		RenderPaperLedgerSection(w, paperLedgerSummary)
+	}
+	if b2ProbeSummary != nil {
+		RenderB2ProbeCounterfactual(w, b2ProbeSummary)
+	}
+
 	// =======================================================================================================================
 	// PART B — EXECUTION PIPELINE (TOP-OF-BOOK TO INCUBATION)
 	// =======================================================================================================================
@@ -258,6 +306,15 @@ func (p *DB) RunDeepAnalysisWithOptions(ctx context.Context, indexName, method s
 	fmt.Fprintln(w, "=======================================================================================================================")
 	fmt.Fprintf(w, "              PART B — EXECUTION PIPELINE: TOP-OF-BOOK TO INCUBATION (As-Of: %s)\n", latestRun.AsOfDate)
 	fmt.Fprintln(w, "=======================================================================================================================")
+
+	fmt.Fprintln(w)
+	quarantinedMap, _ := p.GetQuarantinedTickersAt(ctx, indexName, method, latestRun.AsOfDate, true)
+	if quarantinedMap == nil {
+		quarantinedMap = make(map[string]string)
+	}
+	qualifiedAudit, _ := p.GetQualifiedAuditCandidates(ctx, latestRun.AsOfDate, indexName, method)
+	RenderCapitalDeploymentAuditSynced(w, execReport, launchpadReport, quarantinedMap, paperLedgerSummary, qualifiedAudit)
+	fmt.Fprintln(w)
 
 	lpStateMap := make(map[string]string)
 	if launchpadReport != nil {
@@ -322,10 +379,6 @@ func (p *DB) RunDeepAnalysisWithOptions(ctx context.Context, indexName, method s
 		fmt.Fprintln(w, "           PART D — QUANTITATIVE VALIDATION & ENGINEERING APPENDIX (Weekly Review / --audit)")
 		fmt.Fprintln(w, "=======================================================================================================================")
 
-		healthRep, _ := p.AuditDataHealth(ctx, latestRun.AsOfDate, prevDate, indexName, method)
-		if healthRep != nil {
-			_ = p.SaveDataHealth(ctx, healthRep)
-		}
 		var minFetch, maxFetch int64
 		_ = p.db.QueryRowContext(ctx, "SELECT COALESCE(MIN(fetched_at), 0), COALESCE(MAX(fetched_at), 0) FROM fundamentals;").Scan(&minFetch, &maxFetch)
 		RenderDataHealthSectionD1(w, healthRep, &latestRun, prevRun, indexName, minFetch, maxFetch)
@@ -349,14 +402,6 @@ func (p *DB) RunDeepAnalysisWithOptions(ctx context.Context, indexName, method s
 	// =======================================================================================================================
 	// PART E — SECOND-ORDER QUANTITATIVE SYNTHESIS & EXECUTION AUDIT (Deterministic)
 	// =======================================================================================================================
-	synthesisFacts := p.BuildSynthesisFacts(
-		ctx, indexName, method,
-		&latestRun, prevRun, runs,
-		execReport, dailyGainers, shiftReport,
-		launchpadReport, nearMissReport, peadReport,
-		regimeReport, sectorReport, quantilesReport,
-		armedCandidates, opts,
-	)
 	if synthesisFacts != nil {
 		RenderSectionE(w, synthesisFacts)
 		_ = SaveSynthesisPayload(synthesisFacts)

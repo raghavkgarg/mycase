@@ -34,7 +34,7 @@ Running `mycase pit update --date YYYY-MM-DD` *without* `--force` on a date that
 
 ## 2. Missed Schedule Recovery & System Catch-Up
 
-When a machine is powered down, offline, or asleep during the scheduled evening fire (21:15 IST for NSE, 16:15 ET for NYSE):
+When a machine is powered down, offline, or asleep during the scheduled evening fire (17:30 IST for NSE, 16:15 ET for NYSE):
 
 ### Diagnosing Staleness
 Run the status command to inspect the last completed trading day:
@@ -151,20 +151,21 @@ Schwab uses OAuth2 refresh tokens valid for 7 days:
 
 ---
 
-## 6. Delivery Data Healing & Failed Ticker Retries
+## 6. Delivery Data Healing, OHLCV Backfill & Failed Ticker Retries
 
-Official exchange delivery volumes (NSE Bhavcopy MTO records) can occasionally be published late by the exchange (after 21:00 IST).
+Official exchange delivery volumes (NSE `MTO` records) or Yahoo Finance OHLCV bars can occasionally lag or return `null` on individual `.NS` tickers.
 
-### Batch-Syncing Stale Delivery Records
-If candidate scores were computed before official Bhavcopy delivery figures settled:
+### Batch-Syncing Stale Delivery & Healing Stale OHLCV Records
+If candidate scores were computed before official Bhavcopy delivery figures settled, or if Yahoo Finance returned `null` for recent `.NS` daily bars (`STALE_OHLCV_FEED`):
 ```bash
-mycase pit sync-delivery --date YYYY-MM-DD
+mycase pit sync-delivery --index niftytotalmarket --date YYYY-MM-DD
 ```
 This utility:
 1. Scans `v_pit_candidate_scores` for candidates whose delivery date lags `asOfDate`.
-2. Batch-fetches official NSE deliverable quantities using `scripts/fetch_nse_data.py`.
+2. Batch-fetches official NSE deliverable quantities using `scripts/fetch_nse_data.py` (with atomic per-date `_bulk_<date>.json` caching and automatic `BE`/`BZ`/`ST` Trade-to-Trade backfill from `BhavCopy_NSE_CM`).
 3. Updates `fundamentals` in DuckDB.
 4. Recomputes delivery deltas in `pit_candidate_scores` and refreshes snapshots on disk.
+5. Runs `HealStalePricesFromDelivery` to backfill any missing settled OHLCV bars in DuckDB's `prices` table (`source = 'nse_bhavcopy'`) from `data/cache/delivery/<SYM>.json` and refreshes `AuditDataHealth`.
 
 ### Retrying Failed Tickers
 If transient network timeouts caused specific ticker fundamentals or price histories to fail during a screening run:
@@ -197,10 +198,11 @@ If a scheduled or manual rebalance fails during live order routing (such as pric
 | Scenario | Symptom / Diagnostic | Resolution Command |
 | :--- | :--- | :--- |
 | **Missed Scheduled Run** | `scheduler status` shows trading days behind | `mycase scheduler run-now` |
-| **Correct Historical Run** | Upstream data corrected or run aborted | `mycase pit update --date YYYY-MM-DD --force` |
+| **LaunchAgent Not Loaded** | `scheduler doctor` reports `LaunchAgent ... is NOT loaded` | `mycase scheduler install && mycase scheduler run-now` |
+| **Correct Historical Run** | Upstream data corrected or run aborted | `mycase pit update --index niftytotalmarket --method earlymb --date YYYY-MM-DD --force` |
 | **Stale Run Lock** | `scheduler doctor` reports held lock with dead PID | Auto-heals on run, or `rm -f data/scheduler.lock` |
 | **Auth Token Expired** | Error log: `Incorrect api_key or access_token` | `mycase auth login` (India) / `mycase auth schwab` (US) |
-| **Late Delivery Bhavcopy** | Data integrity warning on delivery delta | `mycase pit sync-delivery --date YYYY-MM-DD` |
+| **Late Delivery / `STALE_OHLCV_FEED`** | Data integrity warning on delivery delta or Yahoo `null` OHLCV bars | `mycase pit sync-delivery --index niftytotalmarket --date YYYY-MM-DD` |
 | **Failed Ticker Data** | Candidates marked with `data_fetch_failed` | `mycase pit retry --date YYYY-MM-DD` |
 | **Rejected Broker Orders** | Order error log in `execution/<market>/errors/` | `mycase retry --file execution/.../error_*.txt` |
 

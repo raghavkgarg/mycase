@@ -63,6 +63,24 @@ func Open(path string) (*DB, error) {
 	return p, nil
 }
 
+// OpenReadOnly opens the DuckDB database in read-only mode without running schema migrations.
+func OpenReadOnly(path string) (*DB, error) {
+	if path == "" || path == DefaultDBPath {
+		path = config.DataPath("mycase.db")
+	}
+	db, err := sql.Open("duckdb", path+"?access_mode=READ_ONLY")
+	if err != nil {
+		return nil, fmt.Errorf("open pit db read-only: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("ping pit db read-only: %w", err)
+	}
+	return &DB{db: db, ownsDB: true}, nil
+}
+
 // Close closes the underlying DuckDB connection.
 func (p *DB) Close() error {
 	if p.ownsDB && p.db != nil {
@@ -89,6 +107,8 @@ CREATE TABLE IF NOT EXISTS pit_runs (
     created_at           TIMESTAMP,
     selection_policy     VARCHAR,
     engine_commit        VARCHAR,
+    config_sha           VARCHAR DEFAULT 'UNKNOWN',
+    capture_mode         VARCHAR DEFAULT 'UNKNOWN',
     r_raw                DOUBLE,
     r_eff                DOUBLE,
     hurdle_raw_pts       DOUBLE,
@@ -322,6 +342,83 @@ CREATE TABLE IF NOT EXISTS pead_horizon_returns (
     computed_at     TIMESTAMP,
     PRIMARY KEY (ticker, entry_date, horizon)
 );
+
+CREATE TABLE IF NOT EXISTS paper_ledger_positions (
+    position_id        VARCHAR PRIMARY KEY,
+    index_name         VARCHAR NOT NULL,
+    method             VARCHAR NOT NULL,
+    ticker             VARCHAR NOT NULL,
+    sector             VARCHAR,
+    status             VARCHAR NOT NULL,
+    signal_date        DATE NOT NULL,
+    entry_date         DATE,
+    entry_price        DOUBLE DEFAULT 0.0,
+    fill_source        VARCHAR DEFAULT '',
+    allocated_capital  DOUBLE NOT NULL,
+    initial_capital    DOUBLE NOT NULL,
+    shares             DOUBLE DEFAULT 0.0,
+    fresh_cash_added   DOUBLE DEFAULT 0.0,
+    entry_raw_score    DOUBLE DEFAULT 0.0,
+    entry_eff_score    DOUBLE DEFAULT 0.0,
+    entry_regime_r     DOUBLE DEFAULT 0.0,
+    curr_price         DOUBLE DEFAULT 0.0,
+    curr_eff_score     DOUBLE DEFAULT 0.0,
+    exit_signal_date   DATE,
+    exit_date          DATE,
+    exit_price         DOUBLE DEFAULT 0.0,
+    exit_reason        VARCHAR DEFAULT '',
+    realized_pnl_inr   DOUBLE DEFAULT 0.0,
+    realized_ret_pct   DOUBLE DEFAULT 0.0,
+    mfe_pct            DOUBLE DEFAULT 0.0,
+    mae_pct            DOUBLE DEFAULT 0.0,
+    days_held          INTEGER DEFAULT 0,
+    post_exit_5d_px    DOUBLE,
+    post_exit_5d_ret   DOUBLE,
+    post_exit_10d_px   DOUBLE,
+    post_exit_10d_ret  DOUBLE,
+    dilute_pending     BOOLEAN DEFAULT FALSE,
+    created_at         TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at         TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_paper_pos_idx_meth_status ON paper_ledger_positions (index_name, method, status);
+
+CREATE TABLE IF NOT EXISTS paper_ledger_events (
+    event_id      VARCHAR PRIMARY KEY,
+    position_id   VARCHAR NOT NULL,
+    as_of_date    DATE NOT NULL,
+    index_name    VARCHAR NOT NULL,
+    method        VARCHAR NOT NULL,
+    ticker        VARCHAR NOT NULL,
+    action        VARCHAR NOT NULL,
+    price         DOUBLE DEFAULT 0.0,
+    shares_delta  DOUBLE DEFAULT 0.0,
+    cash_delta    DOUBLE DEFAULT 0.0,
+    raw_score     DOUBLE DEFAULT 0.0,
+    eff_score     DOUBLE DEFAULT 0.0,
+    reason        VARCHAR DEFAULT '',
+    created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_paper_evt_date ON paper_ledger_events (as_of_date, index_name, method);
+
+CREATE TABLE IF NOT EXISTS paper_ledger_daily (
+    as_of_date            DATE NOT NULL,
+    index_name            VARCHAR NOT NULL,
+    method                VARCHAR NOT NULL,
+    base_capital          DOUBLE NOT NULL,
+    fresh_cash_added      DOUBLE NOT NULL,
+    cash_balance          DOUBLE NOT NULL,
+    invested_market_value DOUBLE NOT NULL,
+    total_equity          DOUBLE NOT NULL,
+    realized_pnl          DOUBLE NOT NULL,
+    unrealized_pnl        DOUBLE NOT NULL,
+    liquid_yield_inr      DOUBLE DEFAULT 0.0,
+    open_count            INTEGER NOT NULL,
+    pending_count         INTEGER NOT NULL,
+    logic_sig             VARCHAR DEFAULT '',
+    PRIMARY KEY (as_of_date, index_name, method)
+);
 `
 
 func (p *DB) initSchema(ctx context.Context) error {
@@ -343,6 +440,13 @@ func (p *DB) initSchema(ctx context.Context) error {
 	_, _ = p.db.ExecContext(ctx, "ALTER TABLE pit_candidate_scores ADD COLUMN IF NOT EXISTS pool_sigma DOUBLE DEFAULT 0.0;")
 	_, _ = p.db.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS idx_pit_scores_cohort ON pit_candidate_scores (as_of_date, index_name, method, passed_stage1);")
 	_, _ = p.db.ExecContext(ctx, "ALTER TABLE pit_runs ADD COLUMN IF NOT EXISTS pillar4_uncalibrated BOOLEAN DEFAULT false;")
+	_, _ = p.db.ExecContext(ctx, "ALTER TABLE pit_runs ADD COLUMN IF NOT EXISTS config_sha VARCHAR DEFAULT 'UNKNOWN';")
+	_, _ = p.db.ExecContext(ctx, "ALTER TABLE pit_runs ADD COLUMN IF NOT EXISTS capture_mode VARCHAR DEFAULT 'UNKNOWN';")
+	_, _ = p.db.ExecContext(ctx, "UPDATE pit_runs SET engine_commit = 'UNKNOWN' WHERE engine_commit IS NULL OR engine_commit = '';")
+	_, _ = p.db.ExecContext(ctx, "UPDATE pit_runs SET config_sha = 'UNKNOWN' WHERE config_sha IS NULL OR config_sha = '';")
+	_, _ = p.db.ExecContext(ctx, "UPDATE pit_runs SET capture_mode = 'UNKNOWN' WHERE capture_mode IS NULL OR capture_mode = '';")
+	_, _ = p.db.ExecContext(ctx, "ALTER TABLE paper_ledger_daily ADD COLUMN IF NOT EXISTS liquid_yield_inr DOUBLE DEFAULT 0.0;")
+	_, _ = p.db.ExecContext(ctx, "ALTER TABLE paper_ledger_daily ADD COLUMN IF NOT EXISTS logic_sig VARCHAR DEFAULT '';")
 	// Clean out any artificial dummy index placeholder rows (e.g. DUMMYINXGN, DUMMYTRVN)
 	_, _ = p.db.ExecContext(ctx, "DELETE FROM pit_candidate_scores WHERE UPPER(ticker) LIKE '%DUMMY%';")
 	// Consolidate onto pure niftytotalmarket base: remove redundant sub-index physical rows
@@ -390,9 +494,21 @@ func (p *DB) SaveRunSnapshot(ctx context.Context, snap *stockpicker.PITRunSnapsh
 	}
 	engineCommit := snap.EngineCommit
 	if engineCommit == "" {
-		if snap.AsOfDate >= "2026-09-24" {
-			engineCommit = "f09b9ca"
+		engineCommit = getGitCommitHash()
+		if engineCommit == "" || engineCommit == "unknown" {
+			engineCommit = "UNKNOWN"
 		}
+	}
+	configSHA := snap.ConfigSHA
+	if configSHA == "" {
+		configSHA = getConfigFileHash("config/defaults.yaml")
+		if configSHA == "" || configSHA == "unknown" {
+			configSHA = "UNKNOWN"
+		}
+	}
+	captureMode := snap.CaptureMode
+	if captureMode == "" {
+		captureMode = "LIVE"
 	}
 	benchLastBar := snap.BenchLastBar
 	if benchLastBar == "" {
@@ -409,9 +525,9 @@ func (p *DB) SaveRunSnapshot(ctx context.Context, snap *stockpicker.PITRunSnapsh
 INSERT OR REPLACE INTO pit_runs (
     as_of_date, index_name, method, regime_multiplier, 
     total_constituents, stage1_survivors, selected_count, created_at,
-    selection_policy, engine_commit, r_raw, r_eff, hurdle_raw_pts,
+    selection_policy, engine_commit, config_sha, capture_mode, r_raw, r_eff, hurdle_raw_pts,
     bench_last_bar, breadth_last_bar, degraded, degraded_inferred, equity_weight, holdings_recorded
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 `
 	_, err = tx.ExecContext(ctx, runQuery,
 		snap.AsOfDate,
@@ -424,6 +540,8 @@ INSERT OR REPLACE INTO pit_runs (
 		time.Now(),
 		policy,
 		engineCommit,
+		configSHA,
+		captureMode,
 		rRaw,
 		rEff,
 		hurdleRawPts,
@@ -437,6 +555,11 @@ INSERT OR REPLACE INTO pit_runs (
 	if err != nil {
 		return fmt.Errorf("insert pit_run: %w", err)
 	}
+
+	// Purge existing holdings for this snapshot before inserting new selected holdings
+	_, _ = tx.ExecContext(ctx, `
+DELETE FROM pit_holdings WHERE as_of_date = ? AND index_name = ? AND method = ?;
+`, snap.AsOfDate, canonIndex, snap.Method)
 
 	// 2. Upsert Candidate Records
 	candidateQuery := `
@@ -574,6 +697,68 @@ INSERT OR REPLACE INTO pit_fairprice_scores (
 func (p *DB) SyncShadowResults(ctx context.Context, asOfDate, indexName, method string) error {
 	indexName = NormalizeIndexName(indexName)
 	syncQuery := `
+WITH base AS (
+    SELECT 
+        c.as_of_date,
+        c.index_name,
+        c.method,
+        c.ticker,
+        COALESCE(NULLIF(c.sector, ''), 'Unknown') AS sector,
+        c.passed_stage1 AS legacy_stage1_pass,
+        COALESCE(NULLIF(c.rejection_reason, ''), 'Stage-1 Qualified') AS legacy_rejection_cause,
+        (TRY_CAST(json_extract_string(f.raw_json, '$.AnnualOperatingIncome[-1].Value') AS DOUBLE) /
+         NULLIF(TRY_CAST(json_extract_string(f.raw_json, '$.AnnualTotalAssets[-1].Value') AS DOUBLE) -
+                TRY_CAST(json_extract_string(f.raw_json, '$.AnnualCurrentLiabilities[-1].Value') AS DOUBLE), 0)) * 100.0 AS roce_pct,
+        CASE 
+            WHEN c.rejection_reason LIKE '%0 weeks%' OR c.rejection_reason LIKE '%1 weeks%' THEN 0.50
+            WHEN c.rejection_reason LIKE '%2 weeks%' OR c.rejection_reason LIKE '%3 weeks%' THEN 0.75
+            ELSE 1.00
+        END AS shadow_base_mult,
+        c.delivery_delta,
+        c.composite_rs,
+        c.vcp_ratio,
+        c.rejection_reason,
+        f.raw_json
+    FROM v_pit_candidate_scores c
+    LEFT JOIN fundamentals f ON c.ticker = f.ticker
+    WHERE (? = '' OR c.as_of_date = ?)
+      AND c.index_name = ?
+      AND c.method = ?
+),
+evaluated AS (
+    SELECT
+        as_of_date,
+        index_name,
+        method,
+        ticker,
+        sector,
+        legacy_stage1_pass,
+        legacy_rejection_cause,
+        shadow_base_mult,
+        delivery_delta,
+        composite_rs,
+        vcp_ratio,
+        CASE
+            WHEN legacy_stage1_pass THEN 'legacy_pass'
+            WHEN (rejection_reason LIKE '%ROCE%' OR rejection_reason LIKE '%Capital Efficiency%')
+                 AND composite_rs >= 0.15 AND vcp_ratio <= 1.20
+                 AND (
+                     (roce_pct >= 10.0 AND roce_pct < 12.0 AND delivery_delta >= 0.075)
+                     OR delivery_delta >= 0.09
+                 ) THEN 'delivery_override'
+            WHEN (rejection_reason LIKE '%Cash Flow%' OR rejection_reason LIKE '%CFO%')
+                 AND sector IN ('Financial Services', 'Real Estate')
+                 AND delivery_delta >= 0.0
+                 AND composite_rs > 0.0 AND vcp_ratio > 0.0 AND vcp_ratio <= 1.25
+                 AND (sector != 'Financial Services' OR (
+                     COALESCE(TRY_CAST(json_extract_string(raw_json, '$.ROE') AS DOUBLE), 0.0) >= 0.12
+                     OR (TRY_CAST(json_extract_string(raw_json, '$.NetIncome') AS DOUBLE) > 0 
+                         AND (TRY_CAST(json_extract_string(raw_json, '$.NetIncome') AS DOUBLE) / NULLIF(TRY_CAST(json_extract_string(raw_json, '$.MarketCap') AS DOUBLE) / NULLIF(TRY_CAST(json_extract_string(raw_json, '$.PBRatio') AS DOUBLE), 0), 0)) >= 0.12)
+                 )) THEN 'sector_cfo_relief'
+            ELSE 'blocked'
+        END AS shadow_relief_channel
+    FROM base
+)
 INSERT OR REPLACE INTO stage1_shadow_results (
     as_of_date, index_name, method, ticker, sector,
     legacy_stage1_pass, legacy_rejection_cause,
@@ -582,74 +767,26 @@ INSERT OR REPLACE INTO stage1_shadow_results (
     divergence_type, created_at
 )
 SELECT 
-    c.as_of_date,
-    c.index_name,
-    c.method,
-    c.ticker,
-    COALESCE(NULLIF(c.sector, ''), 'Unknown') AS sector,
-    c.passed_stage1 AS legacy_stage1_pass,
-    COALESCE(NULLIF(c.rejection_reason, ''), 'Stage-1 Qualified') AS legacy_rejection_cause,
-    CASE 
-        WHEN c.passed_stage1 THEN TRUE
-        WHEN (c.rejection_reason LIKE '%ROCE%' OR c.rejection_reason LIKE '%Capital Efficiency%')
-             AND c.delivery_delta >= 0.09 AND c.composite_rs >= 0.15 AND c.vcp_ratio <= 1.20 THEN TRUE
-        WHEN (c.rejection_reason LIKE '%Cash Flow%' OR c.rejection_reason LIKE '%CFO%')
-             AND c.sector IN ('Financial Services', 'Real Estate')
-             AND c.delivery_delta >= 0.0
-             AND c.composite_rs > 0.0 AND c.vcp_ratio > 0.0 AND c.vcp_ratio <= 1.25
-             AND (c.sector != 'Financial Services' OR (
-                 COALESCE(TRY_CAST(json_extract_string(f.raw_json, '$.ROE') AS DOUBLE), 0.0) >= 0.12
-                 OR (TRY_CAST(json_extract_string(f.raw_json, '$.NetIncome') AS DOUBLE) > 0 
-                     AND (TRY_CAST(json_extract_string(f.raw_json, '$.NetIncome') AS DOUBLE) / NULLIF(TRY_CAST(json_extract_string(f.raw_json, '$.MarketCap') AS DOUBLE) / NULLIF(TRY_CAST(json_extract_string(f.raw_json, '$.PBRatio') AS DOUBLE), 0), 0)) >= 0.12)
-             )) THEN TRUE
-        ELSE FALSE
-    END AS shadow_stage1_pass,
-    CASE 
-        WHEN c.passed_stage1 THEN 'legacy_pass'
-        WHEN (c.rejection_reason LIKE '%ROCE%' OR c.rejection_reason LIKE '%Capital Efficiency%')
-             AND c.delivery_delta >= 0.09 AND c.composite_rs >= 0.15 AND c.vcp_ratio <= 1.20 THEN 'delivery_override'
-        WHEN (c.rejection_reason LIKE '%Cash Flow%' OR c.rejection_reason LIKE '%CFO%')
-             AND c.sector IN ('Financial Services', 'Real Estate')
-             AND c.delivery_delta >= 0.0
-             AND c.composite_rs > 0.0 AND c.vcp_ratio > 0.0 AND c.vcp_ratio <= 1.25
-             AND (c.sector != 'Financial Services' OR (
-                 COALESCE(TRY_CAST(json_extract_string(f.raw_json, '$.ROE') AS DOUBLE), 0.0) >= 0.12
-                 OR (TRY_CAST(json_extract_string(f.raw_json, '$.NetIncome') AS DOUBLE) > 0 
-                     AND (TRY_CAST(json_extract_string(f.raw_json, '$.NetIncome') AS DOUBLE) / NULLIF(TRY_CAST(json_extract_string(f.raw_json, '$.MarketCap') AS DOUBLE) / NULLIF(TRY_CAST(json_extract_string(f.raw_json, '$.PBRatio') AS DOUBLE), 0), 0)) >= 0.12)
-             )) THEN 'sector_cfo_relief'
-        ELSE 'blocked'
-    END AS shadow_relief_channel,
-    CASE 
-        WHEN c.rejection_reason LIKE '%0 weeks%' OR c.rejection_reason LIKE '%1 weeks%' THEN 0.50
-        WHEN c.rejection_reason LIKE '%2 weeks%' OR c.rejection_reason LIKE '%3 weeks%' THEN 0.75
-        ELSE 1.00
-    END AS shadow_base_mult,
-    c.delivery_delta,
-    c.composite_rs,
-    c.vcp_ratio,
-    CASE 
-        WHEN c.passed_stage1 THEN 'ALIGNED_PASS'
-        WHEN (c.rejection_reason LIKE '%ROCE%' OR c.rejection_reason LIKE '%Capital Efficiency%')
-             AND c.delivery_delta >= 0.09 AND c.composite_rs >= 0.15 AND c.vcp_ratio <= 1.20
-        THEN 'RESCUED'
-        WHEN (c.rejection_reason LIKE '%Cash Flow%' OR c.rejection_reason LIKE '%CFO%')
-             AND c.sector IN ('Financial Services', 'Real Estate')
-             AND c.delivery_delta >= 0.0
-             AND c.composite_rs > 0.0 AND c.vcp_ratio > 0.0 AND c.vcp_ratio <= 1.25
-             AND (c.sector != 'Financial Services' OR (
-                 COALESCE(TRY_CAST(json_extract_string(f.raw_json, '$.ROE') AS DOUBLE), 0.0) >= 0.12
-                 OR (TRY_CAST(json_extract_string(f.raw_json, '$.NetIncome') AS DOUBLE) > 0 
-                     AND (TRY_CAST(json_extract_string(f.raw_json, '$.NetIncome') AS DOUBLE) / NULLIF(TRY_CAST(json_extract_string(f.raw_json, '$.MarketCap') AS DOUBLE) / NULLIF(TRY_CAST(json_extract_string(f.raw_json, '$.PBRatio') AS DOUBLE), 0), 0)) >= 0.12)
-             ))
-        THEN 'RESCUED'
+    as_of_date,
+    index_name,
+    method,
+    ticker,
+    sector,
+    legacy_stage1_pass,
+    legacy_rejection_cause,
+    shadow_relief_channel != 'blocked' AS shadow_stage1_pass,
+    shadow_relief_channel,
+    shadow_base_mult,
+    delivery_delta,
+    composite_rs,
+    vcp_ratio,
+    CASE
+        WHEN legacy_stage1_pass THEN 'ALIGNED_PASS'
+        WHEN shadow_relief_channel != 'blocked' THEN 'RESCUED'
         ELSE 'ALIGNED_FAIL'
     END AS divergence_type,
     CURRENT_TIMESTAMP
-FROM v_pit_candidate_scores c
-LEFT JOIN fundamentals f ON c.ticker = f.ticker
-WHERE (? = '' OR c.as_of_date = ?)
-  AND c.index_name = ?
-  AND c.method = ?;
+FROM evaluated;
 `
 	_, err := p.db.ExecContext(ctx, syncQuery, asOfDate, asOfDate, indexName, method)
 	return err
@@ -794,16 +931,26 @@ GROUP BY ticker;
 // GetQuarantinedTickers returns candidates that have suffered severe momentum collapse (delta_1d <= -4.0pt or delta_3d <= -8.0pt)
 // in the most recent PIT snapshots prior to asOfDate.
 func (p *DB) GetQuarantinedTickers(ctx context.Context, indexName, method, asOfDate string) (map[string]string, error) {
+	return p.GetQuarantinedTickersAt(ctx, indexName, method, asOfDate, false)
+}
+
+// GetQuarantinedTickersAt returns quarantined candidates prior to asOfDate (when includeSpotT0 is false)
+// or including asOfDate itself (when includeSpotT0 is true) for T0 entry gating.
+func (p *DB) GetQuarantinedTickersAt(ctx context.Context, indexName, method, asOfDate string, includeSpotT0 bool) (map[string]string, error) {
 	cleanIndex := strings.NewReplacer(",", "_", " ", "_", "^", "").Replace(indexName)
 	targetDate := asOfDate
 	if targetDate == "" {
 		targetDate = "9999-12-31"
 	}
+	dateOp := "<"
+	if includeSpotT0 && asOfDate != "" {
+		dateOp = "<="
+	}
 	query := fmt.Sprintf(`
 WITH ranked_dates AS (
     SELECT DISTINCT strftime(as_of_date, '%%Y-%%m-%%d') as dt
     FROM v_pit_candidate_scores
-    WHERE (index_name = ? OR index_name = ?) AND method = ? AND strftime(as_of_date, '%%Y-%%m-%%d') < ?
+    WHERE (index_name = ? OR index_name = ?) AND method = ? AND strftime(as_of_date, '%%Y-%%m-%%d') %s ?
     ORDER BY dt DESC
     LIMIT 4
 ),
@@ -820,11 +967,11 @@ candidate_deltas AS (
     WHERE (c.index_name = ? OR c.index_name = ?) AND c.method = ?
       AND strftime(c.as_of_date, '%%Y-%%m-%%d') IN (SELECT dt FROM ranked_dates)
 )
-SELECT ticker, delta_1d, delta_3d, delivery_delta
+SELECT ticker, dt, delta_1d, delta_3d, delivery_delta
 FROM candidate_deltas
 WHERE dt = (SELECT MAX(dt) FROM ranked_dates)
   AND %s;
-`, SQLQuarantinePredicate("delta_1d", "delta_3d", "vcp_ratio", "delivery_delta"))
+`, dateOp, SQLQuarantinePredicate("delta_1d", "delta_3d", "vcp_ratio", "delivery_delta"))
 	rows, err := p.db.QueryContext(ctx, query, cleanIndex, indexName, method, targetDate, cleanIndex, indexName, method)
 	if err != nil {
 		return nil, fmt.Errorf("querying quarantined tickers: %w", err)
@@ -833,20 +980,24 @@ WHERE dt = (SELECT MAX(dt) FROM ranked_dates)
 
 	quarantined := make(map[string]string)
 	for rows.Next() {
-		var ticker string
+		var ticker, dt string
 		var d1Ptr, d3Ptr, delivPtr *float64
-		if err := rows.Scan(&ticker, &d1Ptr, &d3Ptr, &delivPtr); err == nil {
+		if err := rows.Scan(&ticker, &dt, &d1Ptr, &d3Ptr, &delivPtr); err == nil {
 			var reasons []string
 			if d1Ptr != nil && *d1Ptr <= -4.0 {
-				reasons = append(reasons, fmt.Sprintf("1D score drop %+.1fpt", *d1Ptr))
+				reasons = append(reasons, fmt.Sprintf("1D %+.1f", *d1Ptr))
 			}
 			if d3Ptr != nil && *d3Ptr <= -8.0 {
-				reasons = append(reasons, fmt.Sprintf("3D score drop %+.1fpt", *d3Ptr))
+				reasons = append(reasons, fmt.Sprintf("3D %+.1f", *d3Ptr))
 			}
 			if delivPtr != nil && *delivPtr <= -0.08 {
-				reasons = append(reasons, fmt.Sprintf("heavy delivery outflow %+.1f%%", *delivPtr*100.0))
+				reasons = append(reasons, fmt.Sprintf("Deliv %+.1f%%", *delivPtr*100.0))
 			}
-			quarantined[ticker] = fmt.Sprintf("QUARANTINE (%s)", strings.Join(reasons, ", "))
+			shortDt := dt
+			if len(dt) == 10 {
+				shortDt = dt[5:]
+			}
+			quarantined[ticker] = fmt.Sprintf("QUARANTINE (%s: %s)", shortDt, strings.Join(reasons, " / "))
 		}
 	}
 	return quarantined, nil
@@ -1451,7 +1602,12 @@ SELECT
 FROM pit_fairprice_scores fp;
 
 CREATE OR REPLACE VIEW v_pit_runs AS
-SELECT * FROM pit_runs
+SELECT
+    as_of_date, index_name, method, regime_multiplier,
+    total_constituents, stage1_survivors, selected_count, pillar4_uncalibrated, created_at,
+    selection_policy, engine_commit, r_raw, r_eff, hurdle_raw_pts, bench_last_bar, breadth_last_bar,
+    degraded, degraded_inferred, equity_weight, holdings_recorded, config_sha, capture_mode
+FROM pit_runs
 UNION ALL
 SELECT 
     p.as_of_date,
@@ -1473,7 +1629,9 @@ SELECT
     r.degraded,
     r.degraded_inferred,
     r.equity_weight,
-    r.holdings_recorded
+    r.holdings_recorded,
+    r.config_sha,
+    r.capture_mode
 FROM pit_candidate_scores p
 JOIN index_constituents c ON p.ticker = c.ticker
 JOIN pit_runs r ON p.as_of_date = r.as_of_date AND r.index_name = 'niftytotalmarket' AND r.method = p.method
@@ -1486,7 +1644,7 @@ WHERE p.index_name = 'niftytotalmarket'
   )
 GROUP BY p.as_of_date, c.index_name, p.method, r.regime_multiplier, r.pillar4_uncalibrated, r.created_at,
          r.selection_policy, r.engine_commit, r.r_raw, r.r_eff, r.hurdle_raw_pts, r.bench_last_bar, r.breadth_last_bar,
-         r.degraded, r.degraded_inferred, r.equity_weight, r.holdings_recorded
+         r.degraded, r.degraded_inferred, r.equity_weight, r.holdings_recorded, r.config_sha, r.capture_mode
 UNION ALL
 SELECT 
     p.as_of_date,
@@ -1508,7 +1666,9 @@ SELECT
     r.degraded,
     r.degraded_inferred,
     r.equity_weight,
-    r.holdings_recorded
+    r.holdings_recorded,
+    r.config_sha,
+    r.capture_mode
 FROM pit_candidate_scores p
 JOIN index_constituents c ON p.ticker = c.ticker
 JOIN pit_runs r ON p.as_of_date = r.as_of_date AND r.index_name = 'niftytotalmarket' AND r.method = p.method
@@ -1522,7 +1682,7 @@ WHERE p.index_name = 'niftytotalmarket'
   )
 GROUP BY p.as_of_date, p.method, r.regime_multiplier, r.pillar4_uncalibrated, r.created_at,
          r.selection_policy, r.engine_commit, r.r_raw, r.r_eff, r.hurdle_raw_pts, r.bench_last_bar, r.breadth_last_bar,
-         r.degraded, r.degraded_inferred, r.equity_weight, r.holdings_recorded;
+         r.degraded, r.degraded_inferred, r.equity_weight, r.holdings_recorded, r.config_sha, r.capture_mode;
 
 CREATE OR REPLACE MACRO base_duration_multiplier(weeks_in_zone) AS (
     CASE

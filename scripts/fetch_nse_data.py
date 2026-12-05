@@ -16,6 +16,7 @@ import re
 import time
 import argparse
 import concurrent.futures
+import threading
 from datetime import datetime, timedelta
 from html.parser import HTMLParser
 
@@ -216,6 +217,13 @@ def fetch_corporate_actions(symbols: list, period: str = "3M"):
 
 
 DELIVERY_CACHE_DIR = os.path.join("data", "cache", "delivery")
+_diag_lock = threading.Lock()
+_single_err_count = 0
+
+
+def _log_diag(msg: str):
+    sys.stderr.write(f"[nse_delivery] {msg}\n")
+    sys.stderr.flush()
 
 
 def load_cached_delivery(sym: str) -> list:
@@ -278,93 +286,132 @@ def sync_bhavcopy_delivery_bulk(symbols: list, target_date: str = None) -> int:
         return 0
 
     records_map = {}
+    bulk_cache_path = os.path.join(DELIVERY_CACHE_DIR, f"_bulk_{target}.json")
+    if os.path.exists(bulk_cache_path):
+        try:
+            with open(bulk_cache_path, "r") as f:
+                cached_bulk = json.load(f)
+            if isinstance(cached_bulk, dict) and len(cached_bulk) > 500:
+                records_map = cached_bulk
+        except Exception:
+            records_map = {}
 
     # Source 1: Check primary MTO + CM Bhavcopy (available right after close at ~16:53 IST)
-    try:
-        import requests, zipfile, io
-        from nselib.libutil import default_header, header
+    if not records_map:
+        try:
+            import requests, zipfile, io
+            from nselib.libutil import header
 
-        r_session = requests.session()
-        nse_live = r_session.get("http://nseindia.com", headers=default_header, timeout=5)
-        cookies = nse_live.cookies
+            r_session = requests.session()
+            cookies = None
 
-        # 1a. Fetch MTO deliverable positions
-        url_mto = f"https://nsearchives.nseindia.com/archives/equities/mto/MTO_{ddmmyyyy}.DAT"
-        res_mto = r_session.get(url_mto, headers=header, cookies=cookies, timeout=10)
-        if res_mto.status_code == 200 and len(res_mto.text) > 1000:
-            lines = res_mto.text.strip().split("\n")
-            mto_map = {}
-            for line in lines:
-                parts = [p.strip() for p in line.split(",")]
-                if len(parts) >= 7 and parts[0] == "20":
-                    sym = parts[2].upper()
-                    series = parts[3].upper()
-                    if sym not in mto_map or series in ["EQ", "BE", "BZ", "ST"]:
-                        try:
-                            mto_map[sym] = {
-                                "symbol": sym,
-                                "series": series,
-                                "traded_qty": float(parts[4]),
-                                "deliv_qty": float(parts[5]),
-                                "deliv_pct": float(parts[6]),
+            # 1a. Fetch MTO deliverable positions
+            url_mto = f"https://nsearchives.nseindia.com/archives/equities/mto/MTO_{ddmmyyyy}.DAT"
+            res_mto = r_session.get(url_mto, headers=header, cookies=cookies, timeout=10)
+            if res_mto.status_code == 200 and len(res_mto.text) > 1000:
+                lines = res_mto.text.strip().split("\n")
+                mto_map = {}
+                for line in lines:
+                    parts = [p.strip() for p in line.split(",")]
+                    if len(parts) >= 7 and parts[0] == "20":
+                        sym = parts[2].upper()
+                        series = parts[3].upper()
+                        if sym not in mto_map or series in ["EQ", "BE", "BZ", "ST"]:
+                            try:
+                                mto_map[sym] = {
+                                    "symbol": sym,
+                                    "series": series,
+                                    "traded_qty": float(parts[4]),
+                                    "deliv_qty": float(parts[5]),
+                                    "deliv_pct": float(parts[6]),
+                                }
+                            except ValueError:
+                                pass
+
+                # 1b. Fetch CM Price Bhavcopy for OHLCV
+                cm_map = {}
+                try:
+                    url_cm = f"https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_{yyyymmdd}_F_0000.csv.zip"
+                    res_cm = r_session.get(url_cm, headers=header, cookies=cookies, timeout=10)
+                    if res_cm.status_code == 200:
+                        z = zipfile.ZipFile(io.BytesIO(res_cm.content))
+                        with z.open(z.namelist()[0]) as f_zip:
+                            df_cm = pd.read_csv(f_zip)
+                        for _, row in df_cm.iterrows():
+                            sym = str(row.get("TckrSymb", "")).strip().upper()
+                            srs = str(row.get("SctySrs", "")).strip().upper()
+                            if sym and (sym not in cm_map or srs in ["EQ", "BE", "BZ", "ST"]):
+                                cm_map[sym] = {
+                                    "series": srs,
+                                    "close": float(row.get("ClsPric", 0)),
+                                    "prev_close": float(row.get("PrvsClsgPric", 0)),
+                                    "open": float(row.get("OpnPric", 0)),
+                                    "high": float(row.get("HghPric", 0)),
+                                    "low": float(row.get("LwPric", 0)),
+                                    "volume": float(row.get("TtlTradgVol", 0)),
+                                    "turnover": float(row.get("TtlTrfVal", 0)),
+                                }
+                    else:
+                        _log_diag(f"cm_bhavcopy_unavailable target={target} status={res_cm.status_code}")
+                except Exception as e:
+                    _log_diag(f"cm_bhavcopy_error target={target} err={e}")
+
+                if len(mto_map) > 500:
+                    for sym, m in mto_map.items():
+                        c = cm_map.get(sym, {})
+                        series_val = m["series"]
+                        tot_qty = m["traded_qty"]
+                        deliv_qty = m["deliv_qty"]
+                        deliv_pct = m["deliv_pct"]
+
+                        if series_val in ["BE", "BZ", "ST"] and tot_qty is not None:
+                            deliv_qty = tot_qty
+                            deliv_pct = 100.0
+
+                        records_map[sym] = {
+                            "date": target,
+                            "series": series_val,
+                            "close_price": c.get("close"),
+                            "prev_close": c.get("prev_close"),
+                            "open_price": c.get("open"),
+                            "high_price": c.get("high"),
+                            "low_price": c.get("low"),
+                            "total_traded_qty": tot_qty,
+                            "deliverable_qty": deliv_qty,
+                            "delivery_pct": deliv_pct,
+                            "turnover_rs": c.get("turnover"),
+                        }
+                    # MTO omits Trade-to-Trade (BE/BZ/ST) stocks because they are 100% gross delivery;
+                    # backfill them from CM Bhavcopy so they don't stay stale until sec_bhavdata_full.
+                    for sym, c in cm_map.items():
+                        if sym in records_map:
+                            continue
+                        series_val = c.get("series", "")
+                        if series_val in ["BE", "BZ", "ST"]:
+                            tot_qty = c.get("volume")
+                            records_map[sym] = {
+                                "date": target,
+                                "series": series_val,
+                                "close_price": c.get("close"),
+                                "prev_close": c.get("prev_close"),
+                                "open_price": c.get("open"),
+                                "high_price": c.get("high"),
+                                "low_price": c.get("low"),
+                                "total_traded_qty": tot_qty,
+                                "deliverable_qty": tot_qty,
+                                "delivery_pct": 100.0 if tot_qty is not None else None,
+                                "turnover_rs": c.get("turnover"),
                             }
-                        except ValueError:
-                            pass
-
-            # 1b. Fetch CM Price Bhavcopy for OHLCV
-            cm_map = {}
-            try:
-                url_cm = f"https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_{yyyymmdd}_F_0000.csv.zip"
-                res_cm = r_session.get(url_cm, headers=header, cookies=cookies, timeout=10)
-                if res_cm.status_code == 200:
-                    z = zipfile.ZipFile(io.BytesIO(res_cm.content))
-                    with z.open(z.namelist()[0]) as f_zip:
-                        df_cm = pd.read_csv(f_zip)
-                    for _, row in df_cm.iterrows():
-                        sym = str(row.get("TckrSymb", "")).strip().upper()
-                        srs = str(row.get("SctySrs", "")).strip().upper()
-                        if sym and (sym not in cm_map or srs in ["EQ", "BE", "BZ", "ST"]):
-                            cm_map[sym] = {
-                                "close": float(row.get("ClsPric", 0)),
-                                "prev_close": float(row.get("PrvsClsgPric", 0)),
-                                "open": float(row.get("OpnPric", 0)),
-                                "high": float(row.get("HghPric", 0)),
-                                "low": float(row.get("LwPric", 0)),
-                                "turnover": float(row.get("TtlTrfVal", 0)),
-                            }
-            except Exception:
-                pass
-
-            if len(mto_map) > 500:
-                for sym, m in mto_map.items():
-                    c = cm_map.get(sym, {})
-                    series_val = m["series"]
-                    tot_qty = m["traded_qty"]
-                    deliv_qty = m["deliv_qty"]
-                    deliv_pct = m["deliv_pct"]
-
-                    if series_val in ["BE", "BZ", "ST"] and tot_qty is not None:
-                        deliv_qty = tot_qty
-                        deliv_pct = 100.0
-
-                    records_map[sym] = {
-                        "date": target,
-                        "series": series_val,
-                        "close_price": c.get("close"),
-                        "prev_close": c.get("prev_close"),
-                        "open_price": c.get("open"),
-                        "high_price": c.get("high"),
-                        "low_price": c.get("low"),
-                        "total_traded_qty": tot_qty,
-                        "deliverable_qty": deliv_qty,
-                        "delivery_pct": deliv_pct,
-                        "turnover_rs": c.get("turnover"),
-                    }
-    except Exception:
-        pass
+                else:
+                    _log_diag(f"mto_parsed_too_few target={target} count={len(mto_map)} last_modified={res_mto.headers.get('Last-Modified')}")
+            else:
+                _log_diag(f"mto_unavailable target={target} status={res_mto.status_code} len={len(res_mto.text)} last_modified={res_mto.headers.get('Last-Modified')}")
+        except Exception as e:
+            _log_diag(f"mto_source_error target={target} err={e}")
 
     # Source 2: If MTO wasn't loaded, fallback to consolidated sec_bhavdata_full via nselib
     if not records_map:
+        _log_diag(f"mto_empty_fallback_to_bhav_copy target={target}")
         try:
             df_bhav = capital_market.bhav_copy_with_delivery(nse_date_str)
             if df_bhav is not None and hasattr(df_bhav, "iterrows") and len(df_bhav) > 0 and "SYMBOL" in df_bhav.columns:
@@ -397,11 +444,24 @@ def sync_bhavcopy_delivery_bulk(symbols: list, target_date: str = None) -> int:
                         "delivery_pct": deliv_pct,
                         "turnover_rs": turnover_rs,
                     }
-        except Exception:
-            pass
+            else:
+                _log_diag(f"bhav_copy_with_delivery_empty target={target} rows={len(df_bhav) if df_bhav is not None else 0}")
+        except Exception as e:
+            _log_diag(f"bhav_copy_with_delivery_error target={target} err={e}")
 
     if not records_map:
+        _log_diag(f"bulk_sync_empty target={target} (neither MTO nor sec_bhavdata_full available)")
         return 0
+
+    if len(records_map) > 500 and not os.path.exists(bulk_cache_path):
+        try:
+            os.makedirs(DELIVERY_CACHE_DIR, exist_ok=True)
+            tmp_path = f"{bulk_cache_path}.{os.getpid()}.tmp"
+            with open(tmp_path, "w") as f:
+                json.dump(records_map, f)
+            os.replace(tmp_path, bulk_cache_path)
+        except Exception:
+            pass
 
     updated = 0
     symbols_clean = [clean_symbol(s) for s in symbols if clean_symbol(s)]
@@ -476,6 +536,11 @@ def fetch_single_delivery(sym: str, period: str = "3M", target_date: str = None)
                     "turnover_rs": sanitize_val(row.get('TurnoverInRs')),
                 })
     except Exception as e:
+        global _single_err_count
+        with _diag_lock:
+            _single_err_count += 1
+            if _single_err_count <= 3:
+                _log_diag(f"single_delivery_error sym={sym} target={expected_latest_date} has_cache={len(cached_records) > 0} err={e}")
         if not cached_records:
             return {"symbol": sym, "error": f"Failed to fetch delivery data for {sym}: {e}"}
 
@@ -534,6 +599,9 @@ def fetch_delivery_data(symbols: list, period: str = "3M", target_date: str = No
                 results[sym] = future.result()
             except Exception as e:
                 results[sym] = {"symbol": sym, "error": str(e)}
+
+    if _single_err_count > 3:
+        _log_diag(f"single_delivery_errors_total={_single_err_count} (suppressed {_single_err_count - 3} additional errors)")
 
     return results
 

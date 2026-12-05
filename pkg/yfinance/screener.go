@@ -277,12 +277,18 @@ func FetchNselibDeliveryDataSeriesForDate(ctx context.Context, tickers []string,
 	}
 	cmd := exec.CommandContext(subCtx, chosenPy, cmdArgs...)
 	cmd.Dir = projectDir
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
 	out, err := cmd.Output()
 	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			return nil, fmt.Errorf("nselib delivery execution failed: %w, stderr: %s", err, string(exitErr.Stderr))
+		stderrStr := strings.TrimSpace(stderrBuf.String())
+		if stderrStr != "" {
+			return nil, fmt.Errorf("nselib delivery execution failed: %w, stderr: %s", err, stderrStr)
 		}
 		return nil, fmt.Errorf("nselib delivery execution failed: %w", err)
+	}
+	if diag := strings.TrimSpace(stderrBuf.String()); diag != "" {
+		slog.WarnContext(ctx, "nselib.delivery_diag", "target_date", targetDate, "count", len(cleanSyms), "diag", diag)
 	}
 
 	resultMap := make(map[string][]NSEDeliveryRecord)

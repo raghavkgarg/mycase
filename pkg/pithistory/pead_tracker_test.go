@@ -126,15 +126,15 @@ func TestPEADTracker_Lifecycle(t *testing.T) {
 			('2026-11-09', 'NSE:MODEST_DELIV', 205.0, 6000);
 	`)
 
-	// TTKPRESTIG has VCP=0.75, Deliv=0.04 (qualifies for graduation at >= +4.0%!)
-	// MODEST_DELIV has VCP=0.70, Deliv=0.035 (+3.5% fails +4.0% hurdle, stays TRACKING)
+	// TTKPRESTIG has VCP=0.62, Deliv=0.04 (qualifies for tightened graduation at VCP<=0.65 & Deliv>=+4.0%!)
+	// MODEST_DELIV has VCP=0.60, Deliv=0.035 (+3.5% fails +4.0% hurdle, stays TRACKING)
 	_, _ = db.db.ExecContext(ctx, `
 		INSERT INTO pit_candidate_scores 
 			(as_of_date, index_name, method, ticker, sector, passed_stage1, raw_score, effective_score, 
 			 composite_rs, vcp_ratio, rvol_z_score, decayed_pp, delivery_delta, selected, final_weight, rejection_reason)
 		VALUES 
-			('2026-11-09', 'niftytotalmarket', 'earlymb', 'NSE:TTKPRESTIG', 'Consumer', true, 42.5, 42.5, 0.25, 0.75, 1.5, 0.0, 0.04, false, 0.0, ''),
-			('2026-11-09', 'niftytotalmarket', 'earlymb', 'NSE:MODEST_DELIV', 'Consumer', true, 40.0, 40.0, 0.20, 0.70, 1.2, 0.0, 0.035, false, 0.0, '');
+			('2026-11-09', 'niftytotalmarket', 'earlymb', 'NSE:TTKPRESTIG', 'Consumer', true, 42.5, 42.5, 0.25, 0.62, 1.5, 0.0, 0.04, false, 0.0, ''),
+			('2026-11-09', 'niftytotalmarket', 'earlymb', 'NSE:MODEST_DELIV', 'Consumer', true, 40.0, 40.0, 0.20, 0.60, 1.2, 0.0, 0.035, false, 0.0, '');
 	`)
 
 	err = db.AdvancePEADEpisodes(ctx, "2026-11-09", "niftytotalmarket", "earlymb")

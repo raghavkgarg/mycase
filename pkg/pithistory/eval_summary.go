@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -220,22 +221,28 @@ func (p *DB) AnalyzeExecutiveSummary(
 		}
 	}
 	if totalRescued > 0 {
-		var detailStr string
-		if len(delivTickers) > 0 && cfoCount > 0 {
-			delivSummary := strings.Join(delivTickers, ", ")
-			detailStr = fmt.Sprintf("%s via delivery_override + %d CFO", delivSummary, cfoCount)
-		} else if len(delivTickers) > 0 {
-			detailStr = fmt.Sprintf("%s via delivery_override", strings.Join(delivTickers, ", "))
-		} else if cfoCount > 0 {
-			detailStr = fmt.Sprintf("%s via sector_cfo_relief", strings.Join(cfoTickers, ", "))
-		} else {
+		var parts []string
+		if cfoCount > 0 {
+			cfoLabel := "shadow"
+			if report.REff >= 0.50 {
+				cfoLabel = "live"
+			}
+			parts = append(parts, fmt.Sprintf("%s via sector_cfo_relief (%s)", strings.Join(cfoTickers, ", "), cfoLabel))
+		}
+		if len(delivTickers) > 0 {
+			parts = append(parts, fmt.Sprintf("%s via delivery_override (shadow-only)", strings.Join(delivTickers, ", ")))
+		}
+		detailStr := strings.Join(parts, " | ")
+		if detailStr == "" {
 			detailStr = fmt.Sprintf("%d candidates", totalRescued)
 		}
 
-		if report.REff < 0.50 {
-			report.ShadowModeText = fmt.Sprintf("Shadow Mode        : ACTIVE (%d rescued: %s | Live promotion armed)", totalRescued, detailStr)
+		if report.REff >= 0.50 && cfoCount > 0 {
+			report.ShadowModeText = fmt.Sprintf("Shadow Mode        : LIVE CFO RELIEF ACTIVE (%d rescued: %s)", totalRescued, detailStr)
+		} else if report.REff >= 0.50 {
+			report.ShadowModeText = fmt.Sprintf("Shadow Mode        : LIVE CFO RELIEF ARMED (0 CFO live | shadow: %s)", detailStr)
 		} else {
-			report.ShadowModeText = fmt.Sprintf("Shadow Mode        : LIVE PROMOTION ACTIVE (%d rescued: %s)", totalRescued, detailStr)
+			report.ShadowModeText = fmt.Sprintf("Shadow Mode        : SHADOW ONLY (%d rescued: %s | CFO live armed at R_eff>=0.50)", totalRescued, detailStr)
 		}
 	} else {
 		if report.REff >= 0.50 {
@@ -411,46 +418,100 @@ LIMIT 1;
 
 	// --- Box 2: Portfolio Posture & Sector Budgets ---
 	hRows, err := p.db.QueryContext(ctx, `
-		SELECT h.ticker, h.weight, COALESCE(s.sector, 'Unknown')
+		SELECT h.ticker, h.weight, COALESCE(s.sector, 'Unknown'), COALESCE(sc.effective_score, 0.0), COALESCE(sc.raw_score, 0.0)
 		FROM pit_holdings h
 		LEFT JOIN (
 			SELECT ticker, sector, ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY as_of_date DESC) as rn
 			FROM v_pit_candidate_scores WHERE sector IS NOT NULL AND sector != ''
 		) s ON h.ticker = s.ticker AND s.rn = 1
-		WHERE h.as_of_date = ? AND h.index_name = ? AND h.method = ?;
+		LEFT JOIN v_pit_candidate_scores sc 
+		  ON h.ticker = sc.ticker AND h.as_of_date = sc.as_of_date AND h.index_name = sc.index_name AND h.method = sc.method
+		WHERE h.as_of_date = ? AND h.index_name = ? AND h.method = ?
+		  AND (sc.selected IS NULL OR sc.selected = true);
 	`, latestRun.AsOfDate, indexName, method)
 
 	type holdingInfo struct {
-		ticker string
-		weight float64
-		sector string
+		ticker   string
+		weight   float64
+		sector   string
+		score    float64
+		rawScore float64
 	}
 	var holdings []holdingInfo
 	if err == nil {
 		defer hRows.Close()
 		for hRows.Next() {
 			var hi holdingInfo
-			if err := hRows.Scan(&hi.ticker, &hi.weight, &hi.sector); err == nil {
+			if err := hRows.Scan(&hi.ticker, &hi.weight, &hi.sector, &hi.score, &hi.rawScore); err == nil {
 				holdings = append(holdings, hi)
+				report.ActiveHoldingItems = append(report.ActiveHoldingItems, ActiveHoldingItem{
+					Ticker:   hi.ticker,
+					Weight:   hi.weight,
+					Sector:   hi.sector,
+					Score:    hi.score,
+					RawScore: hi.rawScore,
+				})
 			}
 		}
 	}
 
-	report.ActiveHoldingCount = len(holdings)
-	if len(holdings) == 0 {
+	// Identify prior-session holdings so OVEREXT-DEFER and T0 quarantine apply only to new entries.
+	prevHeld := make(map[string]bool)
+	if prevRun != nil {
+		if phRows, phErr := p.db.QueryContext(ctx, `
+			SELECT ticker FROM pit_holdings
+			WHERE as_of_date = ? AND index_name = ? AND method = ?;
+		`, prevRun.AsOfDate, indexName, method); phErr == nil {
+			defer phRows.Close()
+			for phRows.Next() {
+				var pt string
+				if phRows.Scan(&pt) == nil {
+					prevHeld[pt] = true
+				}
+			}
+		}
+	}
+
+	var newEntryTickers []string
+	for i := range report.ActiveHoldingItems {
+		if !prevHeld[report.ActiveHoldingItems[i].Ticker] {
+			report.ActiveHoldingItems[i].IsNewEntry = true
+			newEntryTickers = append(newEntryTickers, report.ActiveHoldingItems[i].Ticker)
+		}
+	}
+	overextMap := p.EvaluateEntryOverextension(ctx, latestRun.AsOfDate, newEntryTickers)
+	spotQuarMap, _ := p.GetQuarantinedTickersAt(ctx, indexName, method, latestRun.AsOfDate, true)
+
+	activeCount := 0
+	totalW := 0.0
+	var hParts []string
+	sectorW := make(map[string]float64)
+	for i := range report.ActiveHoldingItems {
+		item := &report.ActiveHoldingItems[i]
+		if item.IsNewEntry {
+			if st, ok := overextMap[item.Ticker]; ok && st.Overextended {
+				item.Overextended = true
+				item.PivotZ = st.PivotZ
+				report.DeferredEntries = append(report.DeferredEntries, st)
+				continue
+			}
+			if _, isQ := spotQuarMap[item.Ticker]; isQ {
+				continue
+			}
+		}
+		activeCount++
+		totalW += item.Weight * 100.0
+		hParts = append(hParts, fmt.Sprintf("%s @ %.1f%%", item.Ticker, item.Weight*100.0))
+		sectorW[item.Sector] += item.Weight * 100.0
+	}
+
+	report.ActiveHoldingCount = activeCount
+	if activeCount == 0 {
 		report.ActiveHoldingsText = "0 holdings (100.0% Cash)"
 		report.CashPct = 100.0
 		report.SectorCapsText = "No active sector exposure (100% Cash preservation)"
 	} else {
-		totalW := 0.0
-		var hParts []string
-		sectorW := make(map[string]float64)
-		for _, h := range holdings {
-			totalW += h.weight * 100.0
-			hParts = append(hParts, fmt.Sprintf("%s @ %.1f%%", h.ticker, h.weight*100.0))
-			sectorW[h.sector] += h.weight * 100.0
-		}
-		report.ActiveHoldingsText = fmt.Sprintf("%d holding(s) (%s)", len(holdings), strings.Join(hParts, ", "))
+		report.ActiveHoldingsText = fmt.Sprintf("%d holding(s) (%s)", activeCount, strings.Join(hParts, ", "))
 		report.CashPct = math.Max(0.0, 100.0-totalW)
 
 		var sParts []string
@@ -862,10 +923,20 @@ LIMIT 1;
 		}
 		if len(baseStrong) > 0 {
 			if report.TopCandidateRaw > 0 && baseStrong[0] == strings.TrimPrefix(topTicker, "NSE:") {
+				rawDisp, effDisp := report.TopCandidateRaw, report.TopCandidateEff
+				for _, item := range report.ActiveHoldingItems {
+					if !item.Overextended && strings.TrimPrefix(item.Ticker, "NSE:") == baseStrong[0] && item.RawScore > 0 {
+						rawDisp = item.RawScore
+						if item.Score > 0 {
+							effDisp = item.Score
+						}
+						break
+					}
+				}
 				if len(baseStrong[0]) > 6 {
-					report.LaunchpadStrong = fmt.Sprintf("1 BASE-STR: %s (Raw %.1f/Eff %.1f)", baseStrong[0], report.TopCandidateRaw, report.TopCandidateEff)
+					report.LaunchpadStrong = fmt.Sprintf("1 BASE-STR: %s (Raw %.1f/Eff %.1f)", baseStrong[0], rawDisp, effDisp)
 				} else {
-					report.LaunchpadStrong = fmt.Sprintf("1 BASE-STRONG: %s (Raw %.1f/Eff %.1f)", baseStrong[0], report.TopCandidateRaw, report.TopCandidateEff)
+					report.LaunchpadStrong = fmt.Sprintf("1 BASE-STRONG: %s (Raw %.1f/Eff %.1f)", baseStrong[0], rawDisp, effDisp)
 				}
 			} else {
 				report.LaunchpadStrong = fmt.Sprintf("%d BASE-STRONG: %s", len(baseStrong), strings.Join(baseStrong, ", "))
@@ -1058,7 +1129,10 @@ func padVisibleANSI(s string, targetWidth int) string {
 
 // renderTelemetryBox constructs a box-drawing block with exact 119-character alignment.
 func renderTelemetryBox(title string, lines []string) string {
-	const totalWidth = 119
+	return renderTelemetryBoxWidth(title, lines, 119)
+}
+
+func renderTelemetryBoxWidth(title string, lines []string, totalWidth int) string {
 	var sb strings.Builder
 
 	// Top border: "  ┌─ TITLE ───...───┐\n"
@@ -1071,7 +1145,7 @@ func renderTelemetryBox(title string, lines []string) string {
 	sb.WriteString(strings.Repeat("─", rem))
 	sb.WriteString("┐\n")
 
-	// Body: "  │  " (5 display width) + line (padded to 113 display width) + "│\n" (1 char) = 119 display width
+	// Body: "  │  " (5 display width) + line (padded to totalWidth-6) + "│\n" (1 char)
 	innerWidth := totalWidth - 5 - 1
 	for _, line := range lines {
 		sb.WriteString("  │  ")
@@ -1225,6 +1299,36 @@ func formatCompactROCE(roceStr string) string {
 	return strings.Join(res, ", ")
 }
 
+func formatActiveAllocLine(report *ExecutiveSummaryReport, includeGateFallback bool) string {
+	if report.ActiveHoldingCount == 0 {
+		return fmt.Sprintf("Active Allocations : 0 holdings  |  Cash : %.1f%% [EOD]", report.CashPct)
+	}
+	cleanHoldings := report.ActiveHoldingsText
+	if strings.HasPrefix(cleanHoldings, "1 holding(s) (") && strings.HasSuffix(cleanHoldings, ")") {
+		cleanHoldings = "1 holding (" + cleanHoldings[len("1 holding(s) ("):]
+	}
+	if report.ActiveHoldingCount == 1 {
+		cleanH := strings.TrimSuffix(cleanHoldings, ")")
+		if len(report.ActiveHoldingItems) == 1 && (report.ActiveHoldingItems[0].RawScore > 0 || report.ActiveHoldingItems[0].Score > 0) {
+			h := report.ActiveHoldingItems[0]
+			cleanHoldings = fmt.Sprintf("%s, Raw: %.1f / Eff: %.1f, QUALIFIED)", cleanH, h.RawScore, h.Score)
+		} else if report.TopCandidateGap >= 0 {
+			// Only fall back to TopCandidate scores if TopCandidateText actually refers to this holding.
+			topTicker := strings.Fields(report.TopCandidateText)
+			if len(topTicker) > 0 && strings.Contains(cleanHoldings, topTicker[0]) {
+				if report.TopCandidateRaw > 0 {
+					cleanHoldings = fmt.Sprintf("%s, Raw: %.1f / Eff: %.1f, QUALIFIED)", cleanH, report.TopCandidateRaw, report.TopCandidateEff)
+				} else if includeGateFallback {
+					if idx := strings.Index(report.TopCandidateText, "("); idx != -1 {
+						cleanHoldings = fmt.Sprintf("%s, %s", cleanH, report.TopCandidateText[idx+1:])
+					}
+				}
+			}
+		}
+	}
+	return fmt.Sprintf("Active Allocations : %s  |  Cash : %.1f%% [EOD]", cleanHoldings, report.CashPct)
+}
+
 // RenderExecutiveSummaryReport renders the Section 0 Executive Summary to an io.Writer.
 func RenderExecutiveSummaryReport(w io.Writer, report *ExecutiveSummaryReport) {
 	if report == nil {
@@ -1236,30 +1340,7 @@ func RenderExecutiveSummaryReport(w io.Writer, report *ExecutiveSummaryReport) {
 	fmt.Fprintf(w, "=======================================================================================================================\n\n")
 
 	// Box 1: Macro Regime & Portfolio Posture
-	var activeAllocLine string
-	if report.ActiveHoldingCount == 0 {
-		activeAllocLine = fmt.Sprintf("Active Allocations : 0 holdings  |  Cash : %.1f%%", report.CashPct)
-	} else {
-		cleanHoldings := report.ActiveHoldingsText
-		if strings.HasPrefix(cleanHoldings, "1 holding(s) (") && strings.HasSuffix(cleanHoldings, ")") {
-			cleanHoldings = "1 holding (" + cleanHoldings[len("1 holding(s) ("):]
-		}
-		if report.TopCandidateGap >= 0 && report.ActiveHoldingCount == 1 {
-			cleanH := strings.TrimSuffix(cleanHoldings, ")")
-			raw := report.TopCandidateRaw
-			eff := report.TopCandidateEff
-			if raw > 0 {
-				cleanHoldings = fmt.Sprintf("%s, Raw: %.1f / Eff: %.1f, QUALIFIED)", cleanH, raw, eff)
-			} else {
-				idx := strings.Index(report.TopCandidateText, "(")
-				if idx != -1 {
-					gateInfo := report.TopCandidateText[idx+1:]
-					cleanHoldings = fmt.Sprintf("%s, %s", cleanH, gateInfo)
-				}
-			}
-		}
-		activeAllocLine = fmt.Sprintf("Active Allocations : %s  |  Cash : %.1f%%", cleanHoldings, report.CashPct)
-	}
+	activeAllocLine := formatActiveAllocLine(report, true)
 
 	secStr := report.SectorCapsText
 	if report.ActiveHoldingCount == 0 || strings.Contains(secStr, "No active sector exposure") {
@@ -1431,8 +1512,8 @@ func RenderExecutiveSummaryReport(w io.Writer, report *ExecutiveSummaryReport) {
 		qLine = "Quarantine Sentry: 0 candidates suppressed"
 	}
 
-	inflowsCell := formatFlowCell("Inflows : ", "Inflow: ", inflowsStr, 40)
-	outflowsCell := formatFlowCell("Outflows: ", "Outflow: ", outflowsStr, 40)
+	inflowsCell := formatFlowCell("Gainers  : ", "Gainer: ", inflowsStr, 40)
+	outflowsCell := formatFlowCell("Decliners: ", "Decliner: ", outflowsStr, 40)
 
 	divLine := strings.Repeat("─", 19) + "─┼─" + strings.Repeat("─", 40) + "─┼─" + strings.Repeat("─", 46)
 
@@ -1481,24 +1562,7 @@ func RenderSectionA1(w io.Writer, report *ExecutiveSummaryReport) {
 	if report == nil {
 		return
 	}
-	var activeAllocLine string
-	if report.ActiveHoldingCount == 0 {
-		activeAllocLine = fmt.Sprintf("Active Allocations : 0 holdings  |  Cash : %.1f%%", report.CashPct)
-	} else {
-		cleanHoldings := report.ActiveHoldingsText
-		if strings.HasPrefix(cleanHoldings, "1 holding(s) (") && strings.HasSuffix(cleanHoldings, ")") {
-			cleanHoldings = "1 holding (" + cleanHoldings[len("1 holding(s) ("):]
-		}
-		if report.TopCandidateGap >= 0 && report.ActiveHoldingCount == 1 {
-			cleanH := strings.TrimSuffix(cleanHoldings, ")")
-			raw := report.TopCandidateRaw
-			eff := report.TopCandidateEff
-			if raw > 0 {
-				cleanHoldings = fmt.Sprintf("%s, Raw: %.1f / Eff: %.1f, QUALIFIED)", cleanH, raw, eff)
-			}
-		}
-		activeAllocLine = fmt.Sprintf("Active Allocations : %s  |  Cash : %.1f%%", cleanHoldings, report.CashPct)
-	}
+	activeAllocLine := formatActiveAllocLine(report, false)
 
 	secStr := report.SectorCapsText
 	if report.ActiveHoldingCount == 0 || strings.Contains(secStr, "No active sector exposure") {
@@ -1525,9 +1589,20 @@ func RenderSectionA1(w io.Writer, report *ExecutiveSummaryReport) {
 		fmt.Sprintf("DATA HEALTH    : %s", report.Decision.DataWarningNotice),
 		divLine,
 		fmt.Sprintf("R_eff : %.4f  |  Regime : %s  |  Hurdle : %.2f pts  |  3D Velocity : %+.4f/session", report.REff, report.RegimeState, report.HurdlePts, report.RawVelocity),
-		fmt.Sprintf("%s  |  Position Guards : %s  |  Hysteresis : %s", activeAllocLine, secStr, hystStr),
-		shadowLine,
 	}
+	if report.PortfolioState != nil && report.PortfolioState.FromPaperLedger {
+		ps := report.PortfolioState
+		boxLines = append(boxLines,
+			fmt.Sprintf("Capital Posture    : Invested: %.1f%%  |  Pending T+1: %.1f%%  |  Free Cash: %.1f%%  |  Hysteresis: %s",
+				ps.InvestedPct, ps.PendingPct, ps.FreeCashPct, hystStr),
+			fmt.Sprintf("Active Allocations : %s", ps.FormatHoldingsSummary()),
+		)
+	} else {
+		boxLines = append(boxLines,
+			fmt.Sprintf("%s  |  Position Guards : %s  |  Hysteresis : %s", activeAllocLine, secStr, hystStr),
+		)
+	}
+	boxLines = append(boxLines, shadowLine)
 	for i, chk := range report.Decision.ManualCheckLines {
 		prefix := "               : "
 		if i == 0 {
@@ -1595,9 +1670,20 @@ func RenderSectionA2(w io.Writer, report *ExecutiveSummaryReport) {
 		)
 		fmt.Fprint(w, renderTelemetryBox("A2. RE-ENTRY HORIZON MONITOR (Macro Regime Gate Clearance Countdown)", boxLines))
 	} else if report.ActiveHoldingCount > 0 {
-		boxLines := []string{
-			fmt.Sprintf("Active Allocations : %s  |  Cash : %.1f%%  |  Hurdle : %.2f pts", report.ActiveHoldingsText, report.CashPct, report.HurdlePts),
-			"Buffer Headroom    : Capital deployed. Active holdings protected by regime and hysteresis buffers.",
+		var boxLines []string
+		if report.PortfolioState != nil && report.PortfolioState.FromPaperLedger {
+			ps := report.PortfolioState
+			boxLines = []string{
+				fmt.Sprintf("Capital Posture    : Invested: %.1f%%  |  Pending T+1: %.1f%%  |  Free Cash: %.1f%%  |  Hurdle: %.2f pts",
+					ps.InvestedPct, ps.PendingPct, ps.FreeCashPct, report.HurdlePts),
+				fmt.Sprintf("Active Allocations : %s", ps.FormatHoldingsSummary()),
+				"Buffer Headroom    : Capital deployed. Active holdings protected by regime and hysteresis buffers.",
+			}
+		} else {
+			boxLines = []string{
+				fmt.Sprintf("Cash : %.1f%%  |  Hurdle : %.2f pts  |  Active Allocations : %s", report.CashPct, report.HurdlePts, report.ActiveHoldingsText),
+				"Buffer Headroom    : Capital deployed. Active holdings protected by regime and hysteresis buffers.",
+			}
 		}
 		fmt.Fprint(w, renderTelemetryBox("A2. REGIME BUFFER MONITOR (Macro Regime Buffer & Degradation Guard)", boxLines))
 	}
@@ -1719,8 +1805,8 @@ func RenderSectionA3(w io.Writer, report *ExecutiveSummaryReport) {
 		qLine = "Quarantine Sentry: 0 candidates suppressed"
 	}
 
-	inflowsCell := formatFlowCell("Inflows : ", "Inflow: ", inflowsStr, 40)
-	outflowsCell := formatFlowCell("Outflows: ", "Outflow: ", outflowsStr, 40)
+	inflowsCell := formatFlowCell("Gainers  : ", "Gainer: ", inflowsStr, 40)
+	outflowsCell := formatFlowCell("Decliners: ", "Decliner: ", outflowsStr, 40)
 
 	divLine := strings.Repeat("─", 19) + "─┼─" + strings.Repeat("─", 40) + "─┼─" + strings.Repeat("─", 46)
 
@@ -1808,4 +1894,487 @@ func (p *DB) PrintExecutiveSummarySection(
 	}
 	RenderExecutiveSummaryReport(w, report)
 	return report, nil
+}
+
+// QualifiedAuditCandidate holds a hurdle-cleared (>= 30.0 eff) candidate with its DB rejection_reason and overextension status.
+type QualifiedAuditCandidate struct {
+	Ticker          string
+	Sector          string
+	RawScore        float64
+	EffectiveScore  float64
+	Selected        bool
+	Outcome         string
+	RejectionReason string
+	Overextended    bool
+	PivotZ          float64
+}
+
+// GetQualifiedAuditCandidates fetches all Stage-1 candidates with effective_score >= 30.0 for asOfDate
+// along with their persisted rejection_reason and live pivot overextension status.
+func (p *DB) GetQualifiedAuditCandidates(ctx context.Context, asOfDate, indexName, method string) ([]QualifiedAuditCandidate, error) {
+	indexName = NormalizeIndexName(indexName)
+	q := `
+SELECT
+    ticker,
+    COALESCE(NULLIF(sector, ''), 'Unknown') AS sector,
+    COALESCE(raw_score, 0.0),
+    COALESCE(effective_score, 0.0),
+    COALESCE(selected, false),
+    COALESCE(outcome, ''),
+    COALESCE(rejection_reason, '')
+FROM v_pit_candidate_scores
+WHERE as_of_date = ? AND index_name = ? AND method = ?
+  AND passed_stage1 = true AND raw_score >= 30.0 AND effective_score >= 30.0
+ORDER BY effective_score DESC, raw_score DESC, ticker ASC;
+`
+	rows, err := p.db.QueryContext(ctx, q, asOfDate, indexName, method)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []QualifiedAuditCandidate
+	var tickers []string
+	for rows.Next() {
+		var c QualifiedAuditCandidate
+		if err := rows.Scan(&c.Ticker, &c.Sector, &c.RawScore, &c.EffectiveScore, &c.Selected, &c.Outcome, &c.RejectionReason); err != nil {
+			continue
+		}
+		out = append(out, c)
+		tickers = append(tickers, c.Ticker)
+	}
+	if len(tickers) > 0 {
+		overextMap := p.EvaluateEntryOverextension(ctx, asOfDate, tickers)
+		for i := range out {
+			if st, ok := overextMap[out[i].Ticker]; ok && st.Overextended {
+				out[i].Overextended = true
+				out[i].PivotZ = st.PivotZ
+			}
+		}
+	}
+	return out, nil
+}
+
+// RenderCapitalDeploymentAudit renders the dynamic Capital Deployment & Risk Audit ledger table
+// (and Section B1.1 for qualified-but-not-picked candidates).
+func RenderCapitalDeploymentAudit(w io.Writer, execReport *ExecutiveSummaryReport, launchpadReport *LaunchpadRunwayReport, quarantinedMap map[string]string) {
+	RenderCapitalDeploymentAuditSynced(w, execReport, launchpadReport, quarantinedMap, nil, nil)
+}
+
+// RenderCapitalDeploymentAuditSynced renders the A6-synced Capital Deployment & Risk Audit table
+// (only allocated/held positions + cash reserve) followed by Section B1.1 for qualified-but-not-picked candidates.
+func RenderCapitalDeploymentAuditSynced(
+	w io.Writer,
+	execReport *ExecutiveSummaryReport,
+	launchpadReport *LaunchpadRunwayReport,
+	quarantinedMap map[string]string,
+	paperLedger *PaperLedgerSummary,
+	qualifiedCandidates []QualifiedAuditCandidate,
+) {
+	if execReport == nil {
+		return
+	}
+
+	universe := execReport.TotalConstituents
+	if universe <= 0 {
+		universe = 750
+	}
+
+	type auditRow struct {
+		ticker   string
+		sector   string
+		score    float64
+		dualGate string
+		verdict  string
+		allocWt  float64
+		decision string
+	}
+
+	lookupSector := func(ticker, fallback string) string {
+		if fallback != "" && fallback != "Unknown" {
+			return fallback
+		}
+		for _, c := range qualifiedCandidates {
+			if c.Ticker == ticker && c.Sector != "" {
+				return c.Sector
+			}
+		}
+		for _, h := range execReport.ActiveHoldingItems {
+			if h.Ticker == ticker && h.Sector != "" {
+				return h.Sector
+			}
+		}
+		if launchpadReport != nil {
+			for _, c := range launchpadReport.Candidates {
+				if c.Ticker == ticker && c.Sector != "" {
+					return c.Sector
+				}
+			}
+		}
+		return "Unknown"
+	}
+
+	lookupQuarantine := func(ticker string) (string, bool) {
+		if quarantinedMap == nil {
+			return "", false
+		}
+		cleanSym := strings.TrimPrefix(strings.TrimPrefix(ticker, "NSE:"), "BSE:")
+		if qR, ok := quarantinedMap[ticker]; ok {
+			return qR, true
+		}
+		if qR, ok := quarantinedMap[cleanSym]; ok {
+			return qR, true
+		}
+		if qR, ok := quarantinedMap["NSE:"+cleanSym]; ok {
+			return qR, true
+		}
+		return "", false
+	}
+
+	cleanQuarantineReason := func(qReason string) string {
+		qClean := strings.TrimPrefix(strings.TrimPrefix(qReason, "QUARANTINE ("), "Quarantined: ")
+		qClean = strings.TrimSuffix(qClean, ")")
+		if qClean == "" {
+			return "Momentum shock cooldown"
+		}
+		return qClean
+	}
+
+	var deployedRows []auditRow
+	var notPickedRows []auditRow
+	inBook := make(map[string]bool)
+	seenNotPicked := make(map[string]bool)
+
+	// Map TodayActions by ticker for A6 context (EffScore, CASH_SKIP, SECTOR_SPLIT, etc.)
+	actionByTicker := make(map[string]PaperActionItem)
+	if paperLedger != nil {
+		for _, a := range paperLedger.TodayActions {
+			actionByTicker[a.Ticker] = a
+		}
+	}
+
+	// 1. Top Box: Allocated / Held / Queued Book
+	if paperLedger != nil && paperLedger.TotalEquity > 0 {
+		for _, p := range paperLedger.OpenPositions {
+			inBook[p.Ticker] = true
+			sec := lookupSector(p.Ticker, p.Sector)
+			score := p.EntryRawScore
+			if act, ok := actionByTicker[p.Ticker]; ok && act.EffScore > 0 {
+				score = act.EffScore
+			} else {
+				for _, c := range qualifiedCandidates {
+					if c.Ticker == p.Ticker {
+						score = c.EffectiveScore
+						break
+					}
+				}
+			}
+
+			switch p.Status {
+			case PaperStatusOpenPending:
+				wt := (p.AllocatedCapital / paperLedger.TotalEquity) * 100.0
+				dec := fmt.Sprintf("⏳ QUEUED T+1 9:30-10:30 AM (%s)", FormatINR(p.AllocatedCapital, false))
+				if act, ok := actionByTicker[p.Ticker]; ok && strings.Contains(act.Reason, "SECTOR_SPLIT") {
+					dec = fmt.Sprintf("⏳ QUEUED T+1 9:30-10:30 AM (%s | Sector split)", FormatINR(p.AllocatedCapital, false))
+				}
+				deployedRows = append(deployedRows, auditRow{
+					ticker:   p.Ticker,
+					sector:   sec,
+					score:    score,
+					dualGate: "PASSED",
+					verdict:  "🟢 APPROVED (T+1 BUY)",
+					allocWt:  wt,
+					decision: dec,
+				})
+			case PaperStatusExitPending:
+				mktVal := p.AllocatedCapital + p.UnrealizedPnLINR
+				wt := math.Max(0.0, (mktVal/paperLedger.TotalEquity)*100.0)
+				deployedRows = append(deployedRows, auditRow{
+					ticker:   p.Ticker,
+					sector:   sec,
+					score:    score,
+					dualGate: "HELD",
+					verdict:  "🟠 EXIT PENDING",
+					allocWt:  wt,
+					decision: fmt.Sprintf("⏳ EXIT T+1 9:30-10:30 AM (%s)", p.ExitReason),
+				})
+			default: // PaperStatusOpen
+				mktVal := p.AllocatedCapital + p.UnrealizedPnLINR
+				wt := math.Max(0.0, (mktVal/paperLedger.TotalEquity)*100.0)
+				note := "T+1 HOLD"
+				if p.DilutePending {
+					note = "DILUTE 50% T+1"
+				} else if p.TrailArmed {
+					note = fmt.Sprintf("DISCRETIONARY_OVERRIDE Trail ₹%.2f", p.TrailStopPx)
+					if p.HeldDelivFlight {
+						note += " | HELD_DELIV_FLIGHT"
+					}
+				} else if p.HeldDelivFlight {
+					note = "HELD_DELIV_FLIGHT"
+				} else if _, isQ := lookupQuarantine(p.Ticker); isQ {
+					note = "New-entry quar veto"
+				} else if p.DaysHeld == 1 && strings.Contains(p.FillSource, "T1") {
+					note = "FILLED TODAY"
+				}
+				deployedRows = append(deployedRows, auditRow{
+					ticker:   p.Ticker,
+					sector:   sec,
+					score:    score,
+					dualGate: "HELD",
+					verdict:  "💼 HELD (PAPER)",
+					allocWt:  wt,
+					decision: fmt.Sprintf("✅ IN BOOK (Day %d | %+.2f%% | %s)", p.DaysHeld, p.UnrealizedRetPct, note),
+				})
+			}
+		}
+	} else {
+		// Fallback when paperLedger is nil (e.g. standalone unit tests)
+		for _, h := range execReport.ActiveHoldingItems {
+			score := h.Score
+			if score == 0 && launchpadReport != nil {
+				for _, c := range launchpadReport.Candidates {
+					if c.Ticker == h.Ticker {
+						score = c.EffectiveScore
+						break
+					}
+				}
+			}
+			sec := lookupSector(h.Ticker, h.Sector)
+			if h.Overextended {
+				seenNotPicked[h.Ticker] = true
+				notPickedRows = append(notPickedRows, auditRow{
+					ticker:   h.Ticker,
+					sector:   sec,
+					score:    score,
+					dualGate: "PASSED",
+					verdict:  "⏸ DEFERRED (OVEREXT)",
+					allocWt:  0.0,
+					decision: fmt.Sprintf("⏸ OVEREXT-DEFER (Z %+.2f > +%.1f)", h.PivotZ, MaxEntryPivotZ),
+				})
+				continue
+			}
+			if qReason, isQuar := lookupQuarantine(h.Ticker); isQuar {
+				seenNotPicked[h.Ticker] = true
+				notPickedRows = append(notPickedRows, auditRow{
+					ticker:   h.Ticker,
+					sector:   sec,
+					score:    score,
+					dualGate: "PASSED",
+					verdict:  "🔴 QUARANTINE VETO",
+					allocWt:  0.0,
+					decision: fmt.Sprintf("🛑 BLOCKED: %s", cleanQuarantineReason(qReason)),
+				})
+				continue
+			}
+			inBook[h.Ticker] = true
+			deployedRows = append(deployedRows, auditRow{
+				ticker:   h.Ticker,
+				sector:   sec,
+				score:    score,
+				dualGate: "PASSED",
+				verdict:  "🟢 APPROVED",
+				allocWt:  h.Weight * 100.0,
+				decision: fmt.Sprintf("✅ DEPLOYED (Capped at %.1f%% max limit)", h.Weight*100.0),
+			})
+		}
+	}
+
+	// 2. Section B1.1: Unified Qualified-But-Not-Picked Candidates (solves Loop 1 vs Loop 2)
+	addNotPickedFromCandidate := func(ticker, sector string, rawScore, effScore float64, overext bool, pivotZ float64, rejReason, lpState string) {
+		if inBook[ticker] || seenNotPicked[ticker] {
+			return
+		}
+		seenNotPicked[ticker] = true
+		sec := lookupSector(ticker, sector)
+
+		if act, ok := actionByTicker[ticker]; ok && act.Action == "CASH_SKIP" {
+			notPickedRows = append(notPickedRows, auditRow{
+				ticker:   ticker,
+				sector:   sec,
+				score:    effScore,
+				dualGate: "PASSED",
+				verdict:  "⏸ CASH-SKIP",
+				decision: act.Reason,
+			})
+			return
+		}
+		if overext {
+			notPickedRows = append(notPickedRows, auditRow{
+				ticker:   ticker,
+				sector:   sec,
+				score:    effScore,
+				dualGate: "PASSED",
+				verdict:  "⏸ DEFERRED (OVEREXT)",
+				decision: fmt.Sprintf("⏸ OVEREXT-DEFER (Z %+.2f > +%.1f)", pivotZ, MaxEntryPivotZ),
+			})
+			return
+		}
+		if strings.Contains(rejReason, "OVEREXT-DEFER") {
+			notPickedRows = append(notPickedRows, auditRow{
+				ticker:   ticker,
+				sector:   sec,
+				score:    effScore,
+				dualGate: "PASSED",
+				verdict:  "⏸ DEFERRED (OVEREXT)",
+				decision: "⏸ " + rejReason,
+			})
+			return
+		}
+		if qReason, isQuar := lookupQuarantine(ticker); isQuar || lpState == "QUARANTINE" || strings.Contains(rejReason, "Quarantined:") {
+			reasonTxt := cleanQuarantineReason(qReason)
+			if qReason == "" && strings.Contains(rejReason, "Quarantined:") {
+				reasonTxt = cleanQuarantineReason(rejReason)
+			}
+			notPickedRows = append(notPickedRows, auditRow{
+				ticker:   ticker,
+				sector:   sec,
+				score:    effScore,
+				dualGate: "PASSED",
+				verdict:  "🔴 QUARANTINE VETO",
+				decision: fmt.Sprintf("🛑 BLOCKED: %s", reasonTxt),
+			})
+			return
+		}
+		if strings.Contains(rejReason, "SPOT-DEFICIT") || strings.Contains(rejReason, "Dual Gate Deficit") || (rawScore > 0 && rawScore < 30.0) {
+			return
+		}
+		dec := "Deferred (Portfolio sizing / rank cutoff)"
+		if rejReason != "" {
+			dec = rejReason
+		}
+		notPickedRows = append(notPickedRows, auditRow{
+			ticker:   ticker,
+			sector:   sec,
+			score:    effScore,
+			dualGate: "PASSED",
+			verdict:  "⏳ ALLOC BUFFER",
+			decision: dec,
+		})
+	}
+
+	// Also surface ActiveHoldingItems that were deferred/quarantined when paperLedger != nil
+	if paperLedger != nil {
+		for _, h := range execReport.ActiveHoldingItems {
+			if inBook[h.Ticker] || seenNotPicked[h.Ticker] {
+				continue
+			}
+			if h.Overextended {
+				addNotPickedFromCandidate(h.Ticker, h.Sector, h.Score, h.Score, true, h.PivotZ, "", "")
+			} else if _, isQ := lookupQuarantine(h.Ticker); isQ {
+				addNotPickedFromCandidate(h.Ticker, h.Sector, h.Score, h.Score, false, 0, "", "")
+			}
+		}
+	}
+
+	lpStateByTicker := make(map[string]string)
+	if launchpadReport != nil {
+		for _, c := range launchpadReport.Candidates {
+			lpStateByTicker[c.Ticker] = c.State
+		}
+	}
+	for _, c := range qualifiedCandidates {
+		addNotPickedFromCandidate(c.Ticker, c.Sector, c.RawScore, c.EffectiveScore, c.Overextended, c.PivotZ, c.RejectionReason, lpStateByTicker[c.Ticker])
+	}
+	if launchpadReport != nil {
+		for _, c := range launchpadReport.Candidates {
+			if c.HurdleGap >= 0 && c.EffectiveScore >= 30.0 {
+				addNotPickedFromCandidate(c.Ticker, c.Sector, 0, c.EffectiveScore, false, 0, "", c.State)
+			}
+		}
+	}
+
+	hurdleClearedCount := len(notPickedRows)
+	for _, r := range deployedRows {
+		if r.dualGate == "PASSED" {
+			hurdleClearedCount++
+		}
+	}
+	if len(qualifiedCandidates) > hurdleClearedCount {
+		hurdleClearedCount = len(qualifiedCandidates)
+	}
+
+	// Sort notPickedRows: CASH-SKIP -> OVEREXT -> ALLOC BUFFER -> SPOT-DEFICIT -> QUARANTINE
+	notPickedRank := func(v string) int {
+		switch v {
+		case "⏸ CASH-SKIP":
+			return 0
+		case "⏸ DEFERRED (OVEREXT)":
+			return 1
+		case "⏳ ALLOC BUFFER":
+			return 2
+		case "⚠ SPOT-DEFICIT":
+			return 3
+		default:
+			return 4
+		}
+	}
+	sort.SliceStable(notPickedRows, func(i, j int) bool {
+		ri, rj := notPickedRank(notPickedRows[i].verdict), notPickedRank(notPickedRows[j].verdict)
+		if ri != rj {
+			return ri < rj
+		}
+		if notPickedRows[i].score != notPickedRows[j].score {
+			return notPickedRows[i].score > notPickedRows[j].score
+		}
+		return notPickedRows[i].ticker < notPickedRows[j].ticker
+	})
+
+	// Compute header metrics & cash reserve row
+	var title, cashReason string
+	var cashPct float64
+	if paperLedger != nil && paperLedger.TotalEquity > 0 {
+		investedPct := (paperLedger.InvestedMarketValue / paperLedger.TotalEquity) * 100.0
+		pendingCap := 0.0
+		for _, p := range paperLedger.OpenPositions {
+			if p.Status == PaperStatusOpenPending {
+				pendingCap += p.AllocatedCapital
+			}
+		}
+		pendingPct := (pendingCap / paperLedger.TotalEquity) * 100.0
+		freeCash := math.Max(0.0, paperLedger.CashBalance-pendingCap)
+		cashPct = (freeCash / paperLedger.TotalEquity) * 100.0
+		title = fmt.Sprintf("CAPITAL DEPLOYMENT & RISK AUDIT (Universe: %d | Hurdle Cleared: %d | Invested: %.1f%% | Pending T+1: %.1f%% | Free Cash: %.1f%%)",
+			universe, hurdleClearedCount, investedPct, pendingPct, cashPct)
+		cashReason = fmt.Sprintf("%s free after %s T+1 queue (%s cash)",
+			FormatINR(freeCash, false), FormatINR(pendingCap, false), FormatINR(paperLedger.CashBalance, false))
+	} else {
+		actualDeployed := 0.0
+		for _, r := range deployedRows {
+			actualDeployed += r.allocWt
+		}
+		cashPct = math.Max(0.0, 100.0-actualDeployed)
+		title = fmt.Sprintf("CAPITAL DEPLOYMENT & RISK AUDIT (Universe: %d | Hurdle Cleared: %d | Deployed: %.1f%% | Cash: %.1f%%)",
+			universe, hurdleClearedCount, actualDeployed, cashPct)
+		cashReason = "Preserved (Zero other qualified stocks)"
+		if hurdleClearedCount == 0 {
+			cashReason = "Preserved (Zero qualified Stage-1 pool)"
+		}
+	}
+
+	fmt.Fprintf(w, "--- B.0.0. %s ---\n", title)
+	fmt.Fprintf(w, "  %-15s | %-15s | %-8s | %-9s | %-22s | %-8s | %s\n",
+		"Ticker", "Sector", "Score", "Dual-Gate", "Risk Sentry Verdict", "Book Wt", "Execution Decision / Blocker")
+	fmt.Fprintln(w, "  "+strings.Repeat("-", 145))
+
+	for _, r := range deployedRows {
+		scoreStr := fmt.Sprintf("%.1f pt", r.score)
+		allocStr := fmt.Sprintf("%.1f%%", r.allocWt)
+		fmt.Fprintf(w, "  %-15s | %-15s | %-8s | %-9s | %-22s | %7s  | %s\n",
+			r.ticker, truncStr(r.sector, 15), scoreStr, r.dualGate, r.verdict, allocStr, r.decision)
+	}
+
+	fmt.Fprintf(w, "  %-15s | %-15s | %-8s | %-9s | %-22s | %7s  | %s\n",
+		"CASH RESERVE", "—", "—", "—", "🛡 CAPITAL PRESERVATION", fmt.Sprintf("%.1f%%", cashPct), cashReason)
+
+	if len(notPickedRows) > 0 {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, "--- B0.1. QUALIFIED BUT NOT PICKED (Hurdle >= 30pt | Risk Vetoes, Overextension & Buffer) ---")
+		fmt.Fprintf(w, "  %-15s | %-15s | %-8s | %-9s | %-22s | %s\n",
+			"Ticker", "Sector", "Score", "Dual-Gate", "Risk Sentry Verdict", "Execution Decision / Blocker")
+		fmt.Fprintln(w, "  "+strings.Repeat("-", 128))
+		for _, r := range notPickedRows {
+			fmt.Fprintf(w, "  %-15s | %-15s | %5.1f pt | %-9s | %-22s | %s\n",
+				r.ticker, truncStr(r.sector, 15), r.score, r.dualGate, r.verdict, r.decision)
+		}
+	}
 }

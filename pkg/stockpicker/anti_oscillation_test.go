@@ -145,6 +145,32 @@ func TestApplySectorCFORelief(t *testing.T) {
 	if reasonNonFin != "NOT-FINANCIAL" {
 		t.Errorf("expected NOT-FINANCIAL reason, got %s", reasonNonFin)
 	}
+
+	// 4. Asymmetric exit hysteresis: ROE=0.115 fails fresh entry (< 0.12) but stays IN for prior survivor (>= 0.11)
+	fBorderROE := fFin
+	fBorderROE.ROE = 0.115
+	passedFresh, _, reasonFresh := ApplySectorCFOReliefWithHysteresis(&fBorderROE, closes, opens, "NSE:TOPBANK", 0.65, asOf, false, 0)
+	if passedFresh || reasonFresh != "ROE-WEAK" {
+		t.Errorf("expected fresh ROE=0.115 to fail with ROE-WEAK, got passed=%v reason=%s", passedFresh, reasonFresh)
+	}
+	passedHyst, chHyst, _ := ApplySectorCFOReliefWithHysteresis(&fBorderROE, closes, opens, "NSE:TOPBANK", 0.65, asOf, true, 0)
+	if !passedHyst || chHyst != "sector_cfo_relief_live" {
+		t.Errorf("expected prior survivor ROE=0.115 to stay IN via hysteresis, got passed=%v ch=%s", passedHyst, chHyst)
+	}
+
+	// 5. Trading-session re-entry cooldown: 1 OUT session after IN -> 2 sessions remaining (blocks re-entry)
+	rem := FinancialServicesCooldownRemaining([]bool{true, false}, 3)
+	if rem != 2 {
+		t.Errorf("expected 2 cooldown sessions remaining, got %d", rem)
+	}
+	passedCD, chCD, reasonCD := ApplySectorCFOReliefWithHysteresis(&fFin, closes, opens, "NSE:SOUTHBANK", 0.65, asOf, false, rem)
+	if passedCD || chCD != "sector_cfo_relief_cooldown" || reasonCD != "FIN-COOLDOWN-2S" {
+		t.Errorf("expected FIN-COOLDOWN-2S block, got passed=%v ch=%s reason=%s", passedCD, chCD, reasonCD)
+	}
+	// After 3 OUT trading sessions, cooldown expires (0 remaining)
+	if rem0 := FinancialServicesCooldownRemaining([]bool{true, false, false, false}, 3); rem0 != 0 {
+		t.Errorf("expected 0 cooldown sessions remaining after 3 OUT sessions, got %d", rem0)
+	}
 }
 
 func TestApplySafetyFilters_PriorSurvivorHysteresis(t *testing.T) {

@@ -17,6 +17,10 @@ import (
 // that do not have standard corporate equity reporting, historical price bars, or delivery series on NSE.
 const StructuralREITExemptionsSQL = "'NSE:BAGMANE', 'NSE:BIRET', 'NSE:EMBASSY'"
 
+// DataHealthExemptionsSQL is the SQL IN-list of non-equity / synthetic tickers exempted from
+// OHLCV, delivery recency, and upstream data-drop alerts (REITs/InvITs + synthetic CASH_RESERVE).
+const DataHealthExemptionsSQL = StructuralREITExemptionsSQL + ", 'CASH_RESERVE'"
+
 // DataHealthReport contains quantitative audit metrics for data recency, entropy, and fundamental quality.
 type DataHealthReport struct {
 	AsOfDate                 string                     `json:"as_of_date"`
@@ -44,7 +48,38 @@ type DataHealthReport struct {
 	OpenManualChecks         []cache.ManualIntervention `json:"open_manual_checks,omitempty"`
 	PendingManualActions     []string                   `json:"pending_manual_actions,omitempty"`
 	HealthStatus             string                     `json:"health_status"`
+	ProvenanceMix            string                     `json:"provenance_mix,omitempty"`
+	DistinctConfigSHAs       int                        `json:"distinct_config_shas,omitempty"`
+	CleanLiveRuns            int                        `json:"clean_live_runs,omitempty"`
+	RegimeFreezeStatus       string                     `json:"regime_freeze_status,omitempty"`
 	CreatedAt                time.Time                  `json:"created_at"`
+}
+
+// EvaluateRegimeFreeze classifies consecutive-session R_eff behavior, exempting floor/cap saturation
+// and distinguishing slew-limit holds (when underlying components moved) from stale freezes (ENH-1.1).
+func EvaluateRegimeFreeze(latestRun, prevRun *RunSummaryRow) string {
+	if latestRun == nil || prevRun == nil {
+		return "🟢 ACTIVE (single session)"
+	}
+	delta := latestRun.REff - prevRun.REff
+	if delta > 1e-6 || delta < -1e-6 {
+		return fmt.Sprintf("🟢 ACTIVE (R_eff %+.4f: %.4f -> %.4f)", delta, prevRun.REff, latestRun.REff)
+	}
+	if latestRun.REff <= 0.2001 {
+		return fmt.Sprintf("🟢 SATURATED (0.20 floor, exempt from freeze check | R_eff=%.4f)", latestRun.REff)
+	}
+	if latestRun.REff >= 0.9999 {
+		return fmt.Sprintf("🟢 SATURATED (1.00 cap, exempt from freeze check | R_eff=%.4f)", latestRun.REff)
+	}
+	componentsMoved := (latestRun.RRaw != prevRun.RRaw) ||
+		(latestRun.Stage1Survivors != prevRun.Stage1Survivors) ||
+		(latestRun.BenchLastBar != "" && latestRun.BenchLastBar != prevRun.BenchLastBar) ||
+		(latestRun.BreadthLastBar != "" && latestRun.BreadthLastBar != prevRun.BreadthLastBar)
+	if componentsMoved {
+		return fmt.Sprintf("🟡 SLEW_HOLD (R_eff=%.4f held; components moved: R_raw %.4f->%.4f, S1 %d->%d)",
+			latestRun.REff, prevRun.RRaw, latestRun.RRaw, prevRun.Stage1Survivors, latestRun.Stage1Survivors)
+	}
+	return fmt.Sprintf("🔴 FROZEN_STALE (R_eff=%.4f & underlying components identical)", latestRun.REff)
 }
 
 // AuditDataHealth computes empirical freshness, metric variance, and data coverage metrics.
@@ -55,6 +90,11 @@ func (p *DB) AuditDataHealth(ctx context.Context, asOfDate, prevDate, indexName,
 		Method:       method,
 		HealthStatus: "OPTIMAL",
 		CreatedAt:    time.Now(),
+	}
+	if prov, err := p.GetProvenanceSummary(ctx, indexName, method); err == nil && prov != nil {
+		rep.ProvenanceMix = prov.MixLabel
+		rep.DistinctConfigSHAs = prov.DistinctConfigSHAs
+		rep.CleanLiveRuns = prov.CleanLiveCount
 	}
 
 	// 1. Price series recency & total candidates (exempting structural REITs/InvITs)
@@ -69,7 +109,7 @@ WITH t_prices AS (
 SELECT 
     COUNT(*),
     COALESCE(STRFTIME(MAX(max_d), '%Y-%m-%d'), '1970-01-01'),
-    COUNT(CASE WHEN (max_d IS NULL OR max_d < ?) AND ticker NOT IN (` + StructuralREITExemptionsSQL + `) THEN 1 END)
+    COUNT(CASE WHEN (max_d IS NULL OR max_d < ?) AND ticker NOT IN (` + DataHealthExemptionsSQL + `) THEN 1 END)
 FROM t_prices;
 `
 	err := p.db.QueryRowContext(ctx, priceQuery, asOfDate, asOfDate, indexName, method, asOfDate).Scan(
@@ -86,7 +126,7 @@ FROM t_prices;
 		FROM v_pit_candidate_scores
 		WHERE as_of_date = ? AND index_name = ? AND method = ? 
 		  AND (data_fetch_failed = true OR rejection_reason LIKE 'DATA_FETCH_FAILED%' OR rejection_reason LIKE '%Missing fundamental%')
-		  AND ticker NOT IN (`+StructuralREITExemptionsSQL+`);
+		  AND ticker NOT IN (`+DataHealthExemptionsSQL+`);
 	`, asOfDate, indexName, method).Scan(&rep.MissingDataCount)
 
 	// 2. Delivery series recency (from fundamentals table, exempting structural REITs/InvITs)
@@ -101,7 +141,7 @@ WITH t_deliv AS (
 )
 SELECT 
     COALESCE(MAX(d_date), '1970-01-01'),
-    COUNT(CASE WHEN (d_date IS NULL OR d_date < ?) AND ticker NOT IN (` + StructuralREITExemptionsSQL + `) THEN 1 END)
+    COUNT(CASE WHEN (d_date IS NULL OR d_date < ?) AND ticker NOT IN (` + DataHealthExemptionsSQL + `) THEN 1 END)
 FROM t_deliv;
 `
 	err = p.db.QueryRowContext(ctx, delivQuery, asOfDate, indexName, method, asOfDate).Scan(
@@ -375,7 +415,17 @@ func RenderDataHealthSectionD1(w io.Writer, healthRep *DataHealthReport, latestR
 		return
 	}
 
-	// 1. Silent Drop Alerts
+	// 1. Silent Drop Alerts & Provenance Mix (ENH-1.1)
+	if healthRep.ProvenanceMix != "" {
+		fmt.Fprintf(w, "  • Run Provenance & Mix  : %s\n", healthRep.ProvenanceMix)
+	}
+	if latestRun != nil && prevRun != nil {
+		regimeStatus := healthRep.RegimeFreezeStatus
+		if regimeStatus == "" {
+			regimeStatus = EvaluateRegimeFreeze(latestRun, prevRun)
+		}
+		fmt.Fprintf(w, "  • Regime Input Sentry   : %s\n", regimeStatus)
+	}
 	if len(healthRep.DroppedHoldingTickers) > 0 {
 		for _, ticker := range healthRep.DroppedHoldingTickers {
 			fmt.Fprintf(w, "  [CRITICAL ALERT] %s was previously selected, but was silently dropped on %s\n", ticker, latestRun.AsOfDate)
@@ -399,8 +449,20 @@ func RenderDataHealthSectionD1(w io.Writer, healthRep *DataHealthReport, latestR
 		dropNotice = fmt.Sprintf(" | %d drop", healthRep.MissingDataCount)
 	}
 	activeCount := healthRep.TotalCandidates - healthRep.MissingDataCount
-	fmt.Fprintf(w, "  • Temporal Recency Check: Benchmark (%s) 🟢 | Breadth (%s) 🟢 | OHLCV & Deliv (%d/%d aligned%s | %d stale) 🟢\n",
-		benchBar, breadthBar, activeCount-healthRep.PricesStaleCount, healthRep.TotalCandidates, dropNotice, healthRep.PricesStaleCount)
+	totalStale := healthRep.PricesStaleCount + healthRep.DeliveryStaleCount
+	temporalIcon := "🟢"
+	if totalStale > 0 {
+		temporalIcon = "⚠️"
+	}
+	if healthRep.PricesStaleCount > 10 || healthRep.DeliveryStaleCount > 50 {
+		temporalIcon = "🔴"
+	}
+	staleText := fmt.Sprintf("%d stale", healthRep.PricesStaleCount)
+	if healthRep.DeliveryStaleCount > 0 {
+		staleText = fmt.Sprintf("%d OHLCV, %d Deliv stale", healthRep.PricesStaleCount, healthRep.DeliveryStaleCount)
+	}
+	fmt.Fprintf(w, "  • Temporal Recency Check: Benchmark (%s) 🟢 | Breadth (%s) 🟢 | OHLCV & Deliv (%d/%d aligned%s | %s) %s\n",
+		benchBar, breadthBar, activeCount-healthRep.PricesStaleCount, healthRep.TotalCandidates, dropNotice, staleText, temporalIcon)
 
 	// 3. Cross-Run Entropy (Freeze Sentry)
 	if healthRep.PairedCandidatesCount > 0 && prevRun != nil {
@@ -409,11 +471,19 @@ func RenderDataHealthSectionD1(w io.Writer, healthRep *DataHealthReport, latestR
 		p2Pct := float64(healthRep.FrozenVCPCount) / float64(healthRep.PairedCandidatesCount) * 100.0
 		p3Pct := float64(healthRep.FrozenRVOLCount) / float64(healthRep.PairedCandidatesCount) * 100.0
 		p4Pct := float64(healthRep.FrozenDelivCount) / float64(healthRep.PairedCandidatesCount) * 100.0
-		fmt.Fprintf(w, "    - Pillar 1 (Comp RS): %d/%d (%.1f%%) 🟢 | Pillar 2 (VCP ATR): %d/%d (%.1f%%) 🟢 | Pillar 3 (RVOL Z): %d/%d (%.1f%%) 🟢 | Pillar 4 (Deliv Δ): %d/%d (%.1f%%) 🟢\n",
-			healthRep.FrozenRSCount, healthRep.PairedCandidatesCount, p1Pct,
-			healthRep.FrozenVCPCount, healthRep.PairedCandidatesCount, p2Pct,
-			healthRep.FrozenRVOLCount, healthRep.PairedCandidatesCount, p3Pct,
-			healthRep.FrozenDelivCount, healthRep.PairedCandidatesCount, p4Pct)
+		pIcon := func(pct float64) string {
+			if pct >= 50.0 {
+				return "🔴"
+			} else if pct > 20.0 {
+				return "⚠️"
+			}
+			return "🟢"
+		}
+		fmt.Fprintf(w, "    - Pillar 1 (Comp RS): %d/%d (%.1f%%) %s | Pillar 2 (VCP ATR): %d/%d (%.1f%%) %s | Pillar 3 (RVOL Z): %d/%d (%.1f%%) %s | Pillar 4 (Deliv Δ): %d/%d (%.1f%%) %s\n",
+			healthRep.FrozenRSCount, healthRep.PairedCandidatesCount, p1Pct, pIcon(p1Pct),
+			healthRep.FrozenVCPCount, healthRep.PairedCandidatesCount, p2Pct, pIcon(p2Pct),
+			healthRep.FrozenRVOLCount, healthRep.PairedCandidatesCount, p3Pct, pIcon(p3Pct),
+			healthRep.FrozenDelivCount, healthRep.PairedCandidatesCount, p4Pct, pIcon(p4Pct))
 	}
 
 	// 4. Fundamental Coverage
@@ -435,7 +505,13 @@ func RenderDataHealthSectionD1(w io.Writer, healthRep *DataHealthReport, latestR
 
 	// 5. Price Spike & Manual Check
 	spikeStr := "[OK] 0 bars with |1D return| > 40% in trailing 1Y 🟢"
-	if healthRep.PriceSpikeExceptionCount > 0 {
+	if healthRep.PriceSpikeCount > 0 {
+		if healthRep.PriceSpikeExceptionCount > 0 {
+			spikeStr = fmt.Sprintf("⚠️ %d unverified bar(s) |1D ret| > 40%% (%d verified exceptions)", healthRep.PriceSpikeCount, healthRep.PriceSpikeExceptionCount)
+		} else {
+			spikeStr = fmt.Sprintf("⚠️ %d unverified bar(s) |1D ret| > 40%%", healthRep.PriceSpikeCount)
+		}
+	} else if healthRep.PriceSpikeExceptionCount > 0 {
 		spikeStr = fmt.Sprintf("[OK] 0 unverified bars |1D ret| > 40%% (%d verified exceptions) 🟢", healthRep.PriceSpikeExceptionCount)
 	}
 	pendingActions := healthRep.PendingManualActions
@@ -457,7 +533,17 @@ func RenderDataHealthReport(w io.Writer, healthRep *DataHealthReport, latestRun,
 		return
 	}
 
-	// 1. Silent Drop Alerts
+	// 1. Silent Drop Alerts & Provenance Mix (ENH-1.1)
+	if healthRep.ProvenanceMix != "" {
+		fmt.Fprintf(w, "  • Run Provenance & Mix  : %s\n", healthRep.ProvenanceMix)
+	}
+	if latestRun != nil && prevRun != nil {
+		regimeStatus := healthRep.RegimeFreezeStatus
+		if regimeStatus == "" {
+			regimeStatus = EvaluateRegimeFreeze(latestRun, prevRun)
+		}
+		fmt.Fprintf(w, "  • Regime Input Sentry   : %s\n", regimeStatus)
+	}
 	if len(healthRep.DroppedHoldingTickers) > 0 {
 		for _, ticker := range healthRep.DroppedHoldingTickers {
 			fmt.Fprintf(w, "  [CRITICAL ALERT] %s was previously selected, but was silently dropped on %s\n", ticker, latestRun.AsOfDate)

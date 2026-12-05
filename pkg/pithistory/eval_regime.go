@@ -201,6 +201,36 @@ LIMIT 1;
 		}
 	}
 
+	// Compute ENH-1.2 Policy-Split Expansion Readiness & Floor Artifact Audit
+	maturedDates := make(map[string]bool)
+	matRows, matErr := p.db.QueryContext(ctx, `
+		SELECT DISTINCT strftime(as_of_date, '%Y-%m-%d')
+		FROM pit_candidate_scores
+		WHERE index_name = ? AND method = ? AND forward_return_21d IS NOT NULL;
+	`, indexName, method)
+	if matErr == nil && matRows != nil {
+		for matRows.Next() {
+			var d string
+			if err := matRows.Scan(&d); err == nil && d != "" {
+				maturedDates[d] = true
+			}
+		}
+		matRows.Close()
+	}
+	policyInputs := make([]PolicyRunInput, 0, len(report.Runs))
+	for _, rr := range report.Runs {
+		pol := "BINARY_POLICY"
+		if rr.Policy == "L" {
+			pol = "LEGACY_LADDER"
+		}
+		policyInputs = append(policyInputs, PolicyRunInput{
+			AsOfDate:        rr.AsOfDate,
+			SelectionPolicy: pol,
+			REff:            rr.REff,
+		})
+	}
+	report.LegacyReadiness, report.BinaryReadiness = ComputePolicyReadiness(policyInputs, maturedDates)
+
 	return report, nil
 }
 
@@ -253,7 +283,7 @@ func RenderRegimeSectionC5(w io.Writer, report *RegimeSentryReport, fullHistory 
 		fmt.Fprintln(w, "\n--- C5. CONTINUOUS MARKET REGIME SENTRY (Baseline Anchors + Rolling 15-Session Window) ---")
 	}
 	fmt.Fprintf(w, "%-10s | %-3s | %-6s | %-6s | %-7s | %-7s | %-9s | %-11s | %-9s | %-8s | %-9s | %-5s | %-6s | %s\n",
-		"As-Of", "Pol", "R raw", "R eff", "Hurdle", "Stage-1", "Hrdl Pass", "Alloc Drops", "Hyst Kept", "Selected", "Below-Bar", "Eq Wt", "Cash", "Data")
+		"As-Of", "Pol", "R raw", "R eff", "Hurdle", "Stage-1", "Spot Pass", "Alloc Drops", "Hyst Kept", "Selected", "Below-Bar", "Eq Wt", "Cash", "Data")
 	fmt.Fprintln(w, "-----------------------------------------------------------------------------------------------------------------------------------------------")
 
 	if fullHistory || len(report.Runs) <= 17 {
@@ -280,6 +310,21 @@ func RenderRegimeSectionC5(w io.Writer, report *RegimeSentryReport, fullHistory 
 	}
 
 	fmt.Fprintf(w, "Reconciliation Audit: Verified %d Binary Policy runs | Reconciled %d Legacy Ladder runs.\n", report.BinaryRuns, report.LadderRuns)
+
+	// ENH-1.2: Policy-Split Expansion Readiness (R_eff >= 0.50) & Contraction Floor Artifact Audit
+	leg := report.LegacyReadiness
+	bin := report.BinaryReadiness
+	fmt.Fprintln(w, "  Policy-Split Expansion Readiness (R_eff >= 0.50):")
+	fmt.Fprintf(w, "    • LEGACY_LADDER : %d runs | Matured T+21: %d (%d in R>=0.50) | Contraction (R<0.30): %d\n",
+		leg.TotalRuns, leg.MaturedT21Dates, leg.ExpansionMaturedT21Dates, leg.ContractionDates)
+	fmt.Fprintf(w, "    • BINARY_POLICY : %d runs | Matured T+21: %d (%d in R>=0.50) | Fully-Matured 21d Exp Blocks: %d (need >=8) | regime_policy_supported: %v\n",
+		bin.TotalRuns, bin.MaturedT21Dates, bin.ExpansionMaturedT21Dates, bin.FullyMaturedExpBlocks, bin.RegimePolicySupported)
+	if bin.SessionsSinceCross050 > 0 {
+		fmt.Fprintf(w, "    • Post-0.50 Cross : %d consecutive Expansion session(s) | Post-crossing R_eff drawdown: %.4f\n",
+			bin.SessionsSinceCross050, bin.MaxDrawdownSince050)
+	}
+	fmt.Fprintf(w, "    • Floor Artifact  : Contraction (R<0.30) = %d Legacy + %d Binary (%d/%d Binary @ 0.20 floor; raw 0.00-0.15 floored to 0.20).\n",
+		leg.ContractionDates, bin.ContractionDates, bin.ContractionAtFloor, bin.ContractionDates)
 }
 
 // PrintRegimeSection executes AnalyzeRegimeSentry and renders to w.
@@ -289,5 +334,35 @@ func (p *DB) PrintRegimeSection(ctx context.Context, indexName, method string, r
 		return nil, err
 	}
 	RenderRegimeSentryReport(w, report, latestRun)
+	// Compute ENH-1.2 Policy-Split Expansion Readiness & Floor Artifact Audit
+	maturedDates := make(map[string]bool)
+	matRows, matErr := p.db.QueryContext(ctx, `
+		SELECT DISTINCT strftime(as_of_date, '%Y-%m-%d')
+		FROM pit_candidate_scores
+		WHERE index_name = ? AND method = ? AND forward_return_21d IS NOT NULL;
+	`, indexName, method)
+	if matErr == nil && matRows != nil {
+		for matRows.Next() {
+			var d string
+			if err := matRows.Scan(&d); err == nil && d != "" {
+				maturedDates[d] = true
+			}
+		}
+		matRows.Close()
+	}
+	policyInputs := make([]PolicyRunInput, 0, len(report.Runs))
+	for _, rr := range report.Runs {
+		pol := "BINARY_POLICY"
+		if rr.Policy == "L" {
+			pol = "LEGACY_LADDER"
+		}
+		policyInputs = append(policyInputs, PolicyRunInput{
+			AsOfDate:        rr.AsOfDate,
+			SelectionPolicy: pol,
+			REff:            rr.REff,
+		})
+	}
+	report.LegacyReadiness, report.BinaryReadiness = ComputePolicyReadiness(policyInputs, maturedDates)
+
 	return report, nil
 }

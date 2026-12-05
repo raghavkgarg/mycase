@@ -79,6 +79,7 @@ func TestClassifyROCE(t *testing.T) {
 		val  float64
 		code string
 	}{
+		{14.8, "ROCE-PASS"},
 		{10.6, "ROCE-BORDER"},
 		{8.4, "ROCE-WEAK"},
 		{2.3, "ROCE-POOR"},
@@ -131,6 +132,49 @@ func TestClassifyBottleneckGate_Dispatcher(t *testing.T) {
 	b52W := ClassifyBottleneckGate("Far from 52-Week High (84.7% of 52W high < 85.0% floor)", "Basic Materials", 0, 0, 0, "")
 	if b52W.Code != "52W-NEAR" {
 		t.Errorf("expected 52W-NEAR, got %s", b52W.Code)
+	}
+
+	// 5. Financial Sector CFO Relief Failure Diagnostics
+	// Case A: Weak ROE (e.g. PIRAMALFIN, POONAWALLA, BANDHANBNK)
+	bReliefROE := ClassifyBottleneckGate(
+		"Cash Flow Quality check failed (Operating/Free Cash Flow <= 0, or CFO/PAT ratio low)",
+		"Financial Services",
+		1898.8e7, -16741.4e7, -16741.4e7,
+		`{"ROE": 0.0651}`,
+		0.87, 0.101, 0.043,
+	)
+	if bReliefROE.Code != "CF-SECTOR" {
+		t.Errorf("expected CF-SECTOR, got %s", bReliefROE.Code)
+	}
+	if !strings.Contains(bReliefROE.Detail, "Relief fail: ROE 6.5% < 12.0%") {
+		t.Errorf("expected ROE failure in detail, got %s", bReliefROE.Detail)
+	}
+	if bReliefROE.Proximity != "5.5pt ROE" {
+		t.Errorf("expected 5.5pt ROE proximity, got %s", bReliefROE.Proximity)
+	}
+
+	// Case B: Loose VCP (e.g. AXISBANK)
+	bReliefVCP := ClassifyBottleneckGate(
+		"Cash Flow Quality check failed (Operating/Free Cash Flow <= 0, or CFO/PAT ratio low)",
+		"Financial Services",
+		29950.3e7, -211117.6e7, -211117.6e7,
+		`{"ROE": 0.1389}`,
+		1.33, 0.071, 0.111,
+	)
+	if !strings.Contains(bReliefVCP.Detail, "Relief fail: VCP 1.33 > 1.25") {
+		t.Errorf("expected VCP failure in detail, got %s", bReliefVCP.Detail)
+	}
+
+	// Case C: Negative Delivery (e.g. UNIONBANK)
+	bReliefDeliv := ClassifyBottleneckGate(
+		"Cash Flow Quality check failed (Operating/Free Cash Flow <= 0, or CFO/PAT ratio low)",
+		"Financial Services",
+		21998.8e7, -168411.0e7, -168411.0e7,
+		`{"ROE": 0.1629}`,
+		1.23, -0.053, 0.179,
+	)
+	if !strings.Contains(bReliefDeliv.Detail, "Relief fail: Deliv -5.3% < 0%") {
+		t.Errorf("expected Deliv failure in detail, got %s", bReliefDeliv.Detail)
 	}
 }
 

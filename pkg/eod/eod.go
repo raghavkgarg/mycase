@@ -223,6 +223,11 @@ func runScreening(ctx context.Context, cfg Config, targetDateStr string, res *Re
 				} else if synced > 0 {
 					slog.InfoContext(ctx, "eod.delivery_synced", "count", synced, "as_of", targetDateStr, "index", cfg.IndexName)
 				}
+				if healed, healErr := pitDB.HealStalePricesFromDelivery(ctx, targetDateStr, cfg.IndexName); healErr != nil {
+					slog.WarnContext(ctx, "eod.price_heal_warning", "err", healErr)
+				} else if healed > 0 {
+					slog.InfoContext(ctx, "eod.prices_healed", "count", healed, "as_of", targetDateStr, "index", cfg.IndexName)
+				}
 			}
 			return nil
 		}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sort"
 	"strings"
 )
 
@@ -219,6 +220,12 @@ ORDER BY
 LIMIT 20;
 `, SQLTrajectoryDatesCTE(), SQLPreIgnitionVolDryUpCTE(), SQLLaunchpadClassificationCaseFull("delta_1d", "delta_3d", "vcp_ratio", "delivery_delta", "composite_rs", "score_cv", "s_t0", "s_t1", "s_t2", "sector", "vol_ratio_t1"))
 
+	// 3. Quarantined tickers from prior-session momentum shocks or heavy distribution
+	quarantinedMap, _ := p.GetQuarantinedTickers(ctx, indexName, method, latestRun.AsOfDate)
+	if quarantinedMap == nil {
+		quarantinedMap = make(map[string]string)
+	}
+
 	lRows, err := p.db.QueryContext(ctx, launchpadQuery,
 		indexName, method, latestRun.AsOfDate, // date_ranks
 		indexName, method, // score_stats
@@ -248,7 +255,17 @@ LIMIT 20;
 			}
 			velPattern := ClassifyVelocityPattern(sT0, sT1, sT2, delta1DPtr, delta3DPtr, vcpRatio, isSec5Decliner, delivDelta)
 
-			if isSec5Decliner || velPattern == "FADE-SHARP" || launchpadState == "QUARANTINE" {
+			cleanSym := strings.TrimPrefix(ticker, "NSE:")
+			cleanSym = strings.TrimPrefix(cleanSym, "BSE:")
+			qReason, isQuar := quarantinedMap[ticker]
+			if !isQuar {
+				qReason, isQuar = quarantinedMap[cleanSym]
+			}
+			if !isQuar {
+				qReason, isQuar = quarantinedMap["NSE:"+cleanSym]
+			}
+
+			if isSec5Decliner || velPattern == "FADE-SHARP" || launchpadState == "QUARANTINE" || isQuar {
 				launchpadState = "QUARANTINE"
 			}
 
@@ -256,6 +273,11 @@ LIMIT 20;
 			pillarTag := ClassifyLoadBearingPillar(vcpRatio, delivDelta, compRS, rvolZ)
 
 			diagnostic := FormatDiagnosticFootprint(launchpadState, velPattern, vcpRatio, delivDelta, compRS, scoreCV, isSec5Decliner, delta1DPtr, delta3DPtr, volRatioT1Ptr)
+			if isQuar {
+				qClean := strings.TrimPrefix(qReason, "QUARANTINE (")
+				qClean = strings.TrimSuffix(qClean, ")")
+				diagnostic = fmt.Sprintf("Cooldown %s", qClean)
+			}
 
 			verdictStr := ""
 			if verdictPtr != nil {
@@ -391,7 +413,7 @@ WHERE %s;
 				}
 
 				// Annotate in candidate pool if present
-				annotation := fmt.Sprintf("↑PEAD(%s,%+.1f%%)", entryShort, gapPct)
+				annotation := fmt.Sprintf("↑PEAD-CAUT(%s,%+.1f%%)", entryShort, gapPct)
 				for i := range report.Candidates {
 					if report.Candidates[i].Ticker == ticker {
 						if report.Candidates[i].DiagnosticFootprint != "" {
@@ -548,7 +570,6 @@ ORDER BY
 	if err != nil {
 		return nil, fmt.Errorf("querying launchpad alpha audit: %w", err)
 	}
-	defer rows.Close()
 
 	report := &LaunchpadAlphaAuditReport{}
 	for rows.Next() {
@@ -563,6 +584,153 @@ ORDER BY
 			r.MedMFE10D = mfe10Ptr
 			r.MedMAE10D = mae10Ptr
 			report.Rows = append(report.Rows, r)
+		}
+	}
+	rows.Close()
+
+	if prov, err := p.GetProvenanceSummary(ctx, indexName, method); err == nil && prov != nil {
+		report.ProvenanceMix = prov.MixLabel
+	}
+
+	// ENH-1.3: Enrich each tier with n_eff (distinct ticker + 21d block episodes), 21D win-rate,
+	// 21D MAE stability, LIQUIDCASE-relative 21D return, two-way clustered 95% CI, and BH FDR q.
+	lcReturns := LookupLiquidCaseHorizonReturns(ctx, p.db, 21)
+	epQuery := fmt.Sprintf(`
+WITH ranked_runs AS (
+    SELECT DISTINCT as_of_date
+    FROM pit_candidate_scores
+    WHERE index_name = ? AND method = ?
+    ORDER BY as_of_date
+),
+run_lags AS (
+    SELECT as_of_date,
+           LAG(as_of_date, 1) OVER (ORDER BY as_of_date) AS d_t1,
+           LAG(as_of_date, 2) OVER (ORDER BY as_of_date) AS d_t2,
+           LAG(as_of_date, 3) OVER (ORDER BY as_of_date) AS d_t3
+    FROM ranked_runs
+),
+%s,
+classified_history AS (
+    SELECT 
+        s0.as_of_date,
+        s0.ticker,
+        CASE 
+            WHEN (((s0.raw_score - s1.raw_score <= -4.0 AND NOT (s0.vcp_ratio <= 0.75 AND s0.delivery_delta > 0 AND s0.raw_score - s1.raw_score > -10.0))
+                  OR (s0.raw_score - s3.raw_score <= -8.0 AND NOT (s0.raw_score - s1.raw_score >= 3.0 AND s0.vcp_ratio <= 0.75 AND s0.delivery_delta > 0)))
+                  OR s0.delivery_delta <= -0.08)
+                THEN 'QUARANTINE'
+            WHEN %s THEN 
+                CASE WHEN r0.regime_multiplier >= 0.50 THEN 'ARMED-ACTIVE' ELSE 'ARMED-GUARDED' END
+            WHEN s0.vcp_ratio <= 0.45 AND (ABS(s0.raw_score - s1.raw_score) <= 2.5 OR s1.raw_score IS NULL) THEN 'COIL-COMPRESS'
+            WHEN s0.delivery_delta >= 0.08 AND s0.vcp_ratio <= 0.85 THEN 'STEALTH'
+            WHEN s0.composite_rs >= 0.30 AND s0.vcp_ratio <= 0.85 THEN 'BASE-STRONG'
+            WHEN s0.composite_rs >= 0.30 AND s0.vcp_ratio > 0.85 THEN 'MOM-LOOSE'
+            WHEN s1.passed_stage1 AND s0.raw_score - s1.raw_score >= 4.0 THEN 'VELOCITY-POP'
+            WHEN s0.vcp_ratio <= 0.85 THEN 'BASE-ACCUM'
+            ELSE 'UNFORMED'
+        END AS tier
+    FROM pit_candidate_scores s0
+    JOIN run_lags rl ON s0.as_of_date = rl.as_of_date
+    JOIN pit_runs r0 ON s0.as_of_date = r0.as_of_date AND s0.index_name = r0.index_name AND s0.method = r0.method
+    LEFT JOIN pre_ignition_vol piv ON s0.ticker = piv.ticker AND s0.as_of_date = piv.as_of_date
+    LEFT JOIN pit_candidate_scores s1 ON s0.ticker = s1.ticker AND s1.as_of_date = rl.d_t1 AND s1.index_name = s0.index_name AND s1.method = s0.method
+    LEFT JOIN pit_candidate_scores s2 ON s0.ticker = s2.ticker AND s2.as_of_date = rl.d_t2 AND s2.index_name = s0.index_name AND s2.method = s0.method
+    LEFT JOIN pit_candidate_scores s3 ON s0.ticker = s3.ticker AND s3.as_of_date = rl.d_t3 AND s3.index_name = s0.index_name AND s3.method = s0.method
+    WHERE s0.index_name = ? AND s0.method = ? AND s0.passed_stage1 = true AND NOT COALESCE(s0.data_fetch_failed, false)
+)
+SELECT 
+    c.tier,
+    strftime(c.as_of_date, '%%Y-%%m-%%d'),
+    c.ticker,
+    td.seq,
+    MAX(CASE WHEN td2.seq = td.seq + 21 THEN (p2.close - p0.close) / p0.close * 100.0 END) AS ret_21d,
+    LEAST(0.0, MIN(CASE WHEN td2.seq BETWEEN td.seq + 1 AND td.seq + 21 THEN (p2.close - p0.close) / p0.close * 100.0 END)) AS mae_21d
+FROM classified_history c
+JOIN trading_days td ON c.as_of_date = td.d
+JOIN prices p0 ON c.ticker = p0.ticker AND c.as_of_date = p0.date AND p0.close > 0
+LEFT JOIN trading_days td2 ON td2.seq BETWEEN td.seq + 1 AND td.seq + 21
+LEFT JOIN prices p2 ON c.ticker = p2.ticker AND td2.d = p2.date AND p2.close > 0
+GROUP BY c.tier, c.as_of_date, c.ticker, td.seq, p0.close;
+`, SQLPreIgnitionVolDryUpCTE(), armedPred)
+
+	if epRows, err := p.db.QueryContext(ctx, epQuery, indexName, method, indexName, method); err == nil && epRows != nil {
+		type epKey struct {
+			ticker string
+			block  int
+		}
+		epSets := make(map[string]map[epKey]bool)
+		clustByTier := make(map[string][]ClusterObs)
+		wins21 := make(map[string]int)
+		n21 := make(map[string]int)
+		mae21s := make(map[string][]float64)
+		liqRels := make(map[string][]float64)
+		for epRows.Next() {
+			var tier, asOf, ticker string
+			var seq int
+			var ret21, mae21 sql.NullFloat64
+			if err := epRows.Scan(&tier, &asOf, &ticker, &seq, &ret21, &mae21); err == nil {
+				if epSets[tier] == nil {
+					epSets[tier] = make(map[epKey]bool)
+				}
+				epSets[tier][epKey{ticker: ticker, block: seq / 21}] = true
+				if ret21.Valid {
+					n21[tier]++
+					if ret21.Float64 > 0 {
+						wins21[tier]++
+					}
+					clustByTier[tier] = append(clustByTier[tier], ClusterObs{Date: asOf, Ticker: ticker, Val: ret21.Float64})
+					if lc, ok := lcReturns[asOf]; ok {
+						liqRels[tier] = append(liqRels[tier], ret21.Float64-lc*100.0)
+					}
+				}
+				if mae21.Valid {
+					mae21s[tier] = append(mae21s[tier], mae21.Float64)
+				}
+			}
+		}
+		epRows.Close()
+
+		var pVals []float64
+		var pIdx []int
+		for i := range report.Rows {
+			t := report.Rows[i].Tier
+			report.Rows[i].NEff = len(epSets[t])
+			if n21[t] > 0 {
+				wr := float64(wins21[t]) * 100.0 / float64(n21[t])
+				report.Rows[i].WinRate21D = &wr
+			}
+			if len(mae21s[t]) > 0 {
+				s := append([]float64(nil), mae21s[t]...)
+				sort.Float64s(s)
+				m := s[len(s)/2]
+				report.Rows[i].MedMAE21D = &m
+			}
+			if len(liqRels[t]) > 0 {
+				sumL := 0.0
+				for _, v := range liqRels[t] {
+					sumL += v
+				}
+				avgL := sumL / float64(len(liqRels[t]))
+				report.Rows[i].LiqRel21D = &avgL
+			}
+			if len(clustByTier[t]) > 0 {
+				meanC, lo, hi, ok, _ := TwoWayClusteredMeanCI(clustByTier[t], 10, 10)
+				report.Rows[i].ClustOK = ok
+				if ok {
+					report.Rows[i].Clust21Lo = &lo
+					report.Rows[i].Clust21Hi = &hi
+					se := (hi - lo) / (2.0 * 1.96)
+					pIdx = append(pIdx, i)
+					pVals = append(pVals, TwoSidedNormalPValue(meanC, se))
+				}
+			}
+		}
+		if len(pVals) > 0 {
+			qVals := ComputeBHFDR(pVals)
+			for j, idx := range pIdx {
+				q := qVals[j]
+				report.Rows[idx].FDRQ21 = &q
+			}
 		}
 	}
 	return report, nil
@@ -586,7 +754,7 @@ func ClassifyLaunchpadTrajectory(delta1DPtr, delta3DPtr *float64) (string, strin
 		d3 = *delta3DPtr
 	}
 
-	if (hasD1 && hasD3 && d3 > (3.0*d1*1.5)) || (hasD1 && hasD3 && d1 <= 0.0 && d3 > 0.0) {
+	if hasD1 && hasD3 && ((d1 > 0.0 && d3 > (3.0*d1*1.5)) || (d1 <= 0.0 && d3 > 0.0)) {
 		return "[B-SURGE ⚠]", "B_FRONT_LOADED_SURGE"
 	}
 	if hasD1 && hasD3 && d1 > 0.0 && d3 < 0.0 {
@@ -752,35 +920,158 @@ func RenderLaunchpadRunwayReport(w io.Writer, report *LaunchpadRunwayReport, sec
 }
 
 // RenderLaunchpadSectionB1 renders Part B1 with compact legend footer.
+func formatTrajPillar(pattern, trajTag, pillarTag string) string {
+	patShort := pattern
+	switch pattern {
+	case "VELOCITY-BREAKOUT":
+		patShort = "BRK "
+	case "RECOVERY-ACCUM":
+		patShort = "REC "
+	case "CONSEC-SURGE":
+		patShort = "SRG "
+	case "STEADY-ACCUM":
+		patShort = "ACC "
+	case "COILING":
+		patShort = "COIL"
+	case "FADE-MILD", "FADE-SHARP":
+		patShort = "FADE"
+	default:
+		if len(patShort) > 4 {
+			patShort = patShort[:4]
+		}
+	}
+
+	trajShort := trajTag
+	trajShort = strings.TrimPrefix(trajShort, "[")
+	trajShort = strings.TrimSuffix(trajShort, "]")
+	switch {
+	case strings.Contains(trajShort, "A-STEADY"):
+		trajShort = "A-STD"
+	case strings.Contains(trajShort, "B-SURGE"):
+		trajShort = "B-SRG⚠"
+	case strings.Contains(trajShort, "C-DEAD-CAT"):
+		trajShort = "C-DCAT"
+	}
+
+	pilShort := pillarTag
+	switch {
+	case strings.Contains(pilShort, "P1"):
+		pilShort = "P1"
+	case strings.Contains(pilShort, "P2"):
+		pilShort = "P2"
+	case strings.Contains(pilShort, "P3"):
+		pilShort = "P3"
+	case strings.Contains(pilShort, "P4"):
+		pilShort = "P4"
+	}
+
+	if trajShort != "" && pilShort != "" {
+		return fmt.Sprintf("%-4s [%s·%s]", patShort, trajShort, pilShort)
+	} else if trajShort != "" {
+		return fmt.Sprintf("%-4s [%s]", patShort, trajShort)
+	} else if pilShort != "" {
+		return fmt.Sprintf("%-4s [%s]", patShort, pilShort)
+	}
+	return fmt.Sprintf("%-16s", patShort)
+}
+
+func formatLaunchpadStateBadge(state string) string {
+	var icon string
+	var label string
+	var color string
+	padWidth := 13
+	switch state {
+	case "LAUNCHPAD-ARMED", "LP-ARMED":
+		icon = "⚡"
+		label = "ARMED"
+		color = "\033[1;32m"
+		padWidth = 12
+	case "STEALTH-LOW":
+		icon = "◆"
+		label = "STEALTH-LOW"
+		color = "\033[0;32m"
+	case "STEALTH-HIGH", "STEALTH":
+		icon = "◆"
+		label = "STEALTH-HIGH"
+		color = "\033[1;32m"
+	case "BASE-STRONG":
+		icon = "▲"
+		label = "BASE-STRONG"
+		color = "\033[1;33m"
+	case "BASE-ACCUM":
+		icon = "■"
+		label = "BASE-ACCUM"
+		color = "\033[0;37m"
+	case "MOM-LOOSE":
+		icon = "○"
+		label = "MOM-LOOSE"
+		color = "\033[0;33m"
+	case "QUARANTINE":
+		icon = "🛑"
+		label = "QUARANTINE"
+		color = "\033[1;31m"
+		padWidth = 12
+	case "COIL-COMPRESS":
+		icon = "⚡"
+		label = "COIL-COMPRESS"
+		color = "\033[1;36m"
+		padWidth = 12
+	case "VELOCITY-POP":
+		icon = "⚡"
+		label = "VELOCITY-POP"
+		color = "\033[1;35m"
+		padWidth = 12
+	default:
+		icon = "•"
+		label = state
+		color = "\033[0m"
+	}
+	raw := fmt.Sprintf("%s %-*s", icon, padWidth, label)
+	if color != "" && color != "\033[0m" {
+		return color + raw + "\033[0m"
+	}
+	return raw
+}
+
 func RenderLaunchpadSectionB1(w io.Writer, report *LaunchpadRunwayReport, sec5DeclinerMap map[string]bool, isAudit ...bool) map[string]string {
 	stateMap := make(map[string]string)
 	if report == nil {
 		return stateMap
 	}
-	fmt.Fprintf(w, "\n--- B1. PRE-BREAKOUT LAUNCHPAD: ACTIVE RUNWAY & ACCUMULATION VELOCITY (Horizon: T+0 Execution) ---\n")
-	fmt.Fprintf(w, "Macro Regime Multiplier: %.4f | Current Hurdle: %.2f pts | Quarantine Sentry: %d quarantined (%d >= 30.0pt suppressed; includes APOLLOHOSP, VIJAYA, MAXHEALTH)\n",
-		report.MacroMultiplier, report.CurrentHurdle, report.QuarantinedCount, report.HighQuarantinedCount)
+	fmt.Fprintln(w, "=========================================================================================================================================================================================")
+	fmt.Fprintf(w, "--- B1. PRE-BREAKOUT LAUNCHPAD: ACTIVE RUNWAY & ACCUMULATION VELOCITY (Horizon: T+0 Execution) ---\n")
 
+	medUpStr := "0.0%"
+	univStr := "n/a"
+	undervalued, fairlyValued, overvalued := 0, 0, 0
 	if vc := report.ValuationCushion; vc != nil {
-		medUpStr := "0.0%"
 		if vc.MedianUpside != nil {
 			medUpStr = fmt.Sprintf("%+.1f%%", *vc.MedianUpside)
 		}
-		univStr := "n/a"
 		if vc.UniverseMedianUpside != nil {
 			univStr = fmt.Sprintf("%+.1f%%", *vc.UniverseMedianUpside)
 		}
-		fmt.Fprintf(w, "Stage-1 Valuation Cushion: %d Undervalued, %d Fairly Valued, %d Overvalued | Cohort Median: %s vs Universe: %s\n\n",
-			vc.UndervaluedCount, vc.FairlyValuedCount, vc.OvervaluedCount, medUpStr, univStr)
-	} else {
-		fmt.Fprintln(w)
+		undervalued = vc.UndervaluedCount
+		fairlyValued = vc.FairlyValuedCount
+		overvalued = vc.OvervaluedCount
 	}
+	var highQTickers []string
+	for _, c := range report.Candidates {
+		if c.State == "QUARANTINE" && (c.ST0 >= 30.0 || c.EffectiveScore >= 30.0) {
+			highQTickers = append(highQTickers, strings.TrimPrefix(c.Ticker, "NSE:"))
+		}
+	}
+	highQDetail := ""
+	if len(highQTickers) > 0 {
+		highQDetail = ": " + strings.Join(highQTickers, ", ")
+	}
+	fmt.Fprintf(w, "Macro: %.4f │ Hurdle: %.2f pts │ Quarantined (Cooldown+Flight): %d (%d ≥ 30pt%s) │ Cushion: %d Under / %d Fair / %d Over (Med: %s vs Univ: %s)\n",
+		report.MacroMultiplier, report.CurrentHurdle, report.QuarantinedCount, len(highQTickers), highQDetail,
+		undervalued, fairlyValued, overvalued, medUpStr, univStr)
+	fmt.Fprintln(w, "=========================================================================================================================================================================================")
 
-	fmt.Fprintf(w, "  %-15s | %-12s | %5s | %-24s | %5s | %-7s | %-7s | %5s | %5s | %-8s | %-15s | %-32s | %-24s\n",
-		"Ticker", "Sector", "Eff", "Hurdle Gap / Dual Gate", "VCP", "Deliv", "Comp", "1D Δ", "3D Δ", "Ignition", "Launchpad", "Velocity Pattern", "Diagnostic Footprint")
-	fmt.Fprintf(w, "  %-15s | %-12s | %5s | %-24s | %5s | %-7s | %-7s | %5s | %5s | %-8s | %-15s | %-32s | %-24s\n",
-		"", "", "Score", "Status (37.97pt Hurdle)", "Ratio", "Delta", "RS", "(pt)", "(pt)", "Streak", "State", "(Trajectory + Pillar)", "")
-	fmt.Fprintln(w, "  --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------")
+	fmt.Fprintln(w, "  Ticker          Score │   Dual-Gate Status   │ VCP Coil Ratio │  Deliv Δ │  Comp RS │   1D Δ │   3D Δ │ Launchpad State │ Traj · Pillar    │ Diagnostic Footprint & Ignition")
+	fmt.Fprintln(w, "─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────")
 
 	for _, c := range report.Candidates {
 		stateMap[c.Ticker] = c.State
@@ -793,16 +1084,20 @@ func RenderLaunchpadSectionB1(w io.Writer, report *LaunchpadRunwayReport, sec5De
 			delta3DStr = fmt.Sprintf("%+5.1f", *c.Delta3D)
 		}
 
-		gapStr := fmt.Sprintf("%+6.1fpt (DEFICIT)", c.HurdleGap)
-		if c.HurdleGap >= 0 {
+		gapSymbol := "○"
+		gapText := fmt.Sprintf("%+5.1fpt (DEF)", c.HurdleGap)
+		if c.State == "QUARANTINE" {
+			gapSymbol = "✕"
+			gapText = "QUARANTINE"
+		} else if c.HurdleGap >= 0 {
+			gapSymbol = "●"
 			if c.EffectiveScore >= 30.0 {
-				gapStr = "QUALIFIED"
+				gapText = "QUALIFIED"
 			} else {
-				gapStr = "SPOT-CLEAR / EFF-DEFICIT"
+				gapText = "SPOT-CLR (EFF-DEF)"
 			}
-		} else if c.State == "QUARANTINE" {
-			gapStr = "QUARANTINE"
 		}
+		gapStr := fmt.Sprintf("%s %-18s", gapSymbol, gapText)
 
 		displayTicker := c.Ticker
 		isDecliner := false
@@ -813,83 +1108,77 @@ func RenderLaunchpadSectionB1(w io.Writer, report *LaunchpadRunwayReport, sec5De
 			displayTicker += " ⚠"
 		}
 
-		ignStr := "   -"
+		ignStr := ""
 		if c.State == StateLaunchpadArmed {
-			if c.IsFirstTrigger || c.IgnitionStreak == 1 {
-				ignStr = " 1d ⚡"
+			if c.IsFirstTrigger || c.IgnitionStreak <= 1 {
+				ignStr = "Ign # 1d⚡"
 			} else if c.IgnitionStreak == 2 {
-				ignStr = " 2d  "
+				ignStr = "Ign # 2d⚡"
 			} else if c.IgnitionStreak >= 3 {
-				ignStr = " 3d+ "
+				ignStr = fmt.Sprintf("Ign # %dd⚡", c.IgnitionStreak)
 			}
 		}
 
-		coloredState := ColorizeLaunchpadState(c.State, 15)
-		patternFull := c.VelocityPattern
-		if c.TrajectoryTag != "" {
-			patternFull += " " + c.TrajectoryTag
+		delivArrow := "▲"
+		if c.DeliveryDelta < 0 {
+			delivArrow = "▼"
 		}
-		if c.PillarTag != "" {
-			patternFull += " " + c.PillarTag
-		}
-		coloredPattern := PadVisible(patternFull, 32)
+		delivStr := fmt.Sprintf("%s %+5.1f%%", delivArrow, c.DeliveryDelta*100.0)
 
-		fmt.Fprintf(w, "  %s | %-12s | %5.1f | %-24s | %5.2f | %+6.1f%% | %+6.1f%% | %5s | %5s | %s | %s | %s | %-24s\n",
-			PadVisible(displayTicker, 15), formatLaunchpadSector(c.Sector), c.EffectiveScore, gapStr, c.VCPRatio, c.DeliveryDelta*100.0, c.CompositeRS*100.0,
-			delta1DStr, delta3DStr, PadVisible(ignStr, 8), coloredState, coloredPattern, c.DiagnosticFootprint)
+		diag := c.DiagnosticFootprint
+		diag = strings.ReplaceAll(diag, " (VCP > 0.85)", "")
+		diag = strings.ReplaceAll(diag, " (VCP > 1.0)", "")
+		if ignStr != "" {
+			if diag != "" {
+				diag = diag + " " + ignStr
+			} else {
+				diag = ignStr
+			}
+		}
+
+		fmt.Fprintf(w, "  %-14s  %5.1f │ %s │ %s   │ %s │  %7s │  %5s │  %5s │ %s │ %s │ %s\n",
+			PadVisible(displayTicker, 14), c.EffectiveScore, gapStr, FormatVCPCoil(c.VCPRatio),
+			delivStr, fmt.Sprintf("%+6.1f%%", c.CompositeRS*100.0),
+			delta1DStr, delta3DStr, formatLaunchpadStateBadge(c.State),
+			PadVisible(formatTrajPillar(c.VelocityPattern, c.TrajectoryTag, c.PillarTag), 16),
+			diag)
 	}
+
+	fmt.Fprintln(w, "─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────")
 
 	// PEAD graduates lines
-	if len(report.PEADGraduations) > 0 {
-		fmt.Fprintln(w)
-	}
+	var stage1Grads []string
 	var notQualifiedGrads []string
 	for _, pg := range report.PEADGraduations {
 		if pg.InStage1Pool {
-			if pg.DaysSinceGrad == 0 {
-				fmt.Fprintf(w, "  ↑ PEAD Graduations entering Stage-1 today: %s (entry %s, gap %+.1f%%, %dd digestion → graduated score %.1f)\n",
-					pg.Ticker, pg.EntryDate, pg.GapPct, pg.DaysElapsed, pg.GraduatedScore)
-			} else {
-				entryShort := pg.EntryDate
-				if len(entryShort) >= 10 {
-					entryShort = entryShort[5:10]
-				}
-				gradShort := pg.GraduatedDate
-				if len(gradShort) >= 10 {
-					gradShort = gradShort[5:10]
-				}
-				fmt.Fprintf(w, "  ↑ Recent PEAD Graduate in Stage-1 runway (T+%dd): %s (entry %s, gap %+.1f%%, graduated %s)\n",
-					pg.DaysSinceGrad, pg.Ticker, entryShort, pg.GapPct, gradShort)
+			entryShort := pg.EntryDate
+			if len(entryShort) >= 10 {
+				entryShort = entryShort[5:10]
 			}
+			gradShort := pg.GraduatedDate
+			if len(gradShort) >= 10 {
+				gradShort = gradShort[5:10]
+			}
+			stage1Grads = append(stage1Grads, fmt.Sprintf("%s (%s, %+.1f%%, grad %s, T+%dd)", pg.Ticker, entryShort, pg.GapPct, gradShort, pg.DaysSinceGrad))
 		} else {
 			entryShort := pg.EntryDate
 			if len(entryShort) >= 10 {
 				entryShort = entryShort[5:10]
 			}
-			notQualifiedGrads = append(notQualifiedGrads, fmt.Sprintf("%s (%s, gap %+.1f%%)", pg.Ticker, entryShort, pg.GapPct))
+			notQualifiedGrads = append(notQualifiedGrads, fmt.Sprintf("%s (%s, %+.1f%%)", pg.Ticker, entryShort, pg.GapPct))
 		}
 	}
+	if len(stage1Grads) > 0 {
+		fmt.Fprintf(w, "  [↑] PEAD Graduated in Runway : %s\n", strings.Join(stage1Grads, " │ "))
+	}
 	if len(notQualifiedGrads) > 0 {
-		fmt.Fprintf(w, "  ↑ PEAD Graduated (not yet Stage-1 qualified): %s\n", strings.Join(notQualifiedGrads, " | "))
+		fmt.Fprintf(w, "  [•] Pre-Stage-1 Graduates    : %s\n", strings.Join(notQualifiedGrads, " │ "))
 	}
 
-	if len(isAudit) > 0 && isAudit[0] {
-		fmt.Fprintln(w, "  Launchpad Classification Taxonomy & State Rules:")
-		fmt.Fprintln(w, "  • LAUNCHPAD-ARMED : VCP <= 0.60/0.65 & Deliv Δ >= +6.0% (+8% Def, +10% L2) & Pre-Vol <= 0.85 & (1D Δ >= 3.0pt OR 2-day rising score)")
-		fmt.Fprintln(w, "  • COIL-COMPRESS   : VCP <= 0.45 & |1D Δ| <= 2.5pt (extreme volatility compression)")
-		fmt.Fprintln(w, "  • STEALTH-HIGH    : Deliv Δ >= +8.0% & VCP <= 0.85 & Score CV <= 0.08 (quiet institutional accumulation)")
-		fmt.Fprintln(w, "  • STEALTH-LOW     : Deliv Δ >= +8.0% & VCP <= 0.85 & Score CV > 0.08 (higher variance accumulation)")
-		fmt.Fprintln(w, "  • BASE-STRONG     : Comp RS >= +30.0% & VCP <= 0.85 (established momentum with tight base)")
-		fmt.Fprintln(w, "  • MOM-LOOSE       : Comp RS >= +30.0% & VCP > 0.85 (high RS but base expanding/loose)")
-		fmt.Fprintln(w, "  • VELOCITY-POP    : 1D Δ >= 4.0pt & (VCP > 0.85 OR Deliv Δ < +2.0%) (score pop without base tightness)")
-		fmt.Fprintln(w, "  • BASE-ACCUM      : VCP <= 0.85 (developing structure)")
-		fmt.Fprintln(w, "  • QUARANTINE      : Deliv Δ <= -8.0% (distribution flight) OR Score drop <= -4.0pt in 1D / <= -8.0pt in 3D (tight coil VCP<=0.75 & Deliv>0 exempts moderate 1D dips > -10pt)")
-		fmt.Fprintln(w, "  • UNFORMED        : VCP > 0.85 without momentum")
-	} else {
-		// Compact Taxonomy Footer
-		fmt.Fprintln(w, "  * State Taxonomy: ARMED (VCP<=0.60/0.65, Deliv>=+6%, PreVol<=0.85, rising) | COIL-COMPRESS (VCP<=0.45) | STEALTH (Deliv>=+8%, VCP<=0.85) |")
-		fmt.Fprintln(w, "    BASE-STRONG (RS>=+30%, VCP<=0.85) | MOM-LOOSE (RS>=+30%, VCP>0.85) | BASE-ACCUM (VCP<=0.85) | QUARANTINE (Deliv<=-8.0% or 1D<=-4pt/3D<=-8pt with tight coil exemption).")
-	}
+	fmt.Fprintln(w, "  [?] Visual Legend            : ● Spot Clear (EFF-DEF: Eff Deficit)  ○ Deficit │ ▲ Inflow  ▼ Outflow │ VCP: [■□□□] ≤0.45  [■■□□] ≤0.70  [■■■□] ≤0.85  [■■■■] ≤1.0  [■■■■!] >1.0")
+	fmt.Fprintln(w, "  [?] States Taxonomy          : ⚡ [ARMED] VCP≤0.65, Deliv≥+6%, RS≥12% │ ◆ [STEALTH] Deliv≥+8% │ ▲ [BASE-STRG] RS≥30%, VCP≤0.85 │ ■ [BASE-ACCUM] VCP≤0.85 │ ○ [MOM-LOOSE] VCP>0.85")
+	fmt.Fprintln(w, "  [?] Trajectory/Pillar Keys   : Trajectory: A-STD (Steady) │ B-SRG⚠ (Surge) │ C-DCAT (Dead-Cat)  ••  Pillar: P1..P4  ••  Pattern: BRK, REC, FADE, COIL, SRG, ACC")
+	fmt.Fprintln(w, "=========================================================================================================================================================================================")
 
 	return stateMap
 }
@@ -914,9 +1203,12 @@ func RenderLaunchpadAlphaAuditD2(w io.Writer, audit *LaunchpadAlphaAuditReport) 
 		return
 	}
 	fmt.Fprintf(w, "\n--- D2. HISTORICAL LAUNCHPAD & TIER ALPHA AUDIT (T+5 / T+10 / T+21 Event Study) ---\n")
-	fmt.Fprintf(w, "  %-16s | %7s | %9s | %9s | %9s | %9s | %9s | %21s | %22s\n",
-		"Launchpad Tier", "Samples", "T+5 Med", "T+5 Win%", "T+10 Med", "T+10 Win%", "T+21 Med", "10D MFE (Max Runup)", "10D MAE (Max Drawdown)")
-	fmt.Fprintln(w, "  ---------------------------------------------------------------------------------------------------------------------------------------------------")
+	if audit.ProvenanceMix != "" {
+		fmt.Fprintf(w, "  Provenance Mix : %s (Formal promotion requires clean LIVE only)\n", audit.ProvenanceMix)
+	}
+	fmt.Fprintf(w, "  %-16s | %5s | %5s | %8s | %7s | %8s | %7s | %8s | %7s | %8s | %8s | %-15s | %-6s\n",
+		"Launchpad Tier", "N", "n_eff", "T+5 Med", "T+5 W%", "T+10 Med", "T+10 W%", "T+21 Med", "T+21 W%", "T+21 Liq", "21D MAE", "Clust 95% CI", "BH q")
+	fmt.Fprintln(w, "  ------------------------------------------------------------------------------------------------------------------------------------------------------------")
 
 	for _, r := range audit.Rows {
 		tierLabel := r.Tier
@@ -925,16 +1217,29 @@ func RenderLaunchpadAlphaAuditD2(w io.Writer, audit *LaunchpadAlphaAuditReport) 
 		}
 		coloredTier := ColorizeLaunchpadState(tierLabel, 16)
 
-		ret5Str := formatAuditPercent(r.MedRet5D, 9)
-		win5Str := formatAuditWinRate(r.WinRate5D, 9)
-		ret10Str := formatAuditPercent(r.MedRet10D, 9)
-		win10Str := formatAuditWinRate(r.WinRate10D, 9)
-		ret21Str := formatAuditPercent(r.MedRet21D, 9)
-		mfe10Str := formatAuditPercent(r.MedMFE10D, 21)
-		mae10Str := formatAuditPercent(r.MedMAE10D, 22)
+		ret5Str := formatAuditPercent(r.MedRet5D, 8)
+		win5Str := formatAuditWinRate(r.WinRate5D, 7)
+		ret10Str := formatAuditPercent(r.MedRet10D, 8)
+		win10Str := formatAuditWinRate(r.WinRate10D, 7)
+		ret21Str := formatAuditPercent(r.MedRet21D, 8)
+		win21Str := formatAuditWinRate(r.WinRate21D, 7)
+		liq21Str := formatAuditPercent(r.LiqRel21D, 8)
+		maeVal := r.MedMAE21D
+		if maeVal == nil {
+			maeVal = r.MedMAE10D
+		}
+		maeStr := formatAuditPercent(maeVal, 8)
+		ciStr := "INSUFF_CLUST"
+		qStr := "  —  "
+		if r.ClustOK && r.Clust21Lo != nil && r.Clust21Hi != nil {
+			ciStr = fmt.Sprintf("[%+.1f,%+.1f]", *r.Clust21Lo, *r.Clust21Hi)
+			if r.FDRQ21 != nil {
+				qStr = fmt.Sprintf("%.3f", *r.FDRQ21)
+			}
+		}
 
-		fmt.Fprintf(w, "  %s | %7d | %s | %s | %s | %s | %s | %s | %s\n",
-			coloredTier, r.TotalSamples, ret5Str, win5Str, ret10Str, win10Str, ret21Str, mfe10Str, mae10Str)
+		fmt.Fprintf(w, "  %s | %5d | %5d | %s | %s | %s | %s | %s | %s | %s | %s | %-15s | %-6s\n",
+			coloredTier, r.TotalSamples, r.NEff, ret5Str, win5Str, ret10Str, win10Str, ret21Str, win21Str, liq21Str, maeStr, ciStr, qStr)
 	}
 }
 

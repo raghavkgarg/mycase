@@ -39,6 +39,26 @@ func TestClassifyLaunchpadTrajectory(t *testing.T) {
 	if tag != "[A-STEADY]" || class != "A_STEADY" {
 		t.Errorf("expected [A-STEADY], got tag=%s class=%s", tag, class)
 	}
+
+	// 5. Bug 3 regression: collapsing scores (d1 < 0 && d3 < 0) must NOT trigger B_FRONT_LOADED_SURGE
+	d1Collapse := -23.0
+	d3Collapse := -11.2 // -11.2 > 3 * -23.0 * 1.5 = -103.5, but both are negative
+	_, class = ClassifyLaunchpadTrajectory(&d1Collapse, &d3Collapse)
+	if class == "B_FRONT_LOADED_SURGE" {
+		t.Errorf("collapsing score (d1=-23, d3=-11.2) must not be classified as B_FRONT_LOADED_SURGE")
+	}
+
+	// 6. Boundary: d1 == 0 && d3 > 0 -> B_FRONT_LOADED_SURGE; d1 == 0 && d3 <= 0 -> not B_FRONT_LOADED_SURGE
+	d1Zero := 0.0
+	d3Zero := 0.0
+	_, class = ClassifyLaunchpadTrajectory(&d1Zero, &d3Pos)
+	if class != "B_FRONT_LOADED_SURGE" {
+		t.Errorf("expected B_FRONT_LOADED_SURGE for d1==0 && d3>0, got %s", class)
+	}
+	_, class = ClassifyLaunchpadTrajectory(&d1Zero, &d3Zero)
+	if class == "B_FRONT_LOADED_SURGE" {
+		t.Errorf("expected non-surge for d1==0 && d3==0, got %s", class)
+	}
 }
 
 func TestClassifyLoadBearingPillar(t *testing.T) {

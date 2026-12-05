@@ -35,9 +35,11 @@ type ExecutiveSummaryReport struct {
 	TopCandidateText   string         `json:"top_candidate_text"`
 	TopCandidateGap    float64        `json:"top_candidate_gap"`
 	ShadowModeText     string         `json:"shadow_mode_text"`
-	ActiveHoldingCount int            `json:"active_holding_count"`
-	ActiveHoldingsText string         `json:"active_holdings_text"`
-	CashPct            float64        `json:"cash_pct"`
+	ActiveHoldingCount int                 `json:"active_holding_count"`
+	ActiveHoldingsText string              `json:"active_holdings_text"`
+	ActiveHoldingItems []ActiveHoldingItem      `json:"active_holding_items,omitempty"`
+	PortfolioState     *CanonicalPortfolioState `json:"-"`
+	CashPct            float64                  `json:"cash_pct"`
 	SectorCapsText     string         `json:"sector_caps_text"`
 	HysteresisText     string         `json:"hysteresis_text"`
 	Stage1Survivors    int            `json:"stage1_survivors"`
@@ -71,10 +73,11 @@ type ExecutiveSummaryReport struct {
 	LaunchpadStrong    string         `json:"launchpad_strong"`
 	LaunchpadAccum     string         `json:"launchpad_accum"`
 	LaunchpadQuarant   int            `json:"launchpad_quarant"`
-	TopCandidateRaw    float64        `json:"top_candidate_raw"`
-	TopCandidateEff    float64        `json:"top_candidate_eff"`
-	ReEntry            *ReEntryStatus `json:"re_entry,omitempty"`
-	Decision           ActionDecision `json:"decision"`
+	TopCandidateRaw    float64              `json:"top_candidate_raw"`
+	TopCandidateEff    float64              `json:"top_candidate_eff"`
+	DeferredEntries    []EntryOverextStatus `json:"deferred_entries,omitempty"`
+	ReEntry            *ReEntryStatus       `json:"re_entry,omitempty"`
+	Decision           ActionDecision       `json:"decision"`
 }
 
 // ============================================================================
@@ -148,10 +151,12 @@ type ReEntryStatus struct {
 }
 
 type RegimeSentryReport struct {
-	Runs        []RegimeRunItem `json:"runs"`
-	ReEntry     *ReEntryStatus  `json:"re_entry,omitempty"`
-	BinaryRuns  int             `json:"binary_runs"`
-	LadderRuns  int             `json:"ladder_runs"`
+	Runs            []RegimeRunItem          `json:"runs"`
+	ReEntry         *ReEntryStatus           `json:"re_entry,omitempty"`
+	BinaryRuns      int                      `json:"binary_runs"`
+	LadderRuns      int                      `json:"ladder_runs"`
+	LegacyReadiness PolicyExpansionReadiness `json:"legacy_readiness"`
+	BinaryReadiness PolicyExpansionReadiness `json:"binary_readiness"`
 }
 
 // ============================================================================
@@ -331,6 +336,7 @@ type LaunchpadCandidate struct {
 type LaunchpadAlphaAuditRow struct {
 	Tier         string   `json:"tier"`
 	TotalSamples int      `json:"total_samples"`
+	NEff         int      `json:"n_eff,omitempty"`
 	N5D          int      `json:"n_5d"`
 	MedRet5D     *float64 `json:"med_ret_5d,omitempty"`
 	WinRate5D    *float64 `json:"win_rate_5d,omitempty"`
@@ -339,12 +345,20 @@ type LaunchpadAlphaAuditRow struct {
 	WinRate10D   *float64 `json:"win_rate_10d,omitempty"`
 	N21D         int      `json:"n_21d"`
 	MedRet21D    *float64 `json:"med_ret_21d,omitempty"`
+	WinRate21D   *float64 `json:"win_rate_21d,omitempty"`
+	LiqRel21D    *float64 `json:"liq_rel_21d,omitempty"`
 	MedMFE10D    *float64 `json:"med_mfe_10d,omitempty"`
 	MedMAE10D    *float64 `json:"med_mae_10d,omitempty"`
+	MedMAE21D    *float64 `json:"med_mae_21d,omitempty"`
+	Clust21Lo    *float64 `json:"clust_21_lo,omitempty"`
+	Clust21Hi    *float64 `json:"clust_21_hi,omitempty"`
+	ClustOK      bool     `json:"clust_ok,omitempty"`
+	FDRQ21       *float64 `json:"fdr_q_21,omitempty"`
 }
 
 type LaunchpadAlphaAuditReport struct {
-	Rows []LaunchpadAlphaAuditRow `json:"rows"`
+	Rows          []LaunchpadAlphaAuditRow `json:"rows"`
+	ProvenanceMix string                   `json:"provenance_mix,omitempty"`
 }
 
 // ArmedHistoryCandidate represents a historical constituent classified as LAUNCHPAD-ARMED.
@@ -482,6 +496,9 @@ type DailyGainersReport struct {
 	TailSurvivorPct  float64      `json:"tail_survivor_pct"`
 	StealthArmedPct  float64      `json:"stealth_armed_pct"`
 	TopQuartilePct   float64      `json:"top_quartile_pct"`
+	TapeZ            float64      `json:"tape_z,omitempty"`
+	TapeZOK          bool         `json:"tape_z_ok,omitempty"`
+	TapeZLabel       string       `json:"tape_z_label,omitempty"`
 }
 
 // ============================================================================
@@ -608,6 +625,22 @@ type RunSummaryRow struct {
 	REff                float64   `json:"r_eff"`
 	BenchLastBar        string    `json:"bench_last_bar"`
 	BreadthLastBar      string    `json:"breadth_last_bar"`
+	SelectionPolicy     string    `json:"selection_policy,omitempty"`
+	EngineCommit        string    `json:"engine_commit,omitempty"`
+	ConfigSHA           string    `json:"config_sha,omitempty"`
+	CaptureMode         string    `json:"capture_mode,omitempty"`
+}
+
+// ProvenanceSummary aggregates run provenance counts across the PIT history window (ENH-1.1).
+type ProvenanceSummary struct {
+	TotalRuns          int    `json:"total_runs"`
+	LiveCount          int    `json:"live_count"`
+	RecomputedCount    int    `json:"recomputed_count"`
+	UnknownCount       int    `json:"unknown_count"`
+	DirtyCount         int    `json:"dirty_count"`
+	CleanLiveCount     int    `json:"clean_live_count"`
+	DistinctConfigSHAs int    `json:"distinct_config_shas"`
+	MixLabel           string `json:"mix_label"`
 }
 
 type CandidateHistoryRow struct {
@@ -631,5 +664,16 @@ type DataIntegrityResult struct {
 	FailedCandidates int      `json:"failed_candidates"`
 	FailurePct       float64  `json:"failure_pct"`
 	FlaggedTickers   []string `json:"flagged_tickers"`
+}
+
+type ActiveHoldingItem struct {
+	Ticker       string  `json:"ticker"`
+	Weight       float64 `json:"weight"`
+	Sector       string  `json:"sector"`
+	Score        float64 `json:"score"`
+	RawScore     float64 `json:"raw_score,omitempty"`
+	Overextended bool    `json:"overextended,omitempty"`
+	PivotZ       float64 `json:"pivot_z,omitempty"`
+	IsNewEntry   bool    `json:"is_new_entry,omitempty"`
 }
 

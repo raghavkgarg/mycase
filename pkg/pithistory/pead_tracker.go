@@ -145,8 +145,8 @@ func AdvancePEADEpisodes(ctx context.Context, db *sql.DB, asOf, indexName, metho
 			WHERE ticker = ? AND as_of_date = ? AND index_name = ? AND method = ?
 		`, ep.ticker, asOf, indexName, method).Scan(&vcpRatio, &delivDelta, &rawScore)
 
-		// State Transition 2: Graduation (VCP <= 0.80 & Institutional Deliv >= +4.0% & Price >= SMA200)
-		if vcpRatio.Valid && delivDelta.Valid && vcpRatio.Float64 <= 0.80 && delivDelta.Float64 >= 0.04 && currClose.Float64 >= sma200 {
+		// State Transition 2: Graduation (Tightened: VCP <= 0.65 & Institutional Deliv >= +4.0% & Price >= SMA200)
+		if vcpRatio.Valid && delivDelta.Valid && vcpRatio.Float64 <= 0.65 && delivDelta.Float64 >= 0.04 && currClose.Float64 >= sma200 {
 			rawVal := 0.0
 			if rawScore.Valid {
 				rawVal = rawScore.Float64

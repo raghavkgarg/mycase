@@ -95,7 +95,11 @@ SELECT
     COALESCE(r_raw, regime_multiplier),
     COALESCE(r_eff, regime_multiplier),
     COALESCE(strftime(bench_last_bar, '%Y-%m-%d'), ''),
-    COALESCE(strftime(breadth_last_bar, '%Y-%m-%d'), '')
+    COALESCE(strftime(breadth_last_bar, '%Y-%m-%d'), ''),
+    COALESCE(selection_policy, ''),
+    COALESCE(engine_commit, 'UNKNOWN'),
+    COALESCE(config_sha, 'UNKNOWN'),
+    COALESCE(capture_mode, 'UNKNOWN')
 FROM v_pit_runs
 WHERE index_name = ? AND method = ?
 ORDER BY as_of_date DESC
@@ -124,12 +128,49 @@ LIMIT ?;
 			&r.REff,
 			&r.BenchLastBar,
 			&r.BreadthLastBar,
+			&r.SelectionPolicy,
+			&r.EngineCommit,
+			&r.ConfigSHA,
+			&r.CaptureMode,
 		); err != nil {
 			return nil, err
 		}
 		results = append(results, r)
 	}
 	return results, nil
+}
+
+// GetProvenanceSummary aggregates run provenance counts across all recorded runs for an index/method (ENH-1.1).
+func (p *DB) GetProvenanceSummary(ctx context.Context, indexName, method string) (*ProvenanceSummary, error) {
+	indexName = NormalizeIndexName(indexName)
+	query := `
+SELECT
+	COUNT(*),
+	COUNT(CASE WHEN UPPER(COALESCE(capture_mode, 'UNKNOWN')) = 'LIVE' THEN 1 END),
+	COUNT(CASE WHEN UPPER(COALESCE(capture_mode, 'UNKNOWN')) = 'RECOMPUTED' THEN 1 END),
+	COUNT(CASE WHEN UPPER(COALESCE(capture_mode, 'UNKNOWN')) NOT IN ('LIVE', 'RECOMPUTED') THEN 1 END),
+	COUNT(CASE WHEN COALESCE(engine_commit, '') LIKE '%+dirty%' THEN 1 END),
+	COUNT(CASE WHEN UPPER(COALESCE(capture_mode, 'UNKNOWN')) = 'LIVE' AND COALESCE(engine_commit, '') NOT LIKE '%+dirty%' THEN 1 END),
+	COUNT(DISTINCT CASE WHEN COALESCE(config_sha, 'UNKNOWN') NOT IN ('', 'UNKNOWN') THEN config_sha END)
+FROM pit_runs
+WHERE index_name = ? AND method = ?;
+`
+	var s ProvenanceSummary
+	err := p.db.QueryRowContext(ctx, query, indexName, method).Scan(
+		&s.TotalRuns,
+		&s.LiveCount,
+		&s.RecomputedCount,
+		&s.UnknownCount,
+		&s.DirtyCount,
+		&s.CleanLiveCount,
+		&s.DistinctConfigSHAs,
+	)
+	if err != nil {
+		return nil, err
+	}
+	s.MixLabel = fmt.Sprintf("LIVE:%d | RECOMP:%d | UNK:%d | +dirty:%d | ConfigSHAs:%d | Clean-LIVE:%d",
+		s.LiveCount, s.RecomputedCount, s.UnknownCount, s.DirtyCount, s.DistinctConfigSHAs, s.CleanLiveCount)
+	return &s, nil
 }
 
 // GetCandidateHistory returns historical score trajectory for a single stock.

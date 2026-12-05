@@ -521,3 +521,53 @@ func CountActiveHoldings(csvPath string) (int, error) {
 	}
 	return activeCount, nil
 }
+
+// HasExitHoldings returns true if the CSV file contains any holdings with weight <= 0,
+// indicating a pending exit/sell order.
+func HasExitHoldings(csvPath string) (bool, error) {
+	f, err := os.Open(csvPath)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+
+	r := csv.NewReader(f)
+	records, err := r.ReadAll()
+	if err != nil {
+		return false, err
+	}
+	if len(records) < 2 {
+		return false, nil
+	}
+
+	tickerIdx, weightIdx := -1, -1
+	for i, h := range records[0] {
+		switch strings.ToLower(strings.TrimSpace(h)) {
+		case "ticker":
+			tickerIdx = i
+		case "weight":
+			weightIdx = i
+		}
+	}
+	if weightIdx == -1 {
+		return false, nil
+	}
+
+	for _, row := range records[1:] {
+		if len(row) > weightIdx {
+			ticker := ""
+			if tickerIdx != -1 && len(row) > tickerIdx {
+				ticker = strings.TrimSpace(row[tickerIdx])
+			}
+			// Skip cash reserve pseudo-ticker if weight is <= 0 or present
+			if strings.EqualFold(ticker, "cash_reserve") || strings.EqualFold(ticker, "cash") {
+				continue
+			}
+			w, err := strconv.ParseFloat(strings.TrimSpace(row[weightIdx]), 64)
+			if err == nil && w <= 0.00001 && (ticker != "" || tickerIdx == -1) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}

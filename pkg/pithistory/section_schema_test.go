@@ -11,7 +11,7 @@ import (
 func TestSectionReferenceSchemaIntegrity(t *testing.T) {
 	// Valid canonical section references in EMB reporting architecture
 	validSections := map[string]bool{
-		"§A1": true, "§A2": true, "§A3": true, "§A4": true, "§A5": true,
+		"§A1": true, "§A2": true, "§A3": true, "§A4": true, "§A5": true, "§A6": true, "§A7": true,
 		"§B1": true, "§B2": true, "§B3": true, "§B4": true, "§B5": true, "§B6": true,
 		"§C1": true, "§C2": true, "§C3": true, "§C4": true, "§C5": true,
 		"§D1": true, "§D2": true, "§D3": true, "§D4": true, "§D5": true, "§D6": true, "§D7": true,

@@ -242,8 +242,8 @@ func (p *DB) AnalyzePEADWatchlist(ctx context.Context, asOfDate, prevDate, index
 
 // RenderPEADSectionB6 formats Section B6 output to an io.Writer.
 func RenderPEADSectionB6(w io.Writer, report *PEADReport) {
-	fmt.Fprintln(w, "\n--- B6. POST-EARNINGS FAST-TRACK WATCHLIST (PEAD Monitor | Horizon: 3-4 Weeks Out) ---")
-	fmt.Fprintln(w, "Tracking post-earnings gap digestion (>= +8.0%), 200-SMA trend holding, and secondary coiling:")
+	fmt.Fprintln(w, "\n--- B6. POST-EARNINGS FAST-TRACK WATCHLIST (PEAD Monitor | Signal Posture: PEAD-CAUTION | Horizon: 3-4 Weeks Out) ---")
+	fmt.Fprintln(w, "Tracking post-earnings gap digestion (>= +8.0%), 200-SMA trend holding, and secondary coiling [⚠️ PEAD-CAUTION: negative T+5/T+10 excess in §D4]:")
 
 	// Render lifecycle alert banners for transitions occurring on this session
 	for _, g := range report.Graduations {

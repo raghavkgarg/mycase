@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -221,18 +222,45 @@ func (p *DB) RenderPEADAlphaAuditD4(ctx context.Context, indexName, method strin
 	}
 
 	fmt.Fprintln(w, "\n--- D4. LONGITUDINAL PEAD ALPHA AUDIT (Frozen Cohorts vs Equal-Weight Benchmark) ---")
+	if prov, err := p.GetProvenanceSummary(ctx, indexName, method); err == nil && prov != nil {
+		fmt.Fprintf(w, "  Provenance Mix : %s (Formal promotion requires clean LIVE only)\n", prov.MixLabel)
+	}
 
 	horizons := []int{5, 10, 21}
-	fmt.Fprintf(w, "  %-7s | %-12s | %-7s | %-11s | %-8s | %-7s | %-24s | %s\n",
-		"Horizon", "Matured (n)", "Dates", "Mean Excess", "Median", "Hit %", "95% CI (by-date bootstrap)", "Status")
-	fmt.Fprintln(w, "  -----------------------------------------------------------------------------------------------------------------")
+	fmt.Fprintf(w, "  %-7s | %-9s | %-5s | %-8s | %-9s | %-9s | %-8s | %-6s | %-20s | %-6s | %s\n",
+		"Horizon", "Matured", "Dates", "Abs Ret", "Mean Exc", "LiqRel", "Median", "Hit %", "95% CI (Clustered)", "BH q", "Status / Posture")
+	fmt.Fprintln(w, "  ---------------------------------------------------------------------------------------------------------------------------------------------------")
+
+	type d4Row struct {
+		h         int
+		hdr       string
+		nEp       int
+		nDates    int
+		meanAbs   float64
+		meanExc   float64
+		meanLiq   float64
+		medExc    float64
+		hitRate   float64
+		ciStr     string
+		pVal      float64
+		qVal      float64
+		statusStr string
+		pending   string
+	}
+	var d4Rows []d4Row
+	var pVals []float64
+	var pValIndices []int
+	peadCaution := false
 
 	hasMaturedAny := false
 	for _, h := range horizons {
+		lcReturns := LookupLiquidCaseHorizonReturns(ctx, p.db, h)
 		q := `
 SELECT 
+    r.ret,
     r.excess,
-    r.entry_date::VARCHAR
+    r.entry_date::VARCHAR,
+    r.ticker
 FROM pead_horizon_returns r
 WHERE r.horizon = ?;
 `
@@ -241,14 +269,21 @@ WHERE r.horizon = ?;
 			continue
 		}
 
-		var excesses []float64
-		var dates []string
+		var abss, excesses, liqRels []float64
+		var dates, tickers []string
+		var clusterObs []ClusterObs
 		for rows.Next() {
-			var ex float64
-			var d string
-			if err := rows.Scan(&ex, &d); err == nil {
+			var ab, ex float64
+			var d, tkr string
+			if err := rows.Scan(&ab, &ex, &d, &tkr); err == nil {
+				abss = append(abss, ab)
 				excesses = append(excesses, ex)
 				dates = append(dates, d)
+				tickers = append(tickers, tkr)
+				if lc, ok := lcReturns[d]; ok {
+					liqRels = append(liqRels, ab-lc)
+				}
+				clusterObs = append(clusterObs, ClusterObs{Date: d, Ticker: tkr, Val: ex * 100.0})
 			}
 		}
 		rows.Close()
@@ -288,38 +323,101 @@ WHERE r.horizon = ?;
 			} else if earliestDate == "" {
 				earliestDate = "pending session accumulation"
 			}
-			fmt.Fprintf(w, "  %-7s | %12d | %7d | %11s | %8s | %7s | %-24s | [PENDING: matures %s]\n",
-				hdr, 0, 0, "-", "-", "-", "-", earliestDate)
+			d4Rows = append(d4Rows, d4Row{h: h, hdr: hdr, pending: earliestDate})
 			continue
 		}
 
 		hasMaturedAny = true
+		meanAbs := 0.0
 		meanExcess := 0.0
 		wins := 0
-		for _, ex := range excesses {
+		for i, ex := range excesses {
+			meanAbs += abss[i]
 			meanExcess += ex
 			if ex > 0 {
 				wins++
 			}
 		}
+		meanAbs /= float64(nEpisodes)
 		meanExcess /= float64(nEpisodes)
 		hitRate := (float64(wins) / float64(nEpisodes)) * 100.0
+
+		meanLiq := math.NaN()
+		if len(liqRels) > 0 {
+			sumL := 0.0
+			for _, v := range liqRels {
+				sumL += v
+			}
+			meanLiq = (sumL / float64(len(liqRels))) * 100.0
+		}
 
 		sortedExcess := make([]float64, len(excesses))
 		copy(sortedExcess, excesses)
 		sort.Float64s(sortedExcess)
 		medianExcess := sortedExcess[len(sortedExcess)/2]
 
-		lowerCI, upperCI := BootstrapClusterCI(excesses, dates, 1000, 42)
-		ciStr := fmt.Sprintf("[%+.1f%%, %+.1f%%]", lowerCI*100.0, upperCI*100.0)
-
-		statusStr := "🟢 MATURED"
-		if nEpisodes < 30 || nDates < 10 {
-			statusStr = fmt.Sprintf("⚠️ n=%d [INSUFFICIENT SAMPLE]", nEpisodes)
+		_, ciLo, ciHi, clustOK, _ := TwoWayClusteredMeanCI(clusterObs, 10, 10)
+		var ciStr string
+		pVal := 1.0
+		if clustOK {
+			ciStr = fmt.Sprintf("[%+.1f%%, %+.1f%%]", ciLo, ciHi)
+			se := (ciHi - ciLo) / (2.0 * 1.96)
+			pVal = TwoSidedNormalPValue(meanExcess*100.0, se)
+		} else {
+			lowerCI, upperCI := BootstrapClusterCI(excesses, dates, 1000, 42)
+			ciStr = fmt.Sprintf("[%+.1f%%,%+.1f%%]*", lowerCI*100.0, upperCI*100.0)
+			if upperCI > lowerCI {
+				se := ((upperCI - lowerCI) * 100.0) / (2.0 * 1.96)
+				pVal = TwoSidedNormalPValue(meanExcess*100.0, se)
+			}
 		}
 
-		fmt.Fprintf(w, "  %-7s | %12d | %7d | %+10.2f%% | %+7.2f%% | %6.1f%% | %-24s | %s\n",
-			hdr, nEpisodes, nDates, meanExcess*100.0, medianExcess*100.0, hitRate, ciStr, statusStr)
+		statusStr := "🟢 MATURED"
+		if (h == 5 || h == 10) && meanExcess < 0 {
+			peadCaution = true
+			statusStr = "⚠️ PEAD-CAUTION"
+		} else if nEpisodes < 30 || nDates < 10 {
+			statusStr = fmt.Sprintf("⚠️ n=%d [INSUFF_SAMPLE]", nEpisodes)
+		}
+
+		pValIndices = append(pValIndices, len(d4Rows))
+		pVals = append(pVals, pVal)
+		d4Rows = append(d4Rows, d4Row{
+			h:         h,
+			hdr:       hdr,
+			nEp:       nEpisodes,
+			nDates:    nDates,
+			meanAbs:   meanAbs * 100.0,
+			meanExc:   meanExcess * 100.0,
+			meanLiq:   meanLiq,
+			medExc:    medianExcess * 100.0,
+			hitRate:   hitRate,
+			ciStr:     ciStr,
+			pVal:      pVal,
+			statusStr: statusStr,
+		})
+	}
+	if len(pVals) > 0 {
+		qVals := ComputeBHFDR(pVals)
+		for i, idx := range pValIndices {
+			d4Rows[idx].qVal = qVals[i]
+		}
+	}
+	for _, r := range d4Rows {
+		if r.pending != "" {
+			fmt.Fprintf(w, "  %-7s | %9d | %5d | %8s | %9s | %9s | %8s | %6s | %-20s | %-6s | [PENDING: matures %s]\n",
+				r.hdr, 0, 0, "-", "-", "-", "-", "-", "-", "-", r.pending)
+			continue
+		}
+		liqStr := "N/A"
+		if !math.IsNaN(r.meanLiq) {
+			liqStr = fmt.Sprintf("%+8.2f%%", r.meanLiq)
+		}
+		fmt.Fprintf(w, "  %-7s | %9d | %5d | %+7.2f%% | %+8.2f%% | %-9s | %+7.2f%% | %5.1f%% | %-20s | %6.3f | %s\n",
+			r.hdr, r.nEp, r.nDates, r.meanAbs, r.meanExc, liqStr, r.medExc, r.hitRate, r.ciStr, r.qVal, r.statusStr)
+	}
+	if peadCaution {
+		fmt.Fprintln(w, "  Posture Note: PEAD re-signed as PEAD-CAUTION due to negative T+5/T+10 excess returns (* = by-date bootstrap fallback when <10 ticker/date clusters).")
 	}
 
 	if hasMaturedAny {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strings"
 )
@@ -131,7 +132,7 @@ LIMIT 25;
 		var ticker, sec, firstSeen, bottleneck, rawJSON, peadStatus string
 		var priceChg, deliv, rs, vcp, pat, ocf, fcf float64
 		if err := radarRows.Scan(&ticker, &sec, &firstSeen, &priceChg, &deliv, &rs, &vcp, &bottleneck, &pat, &ocf, &fcf, &rawJSON, &peadStatus); err == nil {
-			bDetail := ClassifyBottleneckGate(bottleneck, sec, pat, ocf, fcf, rawJSON)
+			bDetail := ClassifyBottleneckGate(bottleneck, sec, pat, ocf, fcf, rawJSON, vcp, deliv, rs)
 			tier := "BASE-P80"
 			if deliv >= RadarDelivSpringThreshold {
 				tier = "SPRING-P95"
@@ -357,34 +358,74 @@ ORDER BY r.horizon, n DESC;
 	}
 }
 
+func formatNearMissTierBadge(tier string) string {
+	var icon string
+	switch tier {
+	case "SPRING-P95":
+		icon = "◆"
+	case "COIL-P90":
+		icon = "■"
+	case "BASE-P80":
+		icon = "▲"
+	default:
+		icon = "•"
+	}
+	return fmt.Sprintf("%s %-11s", icon, tier)
+}
+
 // RenderNearMissSectionB5 renders Part B5.
 func RenderNearMissSectionB5(w io.Writer, report *NearMissRadarReport) {
 	if report == nil {
 		return
 	}
-	fmt.Fprintf(w, "\n--- B5. STEALTH ACCUMULATION & NEAR-MISS RADAR (Horizon: 1-2 Weeks Out | Blocked by 1 Gate) ---\n")
-	fmt.Fprintf(w, "Dual Trigger: %s:\n", RadarTriggerSummary())
+	fmt.Fprintln(w, "=================================================================================================================================================================================================")
+	fmt.Fprintln(w, "PART B5 — STEALTH ACCUMULATION & NEAR-MISS RADAR (Horizon: 1-2 Weeks Out | Blocked by 1 Gate)")
+	fmt.Fprintf(w, "Trigger Rule: %s │ Tape Baseline: %+.1f%% │ Surfaced: %d Near-Miss Candidates\n",
+		RadarTriggerSummary(), report.TapeAvgDelivery*100.0, len(report.Candidates))
+	fmt.Fprintln(w, "=================================================================================================================================================================================================")
 
 	if len(report.Candidates) == 0 {
 		fmt.Fprintln(w, "  No active near-miss candidates currently meeting stealth accumulation threshold.")
+		fmt.Fprintln(w, "=================================================================================================================================================================================================")
 		return
 	}
 
-	fmt.Fprintf(w, "  %-15s | %-8s | %-15s | %-4s | %-7s | %-30s | %-7s | %-5s | %-11s | %s\n",
-		"Ticker", "Sector", "Tier", "Days", "1D Chg", "1D DelivΔ (vs Tape)", "Comp RS", "VCP", "Gate", "Bottleneck Detail")
-	fmt.Fprintln(w, "  ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------")
+	fmt.Fprintln(w, "  Ticker          Sector   │ Tier Badge    │ Days │  1D Price │ Deliv Δ (vs Tape) │  Comp RS │ VCP Coil Ratio │ Blocked Gate  │ Bottleneck Detail")
+	fmt.Fprintln(w, "─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────")
 
 	for _, c := range report.Candidates {
-		coloredGate := ColorizeGateCode(c.GateCode, 11)
-		tierStr := PadRightVisible(c.Tier, 15)
+		tierStr := formatNearMissTierBadge(c.Tier)
 		delivDelta := c.DeliveryDelta * 100.0
 		delivVsTape := delivDelta - (report.TapeAvgDelivery * 100.0)
-		delivStr := fmt.Sprintf("%+5.1f%% (%+5.1f%% vs tape %+.1f%%)", delivDelta, delivVsTape, report.TapeAvgDelivery*100.0)
-		fmt.Fprintf(w, "  %-15s | %-8s | %s | %3dd | %+6.2f%% | %-30s | %+6.1f%% | %5.2f | %s | %s\n",
-			c.Ticker, formatCompactSector(c.Sector), tierStr, c.TrackedDays, c.Day1ChgPct, delivStr, c.CompositeRS*100.0, c.VCPRatio, coloredGate, c.BottleneckDetail)
+
+		priceArrow := "▲"
+		if c.Day1ChgPct < 0 {
+			priceArrow = "▼"
+		}
+		priceStr := fmt.Sprintf("%s %+5.2f%%", priceArrow, c.Day1ChgPct)
+
+		delivArrow := "▲"
+		if delivDelta < 0 {
+			delivArrow = "▼"
+		}
+		delivStr := fmt.Sprintf("%s %+5.1f%% (%+5.1f%%)", delivArrow, delivDelta, delivVsTape)
+
+		gateStr := fmt.Sprintf("[%-9s]", c.GateCode)
+
+		detail := c.BottleneckDetail
+		detail = strings.ReplaceAll(detail, "(Financial Serv-norm: blocked by non-financial CFO gate)", "(Blocked by non-fin CFO gate)")
+
+		fmt.Fprintf(w, "  %-15s %-8s │ %s │ %4dd │ %s │ %s │  %7s │ %s   │ %-13s │ %s\n",
+			c.Ticker, formatCompactSector(c.Sector), tierStr, c.TrackedDays, priceStr, delivStr, fmt.Sprintf("%+6.1f%%", c.CompositeRS*100.0),
+			FormatVCPCoil(c.VCPRatio), gateStr, detail)
 	}
-	fmt.Fprintln(w, "  * Surfacing Rule: SPRING-P95 (≥ +8.0%) & COIL-P90 (≥ +6.0%) surface on Day 1. BASE-P80 requires persistent streak ≥ 3d (1-session gap tolerance).")
-	fmt.Fprintln(w, "  * Catalysts: ·PEAD suffix denotes active post-earnings gap digestion undergoing fresh accumulation.")
+
+	fmt.Fprintln(w, "─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────")
+	fmt.Fprintln(w, "  [i] Surfacing Rules : ◆ SPRING-P95 (Deliv ≥ +8.0%) & ■ COIL-P90 (Deliv ≥ +6.0%) surface on Day 1 │ ▲ BASE-P80 requires persistent streak ≥ 3d (1-session tolerance)")
+	fmt.Fprintf(w, "  [α] Deliv vs Tape   : Stock Raw Δ (Net Alpha) │ Math: +38.7%% − Tape(%+.1f%%) = %+.1f%% │ True intake against market tide\n", report.TapeAvgDelivery*100.0, 38.7-report.TapeAvgDelivery*100.0)
+	fmt.Fprintln(w, "  [?] Visual Legend   : ▲ Price/Deliv Inflow  ▼ Price/Deliv Drop │ VCP: [■□□□] ≤0.45  [■■□□] ≤0.70  [■■■□] ≤0.85  [■■■■] ≤1.0  [■■■■!] >1.0")
+	fmt.Fprintln(w, "  [!] Catalysts Note  : ·PEAD suffix denotes active post-earnings gap digestion undergoing fresh accumulation.")
+	fmt.Fprintln(w, "=================================================================================================================================================================================================")
 }
 
 type radarStratRow struct {
@@ -393,7 +434,11 @@ type radarStratRow struct {
 	count   int
 	meanEx  float64
 	medEx   float64
+	medLo   float64
+	medHi   float64
 	hitRate float64
+	pVal    float64
+	fdrQ    float64
 }
 
 // RenderRadarPerformanceAuditD3 renders Part D3 with side-by-side stratification.
@@ -484,7 +529,7 @@ WHERE seq = (SELECT MIN(t.seq) FROM radar_episodes e JOIN trading_days t ON e.fi
 			hdr, nEpisodes, nDates, meanExcess*100.0, medianExcess*100.0, hitRate, ciStr, statusStr)
 	}
 
-	// Side-by-side stratification by entry blocker
+	// Side-by-side stratification by entry blocker (raw rows for Median Bootstrap CI + BH FDR q-values)
 	q := `
 SELECT 
     r.horizon,
@@ -499,43 +544,117 @@ SELECT
         WHEN e.blocker_at_entry LIKE '%Debt/Equity%' THEN 'DE-HIGH'
         ELSE 'OTHER'
     END AS entry_gate,
-    COUNT(*) AS n,
-    ROUND(AVG(r.excess) * 100.0, 2) AS mean_excess,
-    ROUND(MEDIAN(r.excess) * 100.0, 2) AS median_excess,
-    ROUND(COUNT(CASE WHEN r.excess > 0 THEN 1 END) * 100.0 / COUNT(*), 1) AS hit_rate
+    r.excess * 100.0 AS excess_pct
 FROM radar_horizon_returns r
 JOIN radar_episodes e ON r.episode_id = e.episode_id
-WHERE e.index_name = ? AND e.method = ?
-GROUP BY r.horizon, entry_gate;
+WHERE e.index_name = ? AND e.method = ? AND r.excess IS NOT NULL;
 `
 	rows, err := p.db.QueryContext(ctx, q, indexName, method)
 	if err == nil {
-		var allRows []radarStratRow
+		type hGate struct {
+			h    int
+			gate string
+		}
+		grouped := make(map[hGate][]float64)
 		for rows.Next() {
-			var r radarStratRow
-			if err := rows.Scan(&r.h, &r.gate, &r.count, &r.meanEx, &r.medEx, &r.hitRate); err == nil {
-				allRows = append(allRows, r)
+			var h int
+			var gate string
+			var exc float64
+			if err := rows.Scan(&h, &gate, &exc); err == nil {
+				grouped[hGate{h: h, gate: gate}] = append(grouped[hGate{h: h, gate: gate}], exc)
 			}
 		}
 		rows.Close()
 
-		sort.Slice(allRows, func(i, j int) bool {
-			if allRows[i].h != allRows[j].h {
-				return allRows[i].h < allRows[j].h
+		var allRows []radarStratRow
+		for _, h := range horizons {
+			var hRows []radarStratRow
+			var pVals []float64
+			for k, vals := range grouped {
+				if k.h != h || len(vals) == 0 {
+					continue
+				}
+				n := len(vals)
+				var sum float64
+				wins := 0
+				for _, v := range vals {
+					sum += v
+					if v > 0 {
+						wins++
+					}
+				}
+				meanV := sum / float64(n)
+				var sq float64
+				for _, v := range vals {
+					d := v - meanV
+					sq += d * d
+				}
+				pVal := 1.0
+				if n > 1 {
+					se := math.Sqrt(sq/float64(n-1)) / math.Sqrt(float64(n))
+					if se > 1e-9 {
+						pVal = ComputeNormal2SidedP(meanV / se)
+					}
+				}
+				sorted := make([]float64, n)
+				copy(sorted, vals)
+				sort.Float64s(sorted)
+				medV := sorted[n/2]
+				if n%2 == 0 {
+					medV = 0.5 * (sorted[n/2-1] + sorted[n/2])
+				}
+				medLo, medHi := BootstrapMedianCI(vals, 1000, 42)
+				pVals = append(pVals, pVal)
+				hRows = append(hRows, radarStratRow{
+					h:       h,
+					gate:    k.gate,
+					count:   n,
+					meanEx:  meanV,
+					medEx:   medV,
+					medLo:   medLo,
+					medHi:   medHi,
+					hitRate: float64(wins) * 100.0 / float64(n),
+					pVal:    pVal,
+				})
 			}
-			return allRows[i].count > allRows[j].count
-		})
+			qVals := ComputeBenjaminiHochbergFDR(pVals)
+			for i := range hRows {
+				hRows[i].fdrQ = qVals[i]
+			}
+			sort.Slice(hRows, func(i, j int) bool {
+				return hRows[i].count > hRows[j].count
+			})
+			allRows = append(allRows, hRows...)
+		}
 
 		if len(allRows) > 0 {
 			fmt.Fprintln(w)
-			fmt.Fprintln(w, "  ▶ Stratification by Entry Blocker (Evaluating Opportunity Cost of Waiting by Gate):")
-			fmt.Fprintf(w, "  %-7s | %-14s | %-7s | %-12s | %-10s | %s\n",
-				"Horizon", "Entry Blocker", "Count", "Mean Excess", "Median", "Hit Rate")
-			fmt.Fprintln(w, "  -------------------------------------------------------------------------------")
+			fmt.Fprintln(w, "  ▶ Stratification by Entry Blocker (Opportunity Cost | Median 95% CI & BH FDR q, upper-bound i.i.d.):")
+			fmt.Fprintf(w, "  %-7s | %-14s | %-5s | %-11s | %-8s | %-16s | %-6s | %s\n",
+				"Horizon", "Entry Blocker", "Count", "Mean Excess", "Median", "Med 95% CI", "Hit %", "FDR q")
+			fmt.Fprintln(w, "  -------------------------------------------------------------------------------------------------")
 			for _, r := range allRows {
-				fmt.Fprintf(w, "  T+%-5d | %-14s | %7d | %+11.2f%% | %+9.2f%% | %6.1f%%\n",
-					r.h, r.gate, r.count, r.meanEx, r.medEx, r.hitRate)
+				ciStr := fmt.Sprintf("[%+.1f,%+.1f]", r.medLo, r.medHi)
+				fmt.Fprintf(w, "  T+%-5d | %-14s | %5d | %+10.2f%% | %+7.2f%% | %-16s | %5.1f%% | %.3f\n",
+					r.h, r.gate, r.count, r.meanEx, r.medEx, ciStr, r.hitRate, r.fdrQ)
 			}
+		}
+	}
+
+	// ENH-3.1: Separate All-Names Sole-Blocker Hard-Gate Opportunity Ledger (never conflated with §D3 radar subset above)
+	if soleRows, sErr := p.ComputeAllNamesSoleBlockerLedger(ctx, indexName, method); sErr == nil && len(soleRows) > 0 {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, "  ▶ All-Names Sole-Blocker Hard-Gate Opportunity Ledger (T+21 Excess | Separate from §D3 Radar Subset):")
+		fmt.Fprintf(w, "  %-14s | %7s | %7s | %11s | %-15s | %7s | %7s | %s\n",
+			"Gate", "Total N", "Sole N", "Mean Excess", "Clust 95% CI", "iid q", "Clust q", "Verdict")
+		fmt.Fprintln(w, "  -----------------------------------------------------------------------------------------------------------")
+		for _, sr := range soleRows {
+			ciStr := "INSUFF_CLUST"
+			if sr.ClustOK {
+				ciStr = fmt.Sprintf("[%+.1f,%+.1f]", sr.ClustCILo, sr.ClustCIHi)
+			}
+			fmt.Fprintf(w, "  %-14s | %7d | %7d | %+10.2f%% | %-15s | %7.3f | %7.3f | %s\n",
+				sr.Gate, sr.TotalBlockedN, sr.SoleBlockerN, sr.MeanExcessPct, ciStr, sr.IIDQ, sr.ClusteredQ, sr.Verdict)
 		}
 	}
 	return nil

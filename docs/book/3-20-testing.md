@@ -196,6 +196,18 @@ Following the test expansion on **September 27, 2026**, **100% of all runtime ap
 5. **Master YAML Configuration Invariant**:
    - [`pkg/config/defaults_yaml_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/config/defaults_yaml_test.go): Verifies that `config/defaults.yaml` loads and correctly populates all strategy parameters, market hours, TAM estimates, and governance thresholds.
 
+6. **AST Wall-Clock Guardrail & PIT Determinism**:
+   - [`pkg/stockpicker/pit_ast_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/stockpicker/pit_ast_test.go) (`TestNoWallClockCallsInEvaluation`): Static AST verification confirming zero `time.Now()` / `time.Since()` wall-clock calls remain in `stockpicker` evaluation paths.
+   - [`pkg/stockpicker/quarantine_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/stockpicker/quarantine_test.go) (`TestIsCandidateQuarantined`): Verifies canonical `DELIVERY_FLIGHT` ($D_0 \le -8.0\%$), `FACTOR_DROP_1D`, `FACTOR_BLEED_3D`, tight-coil/rebound exemptions, and fail-closed `UNVERIFIABLE` verdicts.
+
+7. **Report Integrity & Narrative Lint Shields**:
+   - [`pkg/pithistory/report_text_lint_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/report_text_lint_test.go): Blocks prohibited narrative tokens (`"demonstrates"`, `"clean distribution"`) in generated reports.
+   - [`pkg/pithistory/section_schema_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/section_schema_test.go): Validates that every `§`-prefixed section reference resolves to an existing report section (`§A1`–`§E8`).
+   - [`pkg/pithistory/eval_fallback_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/pithistory/eval_fallback_test.go): Ensures zero hardcoded fallback ticker literals appear in synthesis generators.
+
+8. **Zero-Weight Exit Order Shield**:
+   - [`pkg/csvloader/loader_test.go`](file:///Users/raghavgarg/Projects/myGo/mycase/pkg/csvloader/loader_test.go) (`TestHasExitHoldings`): Confirms `0.0000` weight exit rows are detected even when active holding count is zero, preventing skipped broker sell orders.
+
 ---
 
 ## 7. Integration Tests

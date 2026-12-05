@@ -1856,6 +1856,17 @@ func SelectTopNEarlyMultibaggerWithCooldown(
 			weeksInBase, _ = yfinance.CalculateBaseDurationWeeks(hist.Closes, hardFilters.MinProximity52WHigh)
 			rvolZ = yfinance.CalculateWinsorizedRVOLZScore(hist.Volumes, 5, 50, 4.0)
 		}
+
+		// Entry-only OVEREXT-DEFER gate: defer stretched new entries (Z > 1.5) before sector-cap sizing
+		// so remaining qualified names receive full allocation instead of splitting sector caps with deferred entries.
+		if !isExistingHolding && hist != nil && len(hist.Closes) > 0 {
+			closePx, sma20, atr10 := CalculateSMA20AndATR10(hist.Closes, hist.Opens)
+			if z, over := IsPivotOverextended(closePx, sma20, atr10); over {
+				tracker.RecordScoreThresholdDrop(t, fmt.Sprintf("OVEREXT-DEFER (Z %+.2f > +%.1f) [Raw Score: %.1f, Smoothed: %.1f]",
+					z, MaxEntryPivotZ, rawScore, smoothedScore))
+				continue
+			}
+		}
 		var settledDate time.Time
 		if len(smartHysteresis) > 0 {
 			if !smartHysteresis[0].AsOf.IsZero() {
@@ -1989,6 +2000,20 @@ func BaseDurationMultiplier(weeksInZone int) float64 {
 	default:
 		return 0.50
 	}
+}
+
+// MaxEntryPivotZ is the upper pivot Z-score threshold for new entries,
+// matching the PIVOT-OVEREXTENDED boundary.
+const MaxEntryPivotZ = 1.5
+
+// IsPivotOverextended evaluates whether (closePx - sma20) / atr10 exceeds MaxEntryPivotZ.
+// Fails open (0, false) if closePx <= 0, sma20 <= 0, or atr10 <= 0.
+func IsPivotOverextended(closePx, sma20, atr10 float64) (float64, bool) {
+	if closePx <= 0 || sma20 <= 0 || atr10 <= 0 {
+		return 0, false
+	}
+	z := (closePx - sma20) / atr10
+	return z, z > MaxEntryPivotZ
 }
 
 // CalculatePivotProximityDampener scores the entry timing relative to base formation.

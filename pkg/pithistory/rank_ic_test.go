@@ -2,6 +2,7 @@ package pithistory
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -716,5 +717,101 @@ ORDER BY s.ticker, t.seq DESC;
 					ticker, len(seqs), streak)
 			}
 		}
+	}
+}
+
+func TestStationaryBlockBootstrap_FDR_OLS(t *testing.T) {
+	// 1. Stationary block bootstrap determinism and positive signal detection
+	series := []float64{0.10, 0.12, 0.08, 0.11, 0.09, 0.13, 0.07, 0.10, 0.12, 0.11, 0.09, 0.10}
+	bt1, lo1, hi1, p1 := ComputeStationaryBlockBootstrap(series, 3, 1000, 42)
+	bt2, lo2, hi2, p2 := ComputeStationaryBlockBootstrap(series, 3, 1000, 42)
+	if bt1 != bt2 || lo1 != lo2 || hi1 != hi2 || p1 != p2 {
+		t.Fatalf("expected deterministic bootstrap output for identical seed")
+	}
+	if bt1 <= 2.0 || lo1 <= 0 || p1 >= 0.05 {
+		t.Errorf("expected strong positive signal in bootstrap, got bootT=%.2f CI=[%.4f,%.4f] p=%.4f", bt1, lo1, hi1, p1)
+	}
+
+	// 2. BH FDR step-up monotonicity
+	q := ComputeBenjaminiHochbergFDR([]float64{0.001, 0.04, 0.50})
+	if len(q) != 3 || q[0] > 0.004 || q[1] > 0.07 || q[2] != 0.50 {
+		t.Errorf("unexpected BH FDR q-values: %v", q)
+	}
+
+	// 3. Median bootstrap CI bounds
+	medLo, medHi := BootstrapMedianCI([]float64{1, 2, 3, 4, 5, 6, 7}, 500, 42)
+	if medLo > 4.0 || medHi < 4.0 {
+		t.Errorf("expected median CI to bracket 4.0, got [%.2f, %.2f]", medLo, medHi)
+	}
+
+	// 4. 5-factor OLS solver sanity check
+	var feats [5][]float64
+	target := make([]float64, 20)
+	for i := 0; i < 20; i++ {
+		x0 := float64(i)
+		x1 := float64((i * 3) % 7)
+		x2 := float64((i * 5) % 11)
+		x3 := float64((i * 7) % 13)
+		x4 := float64((i * 2) % 5)
+		feats[0] = append(feats[0], x0)
+		feats[1] = append(feats[1], x1)
+		feats[2] = append(feats[2], x2)
+		feats[3] = append(feats[3], x3)
+		feats[4] = append(feats[4], x4)
+		target[i] = 2.0*x0 - 1.0*x1 + 0.5*x2
+	}
+	b, ok := fitOLS5(feats, target)
+	if !ok {
+		t.Fatalf("expected fitOLS5 to succeed")
+	}
+	if b[0] <= 0 || b[1] >= 0 || b[2] <= 0 {
+		t.Errorf("unexpected OLS signs: %v", b)
+	}
+}
+
+func TestComputeRVOLShadowAblation(t *testing.T) {
+	db := setupPaperLedgerTestDB(t)
+	ctx := context.Background()
+	sqlDB := db.db
+
+	// Seed 2 trading days (start + exit, horizon=1)
+	if _, err := sqlDB.ExecContext(ctx, `
+		INSERT INTO trading_days (seq, d) VALUES (1, '2026-11-20'), (2, '2026-11-21');
+		INSERT INTO pit_runs (as_of_date, index_name, method, regime_multiplier, total_constituents, stage1_survivors, selected_count, hurdle_raw_pts, created_at)
+		VALUES ('2026-11-20', 'niftytotalmarket', 'earlymb', 0.80, 100, 16, 1, 30.0, CURRENT_TIMESTAMP);
+	`); err != nil {
+		t.Fatalf("seed trading_days/pit_runs: %v", err)
+	}
+
+	for i := 1; i <= 16; i++ {
+		tk := fmt.Sprintf("NSE:STK%02d", i)
+		score := float64(10 + i*2)
+		rvolZ := 0.2
+		ret := 0.01 * float64(i)
+		if i > 12 {
+			// Exhaustion spike candidates (Z > 0.5) with negative returns
+			rvolZ = 1.8
+			ret = -0.05
+		}
+		if _, err := sqlDB.ExecContext(ctx, `INSERT INTO prices (ticker, date, close) VALUES (?, '2026-11-20', 100.0), (?, '2026-11-21', ?)`, tk, tk, 100.0*(1.0+ret)); err != nil {
+			t.Fatalf("insert price %s: %v", tk, err)
+		}
+		if _, err := sqlDB.ExecContext(ctx, `
+			INSERT INTO pit_candidate_scores (as_of_date, index_name, method, ticker, sector, passed_stage1, raw_score, smoothed_score, effective_score, rvol_z_score)
+			VALUES ('2026-11-20', 'niftytotalmarket', 'earlymb', ?, 'Industrials', true, ?, ?, ?, ?)
+		`, tk, score, score, score, rvolZ); err != nil {
+			t.Fatalf("insert cand %s: %v", tk, err)
+		}
+	}
+
+	rep, err := db.ComputeRVOLShadowAblation(ctx, "niftytotalmarket", "earlymb", 1)
+	if err != nil {
+		t.Fatalf("ComputeRVOLShadowAblation failed: %v", err)
+	}
+	if rep == nil || rep.DatesEvaluated != 1 {
+		t.Fatalf("expected 1 evaluated date, got %+v", rep)
+	}
+	if rep.VetoedIC <= rep.BaselineIC || rep.AvgRetVetoedPct <= rep.AvgRetAllPct {
+		t.Errorf("expected RVOL Z<=0.50 exhaustion veto to improve IC and AvgRet, got %+v", rep)
 	}
 }

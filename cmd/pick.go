@@ -187,14 +187,14 @@ func pickOptsFromCmd(c *cli.Command) *stockpicker.Options {
 
 	rangeStr := c.String("range")
 	if rangeStr == "" {
-		rangeStr = defaults.Range
-	}
-	if rangeStr == "" {
 		if method == "earlymb" || method == "early_multibagger" {
 			rangeStr = "1y"
 		} else {
-			rangeStr = "3mo"
+			rangeStr = defaults.Range
 		}
+	}
+	if rangeStr == "" {
+		rangeStr = "3mo"
 	}
 	rangeStr = strings.ToLower(strings.TrimSpace(rangeStr))
 	if rangeStr == "1yr" || rangeStr == "1year" {

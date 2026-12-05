@@ -51,6 +51,10 @@ var (
 //   CF-NORM   : negative OCF is NORMAL for this business model (lenders, developers)
 //   CF-NODATA : cash flow statement didn't parse (e.g. insurers) — not a real signal
 func classifyCashFlow(pat, ocf, fcf float64, sector string) BottleneckDetail {
+	return classifyCashFlowWithContext(pat, ocf, fcf, sector, "")
+}
+
+func classifyCashFlowWithContext(pat, ocf, fcf float64, sector string, rawJSON string, metrics ...float64) BottleneckDetail {
 	conciseSec := formatConciseSector(sector)
 	switch {
 	case pat < 0:
@@ -66,10 +70,11 @@ func classifyCashFlow(pat, ocf, fcf float64, sector string) BottleneckDetail {
 			Proximity: "No CFO",
 		}
 	case isLenderOrDeveloper(sector):
+		reliefFailReason, prox := evaluateSectorReliefFailure(sector, pat, rawJSON, metrics...)
 		return BottleneckDetail{
 			Code:      "CF-SECTOR",
-			Detail:    fmt.Sprintf("PAT ₹%.1fCr, CFO %+.1fCr (%s-norm: blocked by non-financial CFO gate)", pat/1e7, ocf/1e7, conciseSec),
-			Proximity: "Sector Norm",
+			Detail:    fmt.Sprintf("PAT ₹%.1fCr, CFO %+.1fCr (%s)", pat/1e7, ocf/1e7, reliefFailReason),
+			Proximity: prox,
 		}
 	default:
 		ratioStr := "0.00x"
@@ -85,6 +90,75 @@ func classifyCashFlow(pat, ocf, fcf float64, sector string) BottleneckDetail {
 			Proximity: fmt.Sprintf("%.2fx CFO gap", gap),
 		}
 	}
+}
+
+func evaluateSectorReliefFailure(sector string, pat float64, rawJSON string, metrics ...float64) (string, string) {
+	conciseSec := formatConciseSector(sector)
+	vcp := 0.0
+	deliv := 0.0
+	rs := 0.0
+	hasVCP := false
+	hasDeliv := false
+	hasRS := false
+	if len(metrics) > 0 {
+		vcp = metrics[0]
+		hasVCP = true
+	}
+	if len(metrics) > 1 {
+		deliv = metrics[1]
+		hasDeliv = true
+	}
+	if len(metrics) > 2 {
+		rs = metrics[2]
+		hasRS = true
+	}
+
+	var f yfinance.Fundamentals
+	if rawJSON != "" {
+		_ = json.Unmarshal([]byte(rawJSON), &f)
+	}
+
+	effROE := f.ROE
+	if effROE <= 0 && f.NetIncome > 0 && f.PBRatio > 0 && f.MarketCap > 0 {
+		equity := f.MarketCap / f.PBRatio
+		if equity > 0 {
+			effROE = f.NetIncome / equity
+		}
+	}
+
+	// 1. Delivery Outflow / Negative delivery
+	if hasDeliv && deliv < 0.0 {
+		return fmt.Sprintf("Relief fail: Deliv %+.1f%% < 0%%", deliv*100.0), fmt.Sprintf("%.1f%% Deliv", math.Abs(deliv)*100.0)
+	}
+
+	// 2. Loose VCP Ratio (> 1.25)
+	if hasVCP && vcp > 1.25 {
+		return fmt.Sprintf("Relief fail: VCP %.2f > 1.25", vcp), fmt.Sprintf("%.2f VCP", vcp-1.25)
+	}
+
+	// 3. Negative relative strength (Comp RS <= 0.0)
+	if hasRS && rs <= 0.0 {
+		return fmt.Sprintf("Relief fail: Comp RS %+.1f%% <= 0%%", rs*100.0), fmt.Sprintf("%.1f%% RS", math.Abs(rs)*100.0)
+	}
+
+	// 4. Sub-threshold ROE for Financial Services (< 12.0%)
+	isFin := strings.Contains(strings.ToLower(sector), "finan") || strings.Contains(strings.ToLower(sector), "bank")
+	if isFin && effROE > 0 && effROE < 0.12 {
+		gap := (0.12 - effROE) * 100.0
+		return fmt.Sprintf("Relief fail: ROE %.1f%% < 12.0%%", effROE*100.0), fmt.Sprintf("%.1fpt ROE", gap)
+	}
+	if isFin && effROE <= 0 && rawJSON != "" {
+		return "Relief fail: ROE unreported or <= 0%", "Sector Norm"
+	}
+
+	// 5. Negative Net Income for Real Estate
+	isRealty := strings.Contains(strings.ToLower(sector), "real estate") || strings.Contains(strings.ToLower(sector), "realty")
+	if isRealty && (f.NetIncome <= 0 && pat <= 0) && rawJSON != "" {
+		return "Relief fail: Net loss", "Sector Norm"
+	}
+
+	// Fallback when no relief criteria violated or no metrics/JSON provided
+	return fmt.Sprintf("%s-norm: blocked by non-financial CFO gate", conciseSec), "Sector Norm"
 }
 
 func isLenderOrDeveloper(sector string) bool {
@@ -164,6 +238,12 @@ func classifyROCE(rocePct float64) BottleneckDetail {
 	gap := floor - rocePct
 	prox := fmt.Sprintf("%.1fpt ROCE gap", gap)
 	switch {
+	case rocePct >= floor:
+		return BottleneckDetail{
+			Code:      "ROCE-PASS",
+			Detail:    fmt.Sprintf("ROCE %.1f%% (>= %.1f%% floor)", rocePct, floor),
+			Proximity: "0.0pt ROCE gap",
+		}
 	case rocePct >= 10.0:
 		return BottleneckDetail{
 			Code:      "ROCE-BORDER",
@@ -349,7 +429,7 @@ func classifyBaseDuration(weeks int) BottleneckDetail {
 // ----------------------------------------------------------------------------
 // DISPATCH: ClassifyBottleneckGate
 // ----------------------------------------------------------------------------
-func ClassifyBottleneckGate(reason, sector string, pat, ocf, fcf float64, rawJSON string) BottleneckDetail {
+func ClassifyBottleneckGate(reason, sector string, pat, ocf, fcf float64, rawJSON string, metrics ...float64) BottleneckDetail {
 	r := strings.TrimSpace(reason)
 	if r == "" || strings.EqualFold(r, "Stage-1 Qualified") || strings.Contains(r, "Qualified") {
 		return BottleneckDetail{Code: "CLEARED", Detail: "Stage-1 Qualified", Proximity: "CLEARED"}
@@ -357,7 +437,7 @@ func ClassifyBottleneckGate(reason, sector string, pat, ocf, fcf float64, rawJSO
 
 	// 1. Cash Flow Quality
 	if strings.Contains(r, "Cash Flow Quality") || strings.Contains(r, "Operating/Free Cash Flow") {
-		return classifyCashFlow(pat, ocf, fcf, sector)
+		return classifyCashFlowWithContext(pat, ocf, fcf, sector, rawJSON, metrics...)
 	}
 
 	// 2. DSO Deterioration
@@ -555,6 +635,17 @@ func FormatGateProximityDelta(bCurr, bPrev BottleneckDetail, pctGain float64) st
 			}
 		}
 		return PadVisible(fmt.Sprintf("%.1fptF", gap), 11)
+	}
+	if bCurr.Code == "CF-SECTOR" {
+		if strings.Contains(bCurr.Proximity, "ROE") && hasGap {
+			return PadVisible(fmt.Sprintf("%.1fptF", gap), 11)
+		}
+		if strings.Contains(bCurr.Proximity, "VCP") && hasGap {
+			return PadVisible(fmt.Sprintf("%.2fP", gap), 11)
+		}
+		if strings.Contains(bCurr.Proximity, "Deliv") && hasGap {
+			return PadVisible(fmt.Sprintf("%.1f%%P", gap), 11)
+		}
 	}
 	if (strings.HasPrefix(bCurr.Code, "ROCE") || strings.HasPrefix(bCurr.Code, "ROE")) && hasGap {
 		return PadVisible(fmt.Sprintf("%.1fptF", gap), 11)
@@ -889,6 +980,22 @@ func ClassifyVelocityPattern(sT0, sT1, sT2 float64, delta1D, delta3D *float64, v
 
 	// 7. Genuinely flat, low-volatility coiling
 	return "COILING"
+}
+
+// FormatVCPCoil formats the VCP ratio with a 4-block visual contraction gauge and fixed 13-cell width.
+func FormatVCPCoil(vcp float64) string {
+	switch {
+	case vcp <= 0.45:
+		return fmt.Sprintf("[■□□□]  %5.2f", vcp)
+	case vcp <= 0.70:
+		return fmt.Sprintf("[■■□□]  %5.2f", vcp)
+	case vcp <= 0.85:
+		return fmt.Sprintf("[■■■□]  %5.2f", vcp)
+	case vcp <= 1.00:
+		return fmt.Sprintf("[■■■■]  %5.2f", vcp)
+	default:
+		return fmt.Sprintf("[■■■■!] %5.2f", vcp)
+	}
 }
 
 // ColorizeLaunchpadState formats the launchpad state code with ANSI colors

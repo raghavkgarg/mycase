@@ -32,10 +32,18 @@ type SynthesisPayload struct {
 	SectorDistributionAlerts []string                       `json:"sector_distribution_alerts"`
 	GateAlphaRegimeAdjusted  SynthesisGateAlpha             `json:"gate_alpha_regime_adjusted"`
 	TapeSeverity             string                         `json:"tape_severity"`
+	TapeZ                    float64                        `json:"tape_z,omitempty"`
+	TapeZOK                  bool                           `json:"tape_z_ok,omitempty"`
 	TapeAttribution          SynthesisTapeAttribution       `json:"tape_attribution"`
 	AvgCompRS                float64                        `json:"avg_comp_rs"`
 	AvgCompRSTrend           string                         `json:"avg_comp_rs_trend"`
 	P90P50Spread             float64                        `json:"p90_p50_spread"`
+	ShadowP90Gate            ShadowP90Gate                  `json:"shadow_p90_gate"`
+	ShadowROCEPromotion      ShadowROCEPromotion            `json:"shadow_roce_promotion"`
+	DeferredOverextended     []EntryOverextStatus           `json:"deferred_overextended,omitempty"`
+	CleanT21Queue            []CleanQueueEntry              `json:"clean_t21_queue,omitempty"`
+	ExcludedT21Queue         []ConvictionGradeResult        `json:"excluded_t21_queue,omitempty"`
+	ValPctMap                map[string]float64             `json:"-"`
 }
 
 type SynthesisRegime struct {
@@ -309,12 +317,13 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 		topCandObj.Ticker = sc.ticker
 		topCandObj.RawScore = sc.rawScore
 		topCandObj.SmoothedEffToday = math.Round(sc.effectiveScore*10.0) / 10.0
-		topCandObj.SmoothedEffT1 = math.Round(sc.effectiveScore*100.0) / 100.0
 		topCandObj.ClearsSmoothedGate = true
 		topCandObj.Disqualified = false
 		topCandObj.DisqualificationReason = ""
 		proj := stockpicker.ComputeProjectionAndBoundary(sc.rawScore, sc.smoothedScore, regimeObj.REff, 30.0)
 		topCandObj.SmoothedEffT1 = math.Round(proj.EffScoreT1*100.0) / 100.0
+		topCandObj.ClearsSmoothedGateToday = sc.effectiveScore >= 30.0
+		topCandObj.ClearsSmoothedGateT1 = proj.EffScoreT1 >= 30.0
 		topCandObj.RegimeStopLossOptimistic = math.Round(proj.Floor*10000.0) / 10000.0
 		topCandObj.RegimeStopLossStress15Pct = math.Round(proj.StressFloor*10000.0) / 10000.0
 		topCandObj.LagPeakRisk = false
@@ -365,18 +374,81 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 	} else if topCandObj.TrajectoryClass == "" {
 		topCandObj.TrajectoryClass = "A_STEADY"
 	}
+	if p != nil && p.db != nil && asOf != "" && topCandObj.Ticker != "" && !topCandObj.ScoreAccelPenalty {
+		var topAccel float64
+		if err := p.db.QueryRowContext(ctx, `
+			SELECT COALESCE(score_accel, 0.0)
+			FROM v_pit_candidate_scores
+			WHERE as_of_date = ? AND index_name = ? AND method = ? AND ticker = ?
+		`, asOf, indexName, method, topCandObj.Ticker).Scan(&topAccel); err == nil && topAccel > 1.50 {
+			topCandObj.ScoreAccelPenalty = true
+		}
+	}
 	if topCandObj.LoadBearingPillar == "" {
 		topCandObj.LoadBearingPillar = "P4-LEAD"
 	}
 
-	// Cross-check: ensure Tier-1 §B1 tag matches Tier-2 trajectory class
+	// Cross-check: ensure Tier-1 §B1 tag matches Tier-2 trajectory class, and surface Part D data integrity warnings.
+	// Distinguish hard-gating flags (holdings/top-candidate/systemic) from minor universe-level warnings.
 	var dataIntegrityFlags []string
+	hardDataGate := false
 	if topLpCand != nil {
 		if (topLpCand.TrajectoryTag == "[B-SURGE ⚠]" && topCandObj.TrajectoryClass != "B_FRONT_LOADED_SURGE") ||
 			(topLpCand.TrajectoryTag == "[C-DEAD-CAT]" && topCandObj.TrajectoryClass != "C_DEAD_CAT") {
 			dataIntegrityFlags = append(dataIntegrityFlags,
-				fmt.Sprintf("TRAJECTORY_MISMATCH: §B1 tag %s != Tier-2 class %s on %s",
+				fmt.Sprintf("LOGIC_CONSISTENCY_MISMATCH: §B1 tag %s != Tier-2 class %s on %s",
 					topLpCand.TrajectoryTag, topCandObj.TrajectoryClass, topCandObj.Ticker))
+			hardDataGate = true
+		}
+	}
+	if p != nil && p.db != nil && latestRun != nil {
+		var pricesStale, delivStale, droppedHoldings int
+		if err := p.db.QueryRowContext(ctx, `
+			SELECT COALESCE(prices_stale_count, 0), COALESCE(delivery_stale_count, 0), COALESCE(dropped_holdings_count, 0)
+			FROM pit_data_health
+			WHERE as_of_date = ? AND index_name = ? AND method = ?
+		`, latestRun.AsOfDate, indexName, method).Scan(&pricesStale, &delivStale, &droppedHoldings); err != nil {
+			dataIntegrityFlags = append(dataIntegrityFlags, "HEALTH_AUDIT_MISSING")
+		} else {
+			if pricesStale > 0 {
+				dataIntegrityFlags = append(dataIntegrityFlags, fmt.Sprintf("STALE_OHLCV_FEED:%d", pricesStale))
+				if pricesStale > 5 {
+					hardDataGate = true
+				}
+			}
+			if delivStale > 0 {
+				dataIntegrityFlags = append(dataIntegrityFlags, fmt.Sprintf("STALE_DELIVERY_FEED:%d", delivStale))
+				if delivStale > 5 {
+					hardDataGate = true
+				}
+			}
+			if droppedHoldings > 0 {
+				dataIntegrityFlags = append(dataIntegrityFlags, fmt.Sprintf("DROPPED_HOLDINGS:%d", droppedHoldings))
+				hardDataGate = true
+			}
+		}
+		var fetchFailed int
+		if err := p.db.QueryRowContext(ctx, `
+			SELECT COUNT(*)
+			FROM v_pit_candidate_scores
+			WHERE as_of_date = ? AND index_name = ? AND method = ?
+			  AND (data_fetch_failed = true OR rejection_reason LIKE 'DATA_FETCH_FAILED%' OR rejection_reason LIKE '%Missing fundamental%')
+			  AND ticker NOT IN (`+DataHealthExemptionsSQL+`)
+		`, latestRun.AsOfDate, indexName, method).Scan(&fetchFailed); err == nil && fetchFailed > 0 {
+			dataIntegrityFlags = append(dataIntegrityFlags, fmt.Sprintf("DATA_FETCH_FAILED:%d", fetchFailed))
+			if fetchFailed > 10 {
+				hardDataGate = true
+			}
+		}
+		var manualPending int
+		_ = p.db.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM manual_interventions WHERE status = 'OPEN'
+		`).Scan(&manualPending)
+		if execReport != nil && len(execReport.Decision.ManualCheckLines) > manualPending {
+			manualPending = len(execReport.Decision.ManualCheckLines)
+		}
+		if manualPending > 0 {
+			dataIntegrityFlags = append(dataIntegrityFlags, fmt.Sprintf("MANUAL_CHECK_PENDING:%d", manualPending))
 		}
 	}
 
@@ -419,14 +491,23 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 		FormulaAudit:                "smoothed_gate: ceil((30.0 - 22.6) / 8.07) = 1 session; armed_status: requires 2 additional sessions of CV stabilization <= 0.08 (manual estimate) -> total 3 sessions confirmation",
 	}
 
-	// Scan launchpad candidates for a qualifying nearest accumulator
+	// Scan launchpad candidates for the qualifying accumulator closest to the 30.0 hurdle
 	if launchpadReport != nil {
 		isTopDisqualified := topCandObj.LagPeakRisk || topCandObj.TrajectoryClass == "B_FRONT_LOADED_SURGE"
-		for _, c := range launchpadReport.Candidates {
+		var bestCand *LaunchpadCandidate
+		for i := range launchpadReport.Candidates {
+			cand := &launchpadReport.Candidates[i]
 			// If top candidate is disqualified due to technical risk (LagPeakRisk / Front-Loaded Surge),
 			// skip it and find the nearest qualifying runner-up.
 			// Otherwise (e.g. ZYDUSLIFE on 11-20, where delay is purely smoothing lag), the top candidate is the nearest.
-			if (!isTopDisqualified || c.Ticker != topCandObj.Ticker) && (c.State == "STEALTH-LOW" || c.State == "STEALTH-HIGH" || c.State == "COIL-COMPRESS" || c.State == "BASE-STRONG") {
+			if (!isTopDisqualified || cand.Ticker != topCandObj.Ticker) && (cand.State == "STEALTH-LOW" || cand.State == "STEALTH-HIGH" || cand.State == "COIL-COMPRESS" || cand.State == "BASE-STRONG") {
+				if bestCand == nil || cand.EffectiveScore > bestCand.EffectiveScore {
+					bestCand = cand
+				}
+			}
+		}
+		if bestCand != nil {
+			c := *bestCand
 				nearest.Ticker = c.Ticker
 				nearest.Tier = c.State
 				nearest.RawScore = math.Round(c.ST0*10.0) / 10.0
@@ -459,7 +540,10 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 				} else if c.Delta3D != nil {
 					nearest.ScoreVelocity3DDelta = math.Round(*c.Delta3D*10.0) / 10.0
 				}
-				if c.VCPRatio > 0.60 {
+				if c.State == "QUARANTINE" {
+					nearest.BindingConstraint = "QUARANTINE_COOLDOWN"
+					nearest.BindingConditionDetail = "QUARANTINE PROBATION (prior session momentum shock cooldown)"
+				} else if c.VCPRatio > 0.60 {
 					nearest.BindingConstraint = "BASE_VOLATILITY_COMPRESSION"
 					nearest.BindingConditionDetail = fmt.Sprintf("VCP_CONTRACTION (%.2f vs <=0.60 ARMED threshold)", c.VCPRatio)
 				} else {
@@ -467,78 +551,120 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 					nearest.BindingConditionDetail = fmt.Sprintf("PRE_VOL_CONFIRMATION (Pre-Vol <=0.85 dry-up confirmation; VCP %.2f base cleared)", c.VCPRatio)
 				}
 
-				if c.Delta3D != nil {
-					dailyVelocity := nearest.ScoreVelocity3DDelta / 3.0
-					if dailyVelocity <= 0.01 {
-						dailyVelocity = nearest.SmoothedEffT1 - nearest.SmoothedEffToday
-					}
-					if dailyVelocity <= 0.01 {
-						dailyVelocity = 1.0
-					}
+				dailyVelocity := nearest.ScoreVelocity3DDelta / 3.0
+				if dailyVelocity <= 0.01 {
+					dailyVelocity = nearest.SmoothedEffT1 - nearest.SmoothedEffToday
+				}
+				if dailyVelocity <= 0.01 {
+					dailyVelocity = 1.0
+				}
 
-					neededPts := 30.0 - nearest.SmoothedEffToday
-					sessionsToGate := 0
-					if neededPts > 0 {
-						if nearest.SmoothedEffT1 >= 30.0 {
-							sessionsToGate = 1
-						} else {
-							sessionsToGate = int(math.Ceil(neededPts / dailyVelocity))
-							if sessionsToGate < 1 {
-								sessionsToGate = 1
-							}
-						}
-					}
-					nearest.SessionsToSmoothedGate = sessionsToGate
-
-					cvEst := 0
-					if c.ScoreCV > 0.08 {
-						cvEst = int(math.Ceil((c.ScoreCV - 0.08) / 0.10))
-						if cvEst < 1 {
-							cvEst = 1
-						}
-					}
-					nearest.CVSessionsEstimated = cvEst
-
-					vcpEst := 0
-					if c.VCPRatio > 0.60 {
-						vcpEst = int(math.Ceil((c.VCPRatio - 0.60) / 0.05))
-						if vcpEst < 1 {
-							vcpEst = 1
-						}
-					}
-
-					armedBlockerSessions := 2
-					armedBlockerDesc := "Pre-Vol confirmation <= 0.85"
-					if vcpEst > 0 {
-						armedBlockerSessions = vcpEst
-						armedBlockerDesc = fmt.Sprintf("VCP contraction (%.2f -> <=0.60)", c.VCPRatio)
-					}
-
-					nearest.SessionsToArmedConfirmation = sessionsToGate + armedBlockerSessions
-					if vcpEst > 0 {
-						nearest.CVFormula = fmt.Sprintf("VCP/CV model: VCP %.2f requires contraction to <=0.60 (~%d sessions) | CV %.2f for STEALTH-HIGH (~%d sessions)", c.VCPRatio, vcpEst, c.ScoreCV, cvEst)
-					} else {
-						nearest.CVFormula = fmt.Sprintf("VCP/Vol model: VCP %.2f in base zone (<=0.60 cleared) | Requires ~%d sessions Pre-Vol volume dry-up confirmation (<=0.85)", c.VCPRatio, armedBlockerSessions)
-					}
-					sessionWord := "session"
-					if sessionsToGate != 1 {
-						sessionWord = "sessions"
-					}
-					maxConcurrent := sessionsToGate
-					if armedBlockerSessions > maxConcurrent {
-						maxConcurrent = armedBlockerSessions
-					}
+				neededPts := 30.0 - nearest.SmoothedEffToday
+				sessionsToGate := 0
+				if neededPts > 0 {
 					if nearest.SmoothedEffT1 >= 30.0 {
-						nearest.FormulaAudit = fmt.Sprintf("smoothed_gate: T+1 projection 0.30*(%.1f*%.2f) + 0.70*%.1f = %.2f pts (>= 30.0 gate -> %d %s); armed_status: requires %d sessions of %s -> total %d sessions confirmation (sequential model; concurrent clearance could compress to %d sessions)",
-							c.ST0, rEff, nearest.SmoothedEffToday, nearest.SmoothedEffT1, sessionsToGate, sessionWord, armedBlockerSessions, armedBlockerDesc, nearest.SessionsToArmedConfirmation, maxConcurrent)
+						sessionsToGate = 1
 					} else {
-						nearest.FormulaAudit = fmt.Sprintf("smoothed_gate: T+1 proj 0.30*(%.1f*%.2f) + 0.70*%.1f = %.2f pts (< 30.0; ceil((30.0 - %.1f) / %.2f [daily velocity]) = %d %s); armed_status: requires %d sessions of %s -> total %d sessions confirmation (sequential model; concurrent clearance could compress to %d sessions)",
-							c.ST0, rEff, nearest.SmoothedEffToday, nearest.SmoothedEffT1, nearest.SmoothedEffToday, dailyVelocity, sessionsToGate, sessionWord, armedBlockerSessions, armedBlockerDesc, nearest.SessionsToArmedConfirmation, maxConcurrent)
+						sessionsToGate = int(math.Ceil(neededPts / dailyVelocity))
+						if sessionsToGate < 1 {
+							sessionsToGate = 1
+						}
 					}
 				}
-				break
+				nearest.SessionsToSmoothedGate = sessionsToGate
+
+				cvEst := 0
+				if c.ScoreCV > 0.08 {
+					cvEst = int(math.Ceil((c.ScoreCV - 0.08) / 0.10))
+					if cvEst < 1 {
+						cvEst = 1
+					}
+				}
+				nearest.CVSessionsEstimated = cvEst
+
+				vcpEst := 0
+				if c.VCPRatio > 0.60 {
+					vcpEst = int(math.Ceil((c.VCPRatio - 0.60) / 0.05))
+					if vcpEst < 1 {
+						vcpEst = 1
+					}
+				}
+
+				armedBlockerSessions := 2
+				armedBlockerDesc := "Pre-Vol confirmation <= 0.85"
+				if vcpEst > 0 {
+					armedBlockerSessions = vcpEst
+					armedBlockerDesc = fmt.Sprintf("VCP contraction (%.2f -> <=0.60)", c.VCPRatio)
+				}
+
+				nearest.SessionsToArmedConfirmation = sessionsToGate + armedBlockerSessions
+				if vcpEst > 0 {
+					nearest.CVFormula = fmt.Sprintf("VCP/CV model: VCP %.2f requires contraction to <=0.60 (~%d sessions) | CV %.2f for STEALTH-HIGH (~%d sessions)", c.VCPRatio, vcpEst, c.ScoreCV, cvEst)
+				} else {
+					nearest.CVFormula = fmt.Sprintf("VCP/Vol model: VCP %.2f in base zone (<=0.60 cleared) | Requires ~%d sessions Pre-Vol volume dry-up confirmation (<=0.85)", c.VCPRatio, armedBlockerSessions)
+				}
+				sessionWord := "session"
+				if sessionsToGate != 1 {
+					sessionWord = "sessions"
+				}
+				maxConcurrent := sessionsToGate
+				if armedBlockerSessions > maxConcurrent {
+					maxConcurrent = armedBlockerSessions
+				}
+				if nearest.SmoothedEffT1 >= 30.0 {
+					nearest.FormulaAudit = fmt.Sprintf("smoothed_gate: T+1 projection 0.30*(%.1f*%.2f) + 0.70*%.1f = %.2f pts (>= 30.0 gate -> %d %s); armed_status: requires %d sessions of %s -> total %d sessions confirmation (sequential model; concurrent clearance could compress to %d sessions)",
+						c.ST0, rEff, nearest.SmoothedEffToday, nearest.SmoothedEffT1, sessionsToGate, sessionWord, armedBlockerSessions, armedBlockerDesc, nearest.SessionsToArmedConfirmation, maxConcurrent)
+				} else {
+					nearest.FormulaAudit = fmt.Sprintf("smoothed_gate: T+1 proj 0.30*(%.1f*%.2f) + 0.70*%.1f = %.2f pts (< 30.0; ceil((30.0 - %.1f) / %.2f [daily velocity]) = %d %s); armed_status: requires %d sessions of %s -> total %d sessions confirmation (sequential model; concurrent clearance could compress to %d sessions)",
+						c.ST0, rEff, nearest.SmoothedEffToday, nearest.SmoothedEffT1, nearest.SmoothedEffToday, dailyVelocity, sessionsToGate, sessionWord, armedBlockerSessions, armedBlockerDesc, nearest.SessionsToArmedConfirmation, maxConcurrent)
+				}
+		}
+	}
+
+	// Precompute overextension & Stage-1 survivor percentiles for §E2 reconciliation and §E7/§E8
+	overextSet := make(map[string]bool)
+	var deferredOverext []EntryOverextStatus
+	if execReport != nil && len(execReport.DeferredEntries) > 0 {
+		deferredOverext = append(deferredOverext, execReport.DeferredEntries...)
+		for _, de := range execReport.DeferredEntries {
+			overextSet[de.Ticker] = true
+		}
+	}
+	var cfTickers []string
+	if topCandObj.Ticker != "" {
+		cfTickers = append(cfTickers, topCandObj.Ticker)
+	}
+	if sectorReport != nil {
+		for _, cf := range sectorReport.CounterfactualTop5 {
+			cfTickers = append(cfTickers, cf.Ticker)
+		}
+	}
+	if len(cfTickers) > 0 {
+		for tkr, st := range p.EvaluateEntryOverextension(ctx, asOf, cfTickers) {
+			if st.Overextended {
+				overextSet[tkr] = true
 			}
 		}
+	}
+	scoreAccelPctMap := make(map[string]float64)
+	valPctMap := make(map[string]float64)
+	if pctRows, pErr := p.db.QueryContext(ctx, `
+		SELECT 
+			ticker,
+			PERCENT_RANK() OVER (ORDER BY COALESCE(score_accel, 0.0) ASC) * 100.0 AS accel_pct,
+			PERCENT_RANK() OVER (ORDER BY COALESCE(upside_pct, 0.0) DESC) * 100.0 AS val_pct
+		FROM v_pit_candidate_scores
+		WHERE as_of_date = ? AND index_name = ? AND method = ? AND passed_stage1 = true;
+	`, asOf, indexName, method); pErr == nil && pctRows != nil {
+		for pctRows.Next() {
+			var tkr string
+			var aPct, vPct float64
+			if err := pctRows.Scan(&tkr, &aPct, &vPct); err == nil {
+				scoreAccelPctMap[tkr] = aPct
+				valPctMap[tkr] = vPct
+			}
+		}
+		pctRows.Close()
 	}
 
 	// 5. Eliminated candidates aligned directly with §B2 Counterfactual Queue
@@ -549,9 +675,12 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 				continue
 			}
 			traj := "A_STEADY"
-			reason := "SCORE_ACCUMULATION_GATE"
+			var candReasons []string
+			if overextSet[cf.Ticker] {
+				candReasons = append(candReasons, "OVEREXT-DEFER")
+			}
 			if cf.DisqualReason != "" && cf.DisqualReason != "QUALIFIED" {
-				reason = cf.DisqualReason
+				candReasons = append(candReasons, cf.DisqualReason)
 			}
 			if launchpadReport != nil {
 				for _, lc := range launchpadReport.Candidates {
@@ -559,18 +688,23 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 						if lc.TrajectoryClass != "" {
 							traj = lc.TrajectoryClass
 						}
-						if reason == "SCORE_ACCUMULATION_GATE" {
-							if lc.State == "QUARANTINE" {
-								reason = "SECTOR_DISTRIBUTION_DRAG"
-							} else if lc.VelocityPattern == "FADE-SHARP" {
-								reason = "DEAD_CAT_RECOVERY"
-							} else if lc.DiagnosticFootprint != "" && strings.Contains(lc.DiagnosticFootprint, "PEAD") {
-								reason = "PEAD_GRADUATION_PARADOX_0_PCT_HIT"
-							}
+						if lc.State == "QUARANTINE" {
+							candReasons = append(candReasons, "QUARANTINE")
+						} else if lc.VelocityPattern == "FADE-SHARP" {
+							candReasons = append(candReasons, "DEAD_CAT_RECOVERY")
+						} else if lc.DiagnosticFootprint != "" && strings.Contains(lc.DiagnosticFootprint, "PEAD") {
+							candReasons = append(candReasons, "PEAD-CAUTION")
 						}
 						break
 					}
 				}
+			}
+			reason, secTags := ReconcileDisqualReason(candReasons)
+			if reason == "" {
+				reason = "ALLOC BUFFER"
+			}
+			if len(secTags) > 0 {
+				reason = fmt.Sprintf("%s [%s]", reason, strings.Join(secTags, ", "))
 			}
 			eliminated = append(eliminated, SynthesisEliminatedCandidate{
 				Ticker:     cf.Ticker,
@@ -582,6 +716,8 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 
 	tapeSev := "BALANCED_PARTICIPATION"
 	tapeAttr := SynthesisTapeAttribution{TailSurvivorPct: 0, StealthArmedPct: 0, TopQuartilePct: 0}
+	var tapeZ float64
+	var tapeZOK bool
 	if dailyGainers != nil {
 		if dailyGainers.TapeSeverity != "" {
 			tapeSev = dailyGainers.TapeSeverity
@@ -589,6 +725,8 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 		tapeAttr.TailSurvivorPct = math.Round(dailyGainers.TailSurvivorPct)
 		tapeAttr.StealthArmedPct = math.Round(dailyGainers.StealthArmedPct)
 		tapeAttr.TopQuartilePct = math.Round(dailyGainers.TopQuartilePct)
+		tapeZ = dailyGainers.TapeZ
+		tapeZOK = dailyGainers.TapeZOK
 	}
 
 	avgCompRS := 0.0
@@ -616,6 +754,9 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 
 	if dataIntegrityFlags == nil {
 		dataIntegrityFlags = []string{}
+	}
+	if hardDataGate && deploymentStatus == "DEPLOYMENT_READY" {
+		deploymentStatus = "DEPLOYMENT_GATED_DATA_INTEGRITY"
 	}
 
 	roceRawT5 := "+0.79%"
@@ -651,6 +792,67 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 		roceDiscounted = "DISCOUNTED (28 Contraction, 5 Transitional, 3 Expansion = 36 mature T+21 dates | T+5 baseline: 52 dates)"
 	}
 
+	shadowP90Gate := p.EvaluateShadowAdaptiveHurdle(ctx, asOf, indexName, method, rEff)
+	shadowROCEPromo := p.EvaluateShadowROCEPromotion(ctx, indexName, method, regimeObj.NEffDates)
+
+	// ENH-3.3: Build Clean T+21 Queue (§E8) from TopCandidate + CounterfactualTop5 + Launchpad spot tiers
+	regimeSupported := regimeReport != nil && regimeReport.BinaryReadiness.RegimePolicySupported
+	hurdlePts := 30.0
+	if rEff > 0 {
+		hurdlePts = 30.0 / rEff
+	}
+
+	var queueInputs []CleanQueueInput
+	seenQueue := make(map[string]bool)
+	addQueueCand := func(tkr string, rawScore float64, disqual string) {
+		if tkr == "" || seenQueue[tkr] {
+			return
+		}
+		seenQueue[tkr] = true
+		spotTier := "BASE-ACCUM"
+		quarantined := false
+		peadCaut := false
+		if launchpadReport != nil {
+			for _, lc := range launchpadReport.Candidates {
+				if lc.Ticker == tkr {
+					spotTier = lc.State
+					quarantined = lc.State == "QUARANTINE"
+					peadCaut = strings.Contains(lc.DiagnosticFootprint, "PEAD")
+					break
+				}
+			}
+		}
+		queueInputs = append(queueInputs, CleanQueueInput{
+			Ticker:             tkr,
+			RawScore:           rawScore,
+			Hurdle:             hurdlePts,
+			Quarantined:        quarantined,
+			OverextDefer:       overextSet[tkr] || strings.Contains(disqual, "OVEREXT"),
+			ValuationWithinPct: valPctMap[tkr],
+			GradeInputs: GradeInputs{
+				Ticker:                tkr,
+				SpotTier:              spotTier,
+				ScoreAccel5DPct:       scoreAccelPctMap[tkr],
+				RegimePolicySupported: regimeSupported,
+				PEADCaution:           peadCaut,
+				REff:                  rEff,
+				TapeZ:                 tapeZ,
+				TapeZOK:               tapeZOK,
+				FullSlotAllocationINR: 20000.0,
+				SectorRemainingCapINR: 10000.0,
+			},
+		})
+	}
+	if !topCandObj.Disqualified && topCandObj.Ticker != "" {
+		addQueueCand(topCandObj.Ticker, topCandObj.RawScore, "")
+	}
+	if sectorReport != nil {
+		for _, cf := range sectorReport.CounterfactualTop5 {
+			addQueueCand(cf.Ticker, cf.RawScore, cf.DisqualReason)
+		}
+	}
+	cleanQueue, excludedQueue := BuildCleanT21Queue(queueInputs)
+
 	return &SynthesisPayload{
 		AsOf:                     asOf,
 		PriorDate:                prevDate,
@@ -668,12 +870,162 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 			ROCEWeakT5Raw:        roceRawT5,
 			ROCEWeakT5Discounted: roceDiscounted,
 		},
-		TapeSeverity:    tapeSev,
-		TapeAttribution: tapeAttr,
-		AvgCompRS:       avgCompRS,
-		AvgCompRSTrend:  rsTrend,
-		P90P50Spread:    p90p50Spread,
+		TapeSeverity:         tapeSev,
+		TapeZ:                tapeZ,
+		TapeZOK:              tapeZOK,
+		TapeAttribution:      tapeAttr,
+		AvgCompRS:            avgCompRS,
+		AvgCompRSTrend:       rsTrend,
+		P90P50Spread:         p90p50Spread,
+		ShadowP90Gate:        shadowP90Gate,
+		ShadowROCEPromotion:  shadowROCEPromo,
+		DeferredOverextended: deferredOverext,
+		CleanT21Queue:        cleanQueue,
+		ExcludedT21Queue:     excludedQueue,
+		ValPctMap:            valPctMap,
 	}
+}
+
+// ReconcileSynthesisWithPortfolio aligns Part E synthesis facts with the canonical portfolio state
+// so held positions are not re-evaluated as fresh Top Candidates and approved T+1 buys (e.g. SECTOR_SPLIT)
+// are not listed as disqualified in §E2. Preserves the SynthesisPayload JSON schema identically.
+func ReconcileSynthesisWithPortfolio(facts *SynthesisPayload, state *CanonicalPortfolioState, launchpadReport *LaunchpadRunwayReport) {
+	if facts == nil || state == nil || !state.FromPaperLedger {
+		return
+	}
+
+	// 1. Remove any active or pending T+1 holdings from EliminatedCandidates
+	if len(facts.EliminatedCandidates) > 0 {
+		filtered := make([]SynthesisEliminatedCandidate, 0, len(facts.EliminatedCandidates))
+		for _, el := range facts.EliminatedCandidates {
+			if _, inBook := state.ByTicker[el.Ticker]; !inBook {
+				filtered = append(filtered, el)
+			}
+		}
+		facts.EliminatedCandidates = filtered
+	}
+
+	// 2. Find highest-scoring pending T+1 buy (if any)
+	var topPending *CanonicalHolding
+	for i := range state.Holdings {
+		h := &state.Holdings[i]
+		if !h.IsPending {
+			continue
+		}
+		if topPending == nil || h.EffScore > topPending.EffScore || (h.EffScore == topPending.EffScore && h.Ticker < topPending.Ticker) {
+			topPending = h
+		}
+	}
+
+	// 3. Reconcile TopCandidate if it is already an OPEN position in the book
+	if existing, ok := state.ByTicker[facts.TopCandidate.Ticker]; ok && !existing.IsPending {
+		if topPending != nil {
+			facts.TopCandidate.Ticker = topPending.Ticker
+			facts.TopCandidate.SmoothedEffToday = math.Round(topPending.EffScore*10.0) / 10.0
+			facts.TopCandidate.ClearsSmoothedGateToday = topPending.EffScore >= facts.TopCandidate.DeploymentGate
+			facts.TopCandidate.ClearsSmoothedGate = facts.TopCandidate.ClearsSmoothedGateToday
+			facts.TopCandidate.Disqualified = false
+			facts.TopCandidate.DisqualificationReason = "QUALIFIED FOR SELECTION (T+1 BUY QUEUED)"
+
+			// Update raw/T+1/valuation/pillar fields from launchpadReport so no stale fields carry over from the held ticker
+			if launchpadReport != nil {
+				for _, c := range launchpadReport.Candidates {
+					if c.Ticker == topPending.Ticker {
+						facts.TopCandidate.RawScore = math.Round(c.ST0*10.0) / 10.0
+						rEff := facts.Regime.REff
+						if rEff <= 0 {
+							rEff = 1.0
+						}
+						t1Eff := 0.30*(c.ST0*rEff) + 0.70*c.EffectiveScore
+						facts.TopCandidate.SmoothedEffT1 = math.Round(t1Eff*100.0) / 100.0
+						facts.TopCandidate.ClearsSmoothedGateT1 = t1Eff >= facts.TopCandidate.DeploymentGate
+						if c.ST0 > 0 {
+							facts.TopCandidate.RegimeStopLossOptimistic = math.Round((30.0/c.ST0)*10000.0) / 10000.0
+							facts.TopCandidate.RegimeStopLossStress15Pct = math.Round((30.0/(c.ST0*0.85))*10000.0) / 10000.0
+						}
+						if c.TrajectoryClass != "" {
+							facts.TopCandidate.TrajectoryClass = c.TrajectoryClass
+						}
+						if c.PillarTag != "" {
+							facts.TopCandidate.LoadBearingPillar = c.PillarTag
+						}
+						if c.Verdict != "" {
+							facts.TopCandidate.ValuationTier = standardizeValuationTier(c.Verdict)
+						}
+						if c.UpsidePct != nil {
+							facts.TopCandidate.ValuationMosVsUniverse = math.Round((*c.UpsidePct)*10.0) / 10.0
+						}
+						break
+					}
+				}
+			}
+		} else {
+			facts.TopCandidate.Disqualified = false
+			facts.TopCandidate.DisqualificationReason = "HELD IN BOOK (ACTIVE POSITION)"
+		}
+	}
+
+	// 4. Reconcile DeploymentStatus
+	if facts.DeploymentStatus != "DEPLOYMENT_GATED_DATA_INTEGRITY" {
+		if topPending != nil {
+			facts.DeploymentStatus = "DEPLOYMENT_READY"
+		} else if state.OpenCount > 0 {
+			facts.DeploymentStatus = "MAINTAIN_ACTIVE"
+		}
+	}
+
+	// 5. Reconcile CleanT21Queue: exclude OPEN (non-pending) held names and ensure topPending is included
+	var recQueue []CleanQueueEntry
+	hasTopPending := false
+	for _, q := range facts.CleanT21Queue {
+		if existing, ok := state.ByTicker[q.Ticker]; ok && !existing.IsPending {
+			continue
+		}
+		if topPending != nil && q.Ticker == topPending.Ticker {
+			hasTopPending = true
+		}
+		recQueue = append(recQueue, q)
+	}
+	if topPending != nil && !hasTopPending {
+		spotTier := "BASE-ACCUM"
+		peadCaut := false
+		if launchpadReport != nil {
+			for _, lc := range launchpadReport.Candidates {
+				if lc.Ticker == topPending.Ticker {
+					spotTier = lc.State
+					peadCaut = strings.Contains(lc.DiagnosticFootprint, "PEAD")
+					break
+				}
+			}
+		}
+		gr := EvaluateConvictionGrade(GradeInputs{
+			Ticker:                topPending.Ticker,
+			SpotTier:              spotTier,
+			RegimePolicySupported: false,
+			PEADCaution:           peadCaut,
+			REff:                  facts.Regime.REff,
+			TapeZ:                 facts.TapeZ,
+			TapeZOK:               facts.TapeZOK,
+			FullSlotAllocationINR: 20000.0,
+			SectorRemainingCapINR: 10000.0,
+		})
+		if gr.Grade != "Avoid" {
+			var valPct float64
+			if facts.ValPctMap != nil {
+				valPct = facts.ValPctMap[topPending.Ticker]
+			}
+			recQueue = append([]CleanQueueEntry{{
+				Ticker:             topPending.Ticker,
+				Grade:              gr.Grade,
+				Score:              topPending.EffScore,
+				EffectiveMult:      gr.EffectiveMult,
+				ValuationWithinPct: valPct,
+				Shadow1xLogged:     gr.Shadow1xLogged,
+				Reason:             gr.Reason,
+			}}, recQueue...)
+		}
+	}
+	facts.CleanT21Queue = recQueue
 }
 
 // RenderSectionE prints Section E to the main report io.Writer.
@@ -691,6 +1043,8 @@ func RenderSectionE(w io.Writer, facts *SynthesisPayload) {
 	statusText := "NO DEPLOYMENT-READY CANDIDATES (Runway Monitor Active)"
 	if facts.DeploymentStatus == "DEPLOYMENT_READY" {
 		statusText = "DEPLOYMENT-READY (Execution Gates Cleared)"
+	} else if facts.DeploymentStatus == "DEPLOYMENT_GATED_DATA_INTEGRITY" {
+		statusText = fmt.Sprintf("DEPLOYMENT GATED — DATA INTEGRITY (%s)", strings.Join(facts.DataIntegrityFlags, ", "))
 	} else if facts.DeploymentStatus == "MAINTAIN_ACTIVE" {
 		statusText = "MAINTAIN ALLOCATION (Active Holdings Running | Runway Monitor Active on Cash)"
 	}
@@ -714,13 +1068,14 @@ func RenderSectionE(w io.Writer, facts *SynthesisPayload) {
 		blocker = fmt.Sprintf("REGIME-INSUFFICIENT (Macro expansion required: R_eff %.4f)", facts.Regime.REff)
 	}
 	fmt.Fprintf(w, "  • Blocker Nature       : %s\n", blocker)
-	fmt.Fprintf(w, "  • Regime Stop-Loss     : Optimistic Floor: %.4f | Conservative Stress Floor (-15%% Raw): %.4f\n",
-		tc.RegimeStopLossOptimistic, tc.RegimeStopLossStress15Pct)
-	fragAlert := fmt.Sprintf("🟢 ROBUST HEADROOM (Stress floor %.4f well below R_eff %.4f)", tc.RegimeStopLossStress15Pct, facts.Regime.REff)
-	if tc.RegimeStopLossStress15Pct >= facts.Regime.REff {
-		fragAlert = fmt.Sprintf("🔴 REGIME-FRAGILE (Stress floor %.4f exceeds R_eff %.4f)", tc.RegimeStopLossStress15Pct, facts.Regime.REff)
-	} else if facts.Regime.REff-tc.RegimeStopLossStress15Pct <= 0.05 {
-		fragAlert = fmt.Sprintf("🟡 STRESS BOUNDARY NEAR (Stress floor %.4f is within 0.05 of R_eff %.4f)", tc.RegimeStopLossStress15Pct, facts.Regime.REff)
+	rExitDist := facts.Regime.REff - 0.50
+	fmt.Fprintf(w, "  • Regime Exit Buffer   : R_eff=%.4f | Distance to 0.50 Exit: %+.4f (Legacy 0.9494/1.1169 stress floor retired)\n",
+		facts.Regime.REff, rExitDist)
+	fragAlert := fmt.Sprintf("🟢 EXPANSION BUFFER (+%.4f above 0.50 regime exit)", rExitDist)
+	if rExitDist < 0 {
+		fragAlert = fmt.Sprintf("🔴 CONTRACTION (%.4f below 0.50 regime exit)", rExitDist)
+	} else if rExitDist < 0.10 {
+		fragAlert = fmt.Sprintf("🟡 NEAR REGIME EXIT (+%.4f above 0.50 exit; <0.10 buffer)", rExitDist)
 	}
 	fmt.Fprintf(w, "  • Fragility Alert      : %s\n", fragAlert)
 	lagRisk := "INACTIVE"
@@ -735,6 +1090,8 @@ func RenderSectionE(w io.Writer, facts *SynthesisPayload) {
 	disqText := "QUALIFIED FOR SELECTION"
 	if tc.Disqualified {
 		disqText = fmt.Sprintf("DISQUALIFIED FROM LIVE ENTRY (%s)", tc.DisqualificationReason)
+	} else if tc.DisqualificationReason != "" {
+		disqText = tc.DisqualificationReason
 	}
 	fmt.Fprintf(w, "  • Disqualification     : %s\n", disqText)
 	for i, ec := range facts.EliminatedCandidates {
@@ -767,8 +1124,13 @@ func RenderSectionE(w io.Writer, facts *SynthesisPayload) {
 
 	// E4
 	fmt.Fprintln(w, "--- E4. TAPE CONVICTION & ATTRIBUTION INVERSION ---")
-	fmt.Fprintf(w, "  • Tape Grading         : %s (%.0f%% Tail Survivors, %.0f%% ARMED, %.0f%% Top Quartile)\n",
-		facts.TapeSeverity, facts.TapeAttribution.TailSurvivorPct, facts.TapeAttribution.StealthArmedPct, facts.TapeAttribution.TopQuartilePct)
+	if facts.TapeZOK {
+		fmt.Fprintf(w, "  • Tape Grading         : %s (z=%+.2f | %.0f%% Tail Survivors, %.0f%% ARMED, %.0f%% Top Quartile)\n",
+			facts.TapeSeverity, facts.TapeZ, facts.TapeAttribution.TailSurvivorPct, facts.TapeAttribution.StealthArmedPct, facts.TapeAttribution.TopQuartilePct)
+	} else {
+		fmt.Fprintf(w, "  • Tape Grading         : %s (%.0f%% Tail Survivors, %.0f%% ARMED, %.0f%% Top Quartile)\n",
+			facts.TapeSeverity, facts.TapeAttribution.TailSurvivorPct, facts.TapeAttribution.StealthArmedPct, facts.TapeAttribution.TopQuartilePct)
+	}
 	fmt.Fprintf(w, "  • Pool Breadth         : P90-P50 Spread at %.1f pts\n", facts.P90P50Spread)
 	fmt.Fprintf(w, "  • Relative Strength    : Stage-1 Avg CompRS: %+.1f%% (%s)\n\n", facts.AvgCompRS, facts.AvgCompRSTrend)
 
@@ -792,18 +1154,39 @@ func RenderSectionE(w io.Writer, facts *SynthesisPayload) {
 
 	// E7
 	fmt.Fprintln(w, "--- E7. VALUATION ASYMMETRY ---")
-	fmt.Fprintf(w, "  • Top Candidate MOS    : %s (%s | MoS vs Universe: %+.1f%%)\n\n",
-		tc.Ticker, tc.ValuationTier, tc.ValuationMosVsUniverse)
+	var tcValPct float64
+	for _, q := range facts.CleanT21Queue {
+		if q.Ticker == tc.Ticker {
+			tcValPct = q.ValuationWithinPct
+			break
+		}
+	}
+	fmt.Fprintf(w, "  • Top Candidate MOS    : %s (Within-Pool ValPct: %.0fth [display-only] | MoS vs Universe: %+.1f%%)\n\n",
+		tc.Ticker, tcValPct, tc.ValuationMosVsUniverse)
 
 	// E8
 	nc := facts.NearestCandidate
 	decision := "ZERO ALLOCATION (100.0% CASH PRESERVATION)"
 	if facts.DeploymentStatus == "DEPLOYMENT_READY" {
 		decision = fmt.Sprintf("DEPLOY ALLOCATION (Top Candidate: %s)", tc.Ticker)
+	} else if facts.DeploymentStatus == "DEPLOYMENT_GATED_DATA_INTEGRITY" {
+		decision = fmt.Sprintf("HOLD / DO NOT DEPLOY (Data Integrity Flags: %s)", strings.Join(facts.DataIntegrityFlags, ", "))
 	} else if facts.DeploymentStatus == "MAINTAIN_ACTIVE" {
 		decision = "ZERO NEW ALLOCATION (Active Holdings Maintained)"
 	}
 	fmt.Fprintln(w, "--- E8. PRE-OPEN EXECUTION DIRECTIVE ---")
+	e8Mult, e8Note := ComputeE8FragilityMult(facts.Regime.REff, facts.TapeZ, facts.TapeZOK)
+	fmt.Fprintf(w, "  • E8 Fragility Sizing  : %.2fx [%s] (Downsizing-only | Regime exit dist R_eff-0.50=%.2f)\n", e8Mult, e8Note, facts.Regime.REff-0.50)
+	if len(facts.CleanT21Queue) > 0 {
+		var qParts []string
+		for _, q := range facts.CleanT21Queue {
+			qParts = append(qParts, fmt.Sprintf("%s [Grade %s | %.2fx | ValPct %.0f | Shadow1x=%v]",
+				q.Ticker, q.Grade, q.EffectiveMult, q.ValuationWithinPct, q.Shadow1xLogged))
+		}
+		fmt.Fprintf(w, "  • Clean T+21 Queue     : %s\n", strings.Join(qParts, " | "))
+	} else {
+		fmt.Fprintln(w, "  • Clean T+21 Queue     : (empty after QUARANTINE / OVEREXT-DEFER / Avoid filters)")
+	}
 	fmt.Fprintf(w, "  • Deployment Decision  : %s\n", decision)
 	fmt.Fprintf(w, "  • Nearest Candidate    : %s (%s, Raw %.1f, DelivΔ %+.1f%%, Smoothed T+1: %.2f, Gap %+.2f pt)\n",
 		nc.Ticker, nc.Tier, nc.RawScore, nc.DelivDelta, nc.SmoothedEffT1, nc.HurdleGapT1)
@@ -811,6 +1194,10 @@ func RenderSectionE(w io.Writer, facts *SynthesisPayload) {
 		fmt.Fprintf(w, "  • Trajectory Proximity : ⚠️ BOUNDARY PROXIMITY (Margin: %.2f to [B-SURGE] threshold; caveat structural stability)\n", nc.TrajectoryBandMargin)
 	}
 	fmt.Fprintf(w, "  • Binding Constraint   : %s (%s)\n", nc.BindingConstraint, nc.BindingConditionDetail)
+	if nc.BindingConstraint == "QUARANTINE_COOLDOWN" {
+		fmt.Fprintln(w, "  • Sentry Status        : 🛑 QUARANTINE PROBATION (Momentum Shock / Cooldown)")
+		fmt.Fprintln(w, "  • Clearance Condition  : Minimum 1-2 consecutive stable sessions without score drops (delta >= 0.0pt)")
+	}
 	sWord := "session"
 	if nc.SessionsToSmoothedGate != 1 {
 		sWord = "sessions"

@@ -291,9 +291,14 @@ func FetchHistoricalDataWithTimestamps(ctx context.Context, ticker string, range
 	var validOpen []float64
 	var validVolume []float64
 	var validTimestamps []int64
+	var delivMap map[string]BhavcopyBar
+	delivLoaded := false
 
 	for i, p := range rawClose {
-		if p > 0 && i < len(result.Timestamp) {
+		if i >= len(result.Timestamp) {
+			continue
+		}
+		if p > 0 {
 			validClose = append(validClose, p)
 			validTimestamps = append(validTimestamps, result.Timestamp[i])
 
@@ -308,6 +313,23 @@ func FetchHistoricalDataWithTimestamps(ctx context.Context, ticker string, range
 				vVal = rawVolume[i]
 			}
 			validVolume = append(validVolume, vVal)
+			continue
+		}
+
+		// Yahoo Finance occasionally returns null/0 close for recent settled NSE bars.
+		// Backfill from local NSE delivery/bhavcopy cache when available for that exact date.
+		if !strings.HasPrefix(ticker, "^") && (strings.HasPrefix(ticker, "NSE:") || strings.HasSuffix(ticker, ".NS")) {
+			if !delivLoaded {
+				delivLoaded = true
+				delivMap = LoadCachedDeliveryByDate(ticker)
+			}
+			barDate := time.Unix(result.Timestamp[i], 0).UTC().Format("2006-01-02")
+			if rec, ok := delivMap[barDate]; ok && rec.ClosePrice > 0 {
+				validClose = append(validClose, rec.ClosePrice)
+				validTimestamps = append(validTimestamps, result.Timestamp[i])
+				validOpen = append(validOpen, rec.OpenPrice)
+				validVolume = append(validVolume, rec.TotalTradedQty)
+			}
 		}
 	}
 
@@ -328,6 +350,49 @@ func FetchHistoricalDataWithTimestamps(ctx context.Context, ticker string, range
 	saveToCache("prices", cacheKey, res)
 
 	return res, nil
+}
+
+// BhavcopyBar holds the OHLCV subset from data/cache/delivery/<SYM>.json.
+type BhavcopyBar struct {
+	Date           string  `json:"date"`
+	ClosePrice     float64 `json:"close_price"`
+	OpenPrice      float64 `json:"open_price"`
+	TotalTradedQty float64 `json:"total_traded_qty"`
+}
+
+// LoadCachedDeliveryByDate loads locally cached NSE delivery/bhavcopy records
+// (data/cache/delivery/<SYM>.json) keyed by YYYY-MM-DD date.
+func LoadCachedDeliveryByDate(ticker string) map[string]BhavcopyBar {
+	cleanSym := strings.TrimSpace(ticker)
+	cleanSym = strings.TrimPrefix(cleanSym, "NSE:")
+	cleanSym = strings.TrimPrefix(cleanSym, "BSE:")
+	cleanSym = strings.TrimSuffix(cleanSym, ".NS")
+	cleanSym = strings.TrimSuffix(cleanSym, ".BO")
+	if cleanSym == "" || strings.HasPrefix(cleanSym, "^") {
+		return nil
+	}
+	candidates := []string{
+		filepath.Join("data", "cache", "delivery", cleanSym+".json"),
+		filepath.Join("..", "..", "data", "cache", "delivery", cleanSym+".json"),
+	}
+	for _, p := range candidates {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var recs []BhavcopyBar
+		if err := json.Unmarshal(data, &recs); err != nil {
+			continue
+		}
+		out := make(map[string]BhavcopyBar, len(recs))
+		for _, r := range recs {
+			if r.Date != "" {
+				out[r.Date] = r
+			}
+		}
+		return out
+	}
+	return nil
 }
 
 // SanitizePhantomHolidayBars strips non-index zero-volume placeholder bars whose

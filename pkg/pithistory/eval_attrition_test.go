@@ -120,13 +120,14 @@ VALUES
     ('2026-08-26', 'niftytotalmarket', 'earlymb', 'SURV1', 'Tech', true, 50.0, 50.0, 0.30, 0.40, 1.5, 1.0, 0.10, true, 0.20, '', false),
     ('2026-08-26', 'niftytotalmarket', 'earlymb', 'NSE:BAGMANE', 'Real Estate', false, 0.0, 0.0, 0.00, 0.00, 0.0, 0.0, 0.00, false, 0.0, 'DATA_FETCH_FAILED: historical price bars unavailable', true),
     ('2026-08-26', 'niftytotalmarket', 'earlymb', 'NSE:BIRET', 'Real Estate', false, 0.0, 0.0, 0.00, 0.00, 0.0, 0.0, 0.00, false, 0.0, 'Failed Stage-1 safety criteria', false),
-    ('2026-08-26', 'niftytotalmarket', 'earlymb', 'NSE:EMBASSY', 'Real Estate', false, 0.0, 0.0, 0.00, 0.00, 0.0, 0.0, 0.00, false, 0.0, 'Failed Stage-1 safety criteria', false);
+    ('2026-08-26', 'niftytotalmarket', 'earlymb', 'NSE:EMBASSY', 'Real Estate', false, 0.0, 0.0, 0.00, 0.00, 0.0, 0.0, 0.00, false, 0.0, 'Failed Stage-1 safety criteria', false),
+    ('2026-08-26', 'niftytotalmarket', 'earlymb', 'CASH_RESERVE', 'Cash', false, 0.0, 0.0, 0.00, 0.00, 0.0, 0.0, 0.00, false, 0.0, 'DATA_FETCH_FAILED: historical price bars unavailable', false);
 `)
 	if err != nil {
 		t.Fatalf("seeding candidates: %v", err)
 	}
 
-	report, err := db.AnalyzeAttrition(ctx, "2026-08-26", "niftytotalmarket", "earlymb", 4, 1)
+	report, err := db.AnalyzeAttrition(ctx, "2026-08-26", "niftytotalmarket", "earlymb", 5, 1)
 	if err != nil {
 		t.Fatalf("AnalyzeAttrition failed: %v", err)
 	}

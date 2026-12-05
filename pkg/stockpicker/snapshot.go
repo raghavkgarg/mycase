@@ -53,6 +53,8 @@ type PITRunSnapshot struct {
 	HurdleRawPts      float64                         `json:"hurdle_raw_pts,omitempty"`
 	SelectionPolicy   string                          `json:"selection_policy,omitempty"`
 	EngineCommit      string                          `json:"engine_commit,omitempty"`
+	ConfigSHA         string                          `json:"config_sha,omitempty"`
+	CaptureMode       string                          `json:"capture_mode,omitempty"`
 	BenchLastBar      string                          `json:"bench_last_bar,omitempty"`
 	BreadthLastBar    string                          `json:"breadth_last_bar,omitempty"`
 	Degraded          bool                            `json:"degraded,omitempty"`

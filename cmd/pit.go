@@ -190,6 +190,16 @@ var PitCommand = &cli.Command{
 			},
 			Action: runPitRecomputePrices,
 		},
+		{
+			Name:  "paper",
+			Usage: "View or backfill the coherent ₹1,00,000 Model Paper Portfolio Ledger",
+			Flags: []cli.Flag{
+				&cli.StringFlag{Name: "index", Aliases: []string{"i"}, Value: "niftytotalmarket", Usage: "Index name"},
+				&cli.StringFlag{Name: "method", Aliases: []string{"m"}, Value: "earlymb", Usage: "Strategy method"},
+				&cli.BoolFlag{Name: "backfill", Usage: "Rebuild paper ledger chronologically across all PIT runs"},
+			},
+			Action: runPitPaper,
+		},
 	},
 }
 
@@ -478,7 +488,7 @@ func RunPitAnalysisWithReportAndOptions(ctx context.Context, indexName, method s
 	if method == "" {
 		method = "earlymb"
 	}
-	if days <= 0 {
+	if days < 0 {
 		days = 60
 	}
 	opts.LookbackDays = days
@@ -595,7 +605,13 @@ func runPitSyncDelivery(ctx context.Context, c *cli.Command) error {
 	if err != nil {
 		return fmt.Errorf("sync stale delivery data failed: %w", err)
 	}
-	if count > 0 {
+	healed, hErr := db.HealStalePricesFromDelivery(ctx, dateVal, indexVal)
+	if hErr != nil {
+		fmt.Printf("Warning: heal stale prices from bhavcopy failed: %v\n", hErr)
+	} else if healed > 0 {
+		fmt.Printf("✅ Backfilled %d stale OHLCV price series from NSE Bhavcopy for %s.\n", healed, dateVal)
+	}
+	if count > 0 || healed > 0 {
 		fmt.Printf("Sync complete. Re-run 'pit --analysis' to view refreshed freshness sentry.\n")
 	}
 	return nil
@@ -731,5 +747,52 @@ func runPitRecomputePrices(ctx context.Context, c *cli.Command) error {
 	}
 	fmt.Printf("✓ [%s] Scanned %d Stage-1 rows (%s / %s): %d metrics updated, %d scores synchronized (Stage-1 & fundamentals untouched).\n",
 		mode, res.ScannedRows, indexVal, methodVal, res.UpdatedMetrics, res.RescoredRows)
+	return nil
+}
+
+func runPitPaper(ctx context.Context, c *cli.Command) error {
+	indexVal := c.String("index")
+	methodVal := c.String("method")
+	doBackfill := c.Bool("backfill")
+
+	pitDB, err := pithistory.Open("")
+	if err != nil {
+		return fmt.Errorf("opening DuckDB: %w", err)
+	}
+	defer pitDB.Close()
+
+	cfg := pithistory.DefaultPaperLedgerConfig()
+	b2Method := methodVal + "_b2probe"
+	b2Cfg := pithistory.DefaultB2ProbePaperLedgerConfig(methodVal)
+	if doBackfill {
+		if err := pitDB.BackfillPaperLedger(ctx, indexVal, methodVal, cfg); err != nil {
+			return fmt.Errorf("paper ledger backfill failed: %w", err)
+		}
+		if err := pitDB.BackfillPaperLedger(ctx, indexVal, b2Method, b2Cfg); err != nil {
+			return fmt.Errorf("b2 probe ledger backfill failed: %w", err)
+		}
+	}
+
+	latestDate, err := pitDB.GetLatestRunDate(ctx, indexVal, methodVal)
+	if err != nil || latestDate == "" {
+		return fmt.Errorf("no PIT runs found for %s (%s)", indexVal, methodVal)
+	}
+	if !doBackfill {
+		if err := pitDB.SyncPaperLedger(ctx, indexVal, methodVal, latestDate, cfg); err != nil {
+			return fmt.Errorf("paper ledger sync failed: %w", err)
+		}
+		if err := pitDB.SyncPaperLedger(ctx, indexVal, b2Method, latestDate, b2Cfg); err != nil {
+			return fmt.Errorf("b2 probe ledger sync failed: %w", err)
+		}
+	}
+
+	summary, err := pitDB.AnalyzePaperLedger(ctx, latestDate, indexVal, methodVal)
+	if err != nil {
+		return fmt.Errorf("analyze paper ledger failed: %w", err)
+	}
+	pithistory.RenderPaperLedgerSection(os.Stdout, summary)
+	if b2Summary, b2Err := pitDB.AnalyzePaperLedger(ctx, latestDate, indexVal, b2Method); b2Err == nil {
+		pithistory.RenderB2ProbeCounterfactual(os.Stdout, b2Summary)
+	}
 	return nil
 }

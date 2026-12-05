@@ -49,8 +49,9 @@ WHERE as_of_date = ? AND index_name = ? AND method = ?
 SELECT 
     CASE 
         WHEN (data_fetch_failed = true OR rejection_reason LIKE 'DATA_FETCH_FAILED%' OR rejection_reason LIKE '%Missing fundamental%' OR rejection_reason IS NULL OR rejection_reason = '')
-             AND ticker NOT IN (` + StructuralREITExemptionsSQL + `) THEN 'Data Fetch Failed (Upstream Drop)'
+             AND ticker NOT IN (` + DataHealthExemptionsSQL + `) THEN 'Data Fetch Failed (Upstream Drop)'
         WHEN ticker IN (` + StructuralREITExemptionsSQL + `) THEN 'Structural Exemption (REIT / InvIT)'
+        WHEN ticker = 'CASH_RESERVE' THEN 'Synthetic Cash Reserve (Exempt)'
         WHEN rejection_reason LIKE 'Below 200-Day SMA%' OR rejection_reason LIKE '%Downtrend%' THEN 'Downtrend (< 200-Day SMA)'
         WHEN rejection_reason LIKE 'Low ROCE%' OR rejection_reason LIKE '%ROCE%' OR rejection_reason LIKE '%Capital Efficiency%' THEN 'Low ROCE (< 12%)'
         WHEN rejection_reason LIKE '%52-Week High%' THEN 'Far from 52W High (< 85%)'

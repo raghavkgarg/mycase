@@ -15,6 +15,7 @@ import (
 
 	"github.com/urfave/cli/v3"
 
+	"github.com/raghavkgarg/mycase/pkg/broker"
 	"github.com/raghavkgarg/mycase/pkg/cache"
 	"github.com/raghavkgarg/mycase/pkg/config"
 	"github.com/raghavkgarg/mycase/pkg/csvloader"
@@ -48,6 +49,7 @@ var PipelineCommand = &cli.Command{
 		&cli.StringFlag{Name: "staged", Aliases: []string{"s"}, Usage: "Path to pre-production staged candidates CSV (default: data/pre_<golden>.csv)"},
 		&cli.BoolFlag{Name: "strict-sector", Usage: "Enforce strict sector caps in Sentry candidate substitution"},
 		&cli.BoolFlag{Name: "force", Aliases: []string{"F"}, Usage: "Force re-running stock pick calculation even if snapshot already exists"},
+		&cli.StringFlag{Name: "as-of", Aliases: []string{"asof"}, Usage: "As-of date (YYYY-MM-DD) for evaluation (defaults to latest settled trading day)"},
 	},
 	Action: runPipeline,
 	Commands: []*cli.Command{
@@ -157,6 +159,17 @@ func runPipeline(ctx context.Context, c *cli.Command) error {
 	}
 	fmt.Printf("✓ Pipeline Profile: %s | Strategy: %s | Golden: %s | Broker: %s\n\n",
 		profileDisplay, cfg.Strategy, cfg.GoldenCopyPath, cfg.Broker)
+
+	clk := broker.TradingClock()
+	targetEOD := clk.SettlementDate(time.Now())
+	asOfDateStr := targetEOD.Format("2006-01-02")
+	if c.String("as-of") != "" {
+		asOfDateStr = c.String("as-of")
+	}
+
+	if !clk.IsTradingDay(time.Now()) {
+		fmt.Printf("ℹ Note: Market closed today (Weekend/Holiday or Off-hours). Anchoring evaluation to settled session: %s EOD.\n\n", asOfDateStr)
+	}
 
 	reader := bufio.NewReader(os.Stdin)
 
@@ -277,6 +290,8 @@ func runPipeline(ctx context.Context, c *cli.Command) error {
 		for _, src := range sources {
 			outPath := filepath.Join("data", "candidates", "index_picks", fmt.Sprintf("%s_%s.csv", src.name, cfg.Strategy))
 			opts := &stockpicker.Options{
+				Clock:                               clk,
+				AsOfDate:                            asOfDateStr,
 				Method:                              cfg.Strategy,
 				TopN:                                cfg.TopN,
 				RangeStr:                            rangeStr,
@@ -366,6 +381,8 @@ func runPipeline(ctx context.Context, c *cli.Command) error {
 			fmt.Printf("\n[Step %d/%d] Running stockpicker on combined candidates to select top %d candidates...\n", stepCounter, totalSteps, proposalTopN)
 			outPath := filepath.Join("data", "candidates", "proposals", fmt.Sprintf("%s_%s_%s.csv", dateStr, goldenBase, cfg.Strategy))
 			opts := &stockpicker.Options{
+				Clock:                               clk,
+				AsOfDate:                            asOfDateStr,
 				Tickers:                             combinedTickers,
 				Method:                              cfg.Strategy,
 				TopN:                                proposalTopN,
@@ -415,6 +432,8 @@ func runPipeline(ctx context.Context, c *cli.Command) error {
 			fmt.Printf("\n[Step %d/%d] Running stockpicker to prune to top %d stocks...\n", stepCounter, totalSteps, cfg.TopN)
 			optimPath := filepath.Join("data", "candidates", "proposals", fmt.Sprintf("%s_%s_%s_optim.csv", dateStr, goldenBase, cfg.Strategy))
 			opts2 := &stockpicker.Options{
+				Clock:                               clk,
+				AsOfDate:                            asOfDateStr,
 				FilePath:                            outPath,
 				Method:                              cfg.Strategy,
 				TopN:                                cfg.TopN,
@@ -603,11 +622,16 @@ func runPipeline(ctx context.Context, c *cli.Command) error {
 		stepCounter++
 
 		activeHoldings, _ := csvloader.CountActiveHoldings(goldenCSV)
+		hasExitHoldings, _ := csvloader.HasExitHoldings(goldenCSV)
 		if activeHoldings == 0 {
 			fmt.Println("\n====================================================================")
 			fmt.Println("   100% CASH DEFENSE ACTIVE: 0 Equities Selected                    ")
 			fmt.Println("   Preserving 100% capital in cash reserve under macro regime.      ")
-			fmt.Println("   Skipping Performance Simulation, Monitoring Tool & Basket Orders. ")
+			if hasExitHoldings {
+				fmt.Println("   Pending Exit / Liquidation Orders Detected: Proceeding to Basket Execution.")
+			} else {
+				fmt.Println("   Skipping Performance Simulation, Monitoring Tool & Basket Orders. ")
+			}
 			fmt.Println("====================================================================")
 		} else {
 			// Performance simulation
@@ -686,10 +710,11 @@ func runPipeline(ctx context.Context, c *cli.Command) error {
 	}
 
 	activeBasketHoldings, _ := csvloader.CountActiveHoldings(cfg.GoldenCopyPath)
+	hasExitOrders, _ := csvloader.HasExitHoldings(cfg.GoldenCopyPath)
 	if len(usDetectedSources) > 0 {
 		fmt.Printf("\n[Step %d/%d] US market portfolio detected (%v). Skipping Zerodha Indian broker authentication & basket execution.\n", stepCounter, totalSteps, usDetectedSources)
-	} else if activeBasketHoldings == 0 {
-		fmt.Printf("\n[Step %d/%d] Skipping Zerodha authentication & basket execution (Portfolio is in 100%% Cash Defense).\n", stepCounter, totalSteps)
+	} else if activeBasketHoldings == 0 && !hasExitOrders {
+		fmt.Printf("\n[Step %d/%d] Skipping Zerodha authentication & basket execution (Portfolio is in 100%% Cash Defense with no pending exits).\n", stepCounter, totalSteps)
 	} else {
 		// Auth step
 		fmt.Printf("\n[Step %d/%d] Setting up Zerodha authentication...\n", stepCounter, totalSteps)

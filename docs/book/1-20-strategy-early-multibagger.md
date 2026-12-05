@@ -302,20 +302,20 @@ Executed via `mycase pick --method earlymb --analysis`, the DuckDB engine evalua
 ```
 
 ### 7.1. Section 0: Executive Summary & Daily Action Feed
-Acts as the command-line executive dashboard rendered at the head of the daily PIT report (`eval_summary.go`). It synthesizes the macro state, portfolio posture, pool health, factor engine status, the 4-stage lifecycle conveyor belt, and today's deterministic decision into 4 clean, modular, auto-generated Unicode telemetry boxes:
+Acts as the command-line executive dashboard rendered at the head of the daily PIT report (`eval_summary.go`, **Part A: `§A1`–`§A5`**). It synthesizes the macro state, portfolio posture, pool health, factor engine status, the 4-stage lifecycle conveyor belt, and today's deterministic decision into clean, modular, auto-generated Unicode telemetry boxes:
 
-1. **Macro Regime & Portfolio Posture**:
-   Synthesizes $R_{\text{eff}}$, regime state, dynamic hurdle points, 3-session raw velocity $(R_0 - R_{-3})/3$, re-entry horizon status, top candidate at gate with raw and effective scores, active portfolio allocation %, cash %, sector cap headroom, hysteresis buffers, and active shadow mode promotion notice (`Shadow Mode : LIVE PROMOTION ACTIVE (1 rescued: NSE:NAZARA via delivery_override)`).
+1. **Macro Regime & Portfolio Posture (`§A1`–`§A2`)**:
+   Synthesizes $R_{\text{eff}}$, regime state, dynamic hurdle points ($30.0 / R_{\text{eff}}$), 3-session raw velocity $(R_0 - R_{-3})/3$, re-entry horizon status (`ComputeProjectionAndBoundary`), top candidate at gate with raw (`S_raw`) and smoothed effective (`S_smooth`) scores, active portfolio allocation %, cash %, sector cap headroom, hysteresis buffers, position guards, and active shadow mode promotion notice.
 2. **Stage-1 Pool Health, Score Compression & Factor IC**:
-   Monitors survivor pool count and pass rate, primary bottleneck gate attrition, score distribution quantiles ($P90, P50, P25$), $P90 - P50$ spread, absolute P90 compression indicator, $T+21$ Spearman Rank IC ($\rho$), Newey-West $t$-stat ($t_{\text{NW}}$), hit rate, and leading pillar attribution (`Pillar 4 Deliv Δ (+0.0729) > VCP (+0.0680)`).
-3. **EMB Lifecycle Conveyor Belt & Workflow Matrix**:
+   Monitors survivor pool count and pass rate, primary bottleneck gate attrition, score distribution quantiles ($P90, P50, P25$), $P90 - P50$ spread, absolute P90 compression indicator, $T+21$ Spearman Rank IC ($\rho$), Newey-West $t$-stat ($t_{\text{NW}}$), hit rate, and leading pillar attribution (`Pillar 4 Deliv Δ > VCP`).
+3. **EMB Lifecycle Conveyor Belt & Workflow Matrix (`§A3`)**:
    A unified 4-stage execution matrix organizing candidates across their chronological maturation path:
-   - **Stage 1: The Catalyst (Sec 8C — PEAD Fast-Track)**: Post-earnings gap digestion ($\ge +8.0\%$) and 200-SMA trend holding. Tracks active tracking count, recent graduates, and top coiled names. *Horizon: 1–21 sessions. Action: Audit digestion daily; flag `Coil-Ready` for Stage-1 entry.*
-   - **Stage 2: The Incubation (Sec 8A — Stealth Radar)**: Blocked near-misses accumulating institutional delivery. Governed by centralized dual-trigger logic: discrete spring ($\Delta\text{Deliv} \ge +8.0\%$) or tight-base coil ($\Delta\text{Deliv} \ge +6.0\% \land \text{VCP} \le 0.85 \land \text{RS} \ge 0$). *Horizon: 1–15 sessions. Action: Track gate clearance; pre-screen for Stage-1 graduation.*
-   - **Stage 3: The Velocity (Sec 5 — Trajectory Shifts)**: Multi-session score kinematics ($|\Delta| \ge 4.0\text{ pt}$). Inflow surges vs. outflow degradation. *Horizon: 1–3 sessions. Action: Fast-track rising velocity into Launchpad; auto-quarantine decliners.*
-   - **Stage 4: The Execution (Sec 7 — Launchpad Runway)**: Multi-session survivor state breakdown (`BASE-STRONG`, `BASE-ACCUM`, `QUARANTINE`, etc.). Verifies dynamic hurdle qualification and position sizing. *Horizon: Intraday to T+1. Action: Deploy capital if hurdle cleared; enforce risk caps.*
+   - **Stage 1: The Catalyst (Sec 8C / `§B6` — PEAD Fast-Track)**: Post-earnings gap digestion ($\ge +8.0\%$) and 200-SMA trend holding. Tracks active tracking count, recent graduates, and top coiled names. *Horizon: 1–21 sessions. Action: Audit digestion daily; flag `Coil-Ready` for Stage-1 entry.*
+   - **Stage 2: The Incubation (Sec 8A / `§B5` — Stealth Radar)**: Blocked near-misses accumulating institutional delivery. Governed by centralized dual-trigger logic: discrete spring ($\Delta\text{Deliv} \ge +8.0\%$) or tight-base coil ($\Delta\text{Deliv} \ge +6.0\% \land \text{VCP} \le 0.85 \land \text{RS} \ge 0$). *Horizon: 1–15 sessions. Action: Track gate clearance; pre-screen for Stage-1 graduation.*
+   - **Stage 3: The Velocity (Sec 5 / `§A4` — Trajectory Shifts)**: Multi-session score kinematics ($|\Delta| \ge 4.0\text{ pt}$) with deterministic driver attribution (`AttributeScoreShift`). Inflow surges vs. outflow degradation. *Horizon: 1–3 sessions. Action: Fast-track rising velocity into Launchpad; auto-quarantine decliners.*
+   - **Stage 4: The Execution (Sec 7 / `§B1` — Launchpad Runway)**: Multi-session survivor state breakdown (`BASE-STRONG`, `BASE-ACCUM`, `QUARANTINE`, etc.). Verifies **Dual-Gate Qualification** (`PassesDualGate`: Spot Hurdle $S_{\text{raw}} \cdot R_{\text{eff}} \ge 30.0$ **and** Smoothed Gate $S_{\text{smooth}} \cdot R_{\text{eff}} \ge 30.0$) and position sizing via the **Capital Deployment & Risk Audit** ledger (`RenderCapitalDeploymentAudit`, cross-checking active holdings against `quarantinedMap`). *Horizon: Intraday to T+1. Action: Deploy capital only when both gates clear and quarantine checks pass.*
 4. **Today's Directive & System Health**:
-   Combines deterministic capital deployment execution directives (`EvaluateDailyDecision`) with upstream data feed health synchronization (`751/752 active feeds synchronized (1 upstream drop, 0 phantom bars)`).
+   Combines deterministic capital deployment execution directives (`EvaluateDailyDecision`) with upstream data feed health synchronization (`AuditDataHealth`).
 
 All box borders enforce strict 119-character visible-width ANSI padding (`renderTelemetryBox`, `padVisibleANSI`, `truncateVisible`) with inner content width $\le 111$ runes, ensuring zero terminal border blowouts or truncated lines across platforms.
 
@@ -323,6 +323,11 @@ All box borders enforce strict 119-character visible-width ANSI padding (`render
 $$\text{Total Universe} \equiv \text{DataFetchFailed} + \text{Stage-1 Eliminated} + \text{Stage-1 Survivors}$$
 $$\text{Stage-1 Survivors} \equiv \text{Selected} + \text{Hurdle Reject} + \text{Alloc Drops}$$
 Every candidate receives an authoritative terminal outcome stored at execution time in `pit_candidate_scores.outcome`.
+
+### PIT Execution & Order-Pipeline Invariants
+* **Deterministic PIT Clock (`--as-of`)**: `cmd/pipeline.go` injects `broker.TradingClock()` and `--as-of` into `stockpicker.Options` (`Clock`, `AsOfDate`), and an AST guardrail (`TestNoWallClockCallsInEvaluation`) enforces zero wall-clock (`time.Now()`) calls inside evaluation paths.
+* **Fail-Closed Settlement & Relief**: `DeliverySettlementDate` and `SessionCloseTime` enforce `latestRecordDate >= expectedDateStr` and fail-closed `ROE-WEAK` / `MatchesSectorReliefSignature` delivery checks.
+* **Zero-Weight Exit Preservation**: `csvloader.HasExitHoldings` ensures `0.0000` weight exit orders still execute on the broker even when active basket holdings equal zero.
 
 ---
 

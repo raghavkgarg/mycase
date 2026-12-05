@@ -19,6 +19,9 @@ func (p *DB) PrintRankICSection(ctx context.Context, indexName, method string) e
 func (p *DB) RenderRankICSectionD7(ctx context.Context, indexName, method string, w io.Writer) error {
 	indexName = NormalizeIndexName(indexName)
 	fmt.Fprintln(w, "\n--- D7. FACTOR VALIDATION & INFORMATION COEFFICIENT (Newey-West Rank IC by Session Date) ---")
+	if prov, err := p.GetProvenanceSummary(ctx, indexName, method); err == nil && prov != nil {
+		fmt.Fprintf(w, "Provenance Mix: %s (Formal promotion requires clean LIVE only)\n", prov.MixLabel)
+	}
 	fmt.Fprintln(w, "Formula: Daily Spearman ρ(5D-Smoothed Score, Forward Excess Return) | Confidence threshold: N >= 50 independent sessions (|t_NW| >= 1.96).")
 	fmt.Fprintln(w)
 
@@ -56,11 +59,21 @@ func (p *DB) RenderRankICSectionD7(ctx context.Context, indexName, method string
 			if surv.DatesEvaluated > 0 {
 				nDates = surv.DatesEvaluated
 			}
-			status = fmt.Sprintf("INTACT (n = %d dates, eff indep = 1.4)", nDates)
+			status = fmt.Sprintf("INTACT (n=%d, Boot_t=%+.2f, 95%%CI=[%+.3f,%+.3f])",
+				nDates, surv.BootT, surv.BootCILo, surv.BootCIHi)
 		} else if surv != nil && surv.DatesEvaluated > 0 {
-			status = fmt.Sprintf("UNCONFIRMED / NOISY (|t_NW| = %.2f < 1.96)", math.Abs(surv.TStatistic))
+			status = fmt.Sprintf("UNCONFIRMED (|t_NW|=%.2f<1.96, Boot_t=%+.2f)", math.Abs(surv.TStatistic), surv.BootT)
 		} else {
 			status = "UNCONFIRMED / NOISY (|t_NW| < 1.96)"
+		}
+
+		if h == 21 && surv != nil && surv.DatesEvaluated > 0 {
+			nBlocks := DynamicNBlocks(surv.DatesEvaluated)
+			if nBlocks < 3 {
+				status = fmt.Sprintf("%s | %s", status, FormatBlockStatsDisplay(nil, surv.DatesEvaluated))
+			} else {
+				status = fmt.Sprintf("%s | n_blocks=%d (need >=8)", status, nBlocks)
+			}
 		}
 
 		if univ == nil || univ.DatesEvaluated == 0 {
@@ -122,6 +135,48 @@ func (p *DB) RenderRankICSectionD7(ctx context.Context, indexName, method string
 			fmt.Fprintf(w, "  %-32s | %10d | %+10.4f | %10.4f | %+8.2f | %8.1f%% | %s\n",
 				accelReport.Residualized.PillarName, accelReport.Residualized.DatesEvaluated, accelReport.Residualized.MeanRho, accelReport.Residualized.StdDevRho, accelReport.Residualized.TStatistic, accelReport.Residualized.PositiveHitPct, rInterp)
 		}
+		fmt.Fprintf(w, "  • %s\n", p.FormatP3MultiHorizonShadow(ctx, indexName, method))
+	}
+
+	// D7.2b Regime-Conditioned Rank IC (T+21)
+	if regRows, rErr := p.ComputeRegimeRankIC(ctx, indexName, method, 21); rErr == nil && len(regRows) > 0 {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, "  D7.2b T+21 REGIME-CONDITIONED RANK IC (Stage-1 Survivors | Deployable R_eff >= 0.50 vs Cash Regimes):")
+		fmt.Fprintf(w, "  %-28s | %-5s | %-9s | %-7s | %-7s | %-7s | %-7s | %-7s | %-7s | %-7s | %s\n",
+			"Regime Band", "Dates", "Smooth IC", "t_NW", "Boot t", "P4 Delv", "P2 VCP", "P1 RS", "P3 RVOL", "AccRes", "Status")
+		fmt.Fprintln(w, "  ---------------------------------------------------------------------------------------------------------------------------------------")
+		for _, rr := range regRows {
+			tNWStr := fmt.Sprintf("%+7.2f", rr.SmoothTNW)
+			bootTStr := fmt.Sprintf("%+7.2f", rr.SmoothBootT)
+			if rr.Dates < 10 {
+				tNWStr = "      —"
+				bootTStr = "      —"
+			}
+			fmt.Fprintf(w, "  %-28s | %5d | %+9.4f | %7s | %7s | %+7.4f | %+7.4f | %+7.4f | %+7.4f | %+7.4f | %s\n",
+				rr.BandLabel, rr.Dates, rr.SmoothIC, tNWStr, bootTStr, rr.P4Deliv, rr.P2VCP, rr.P1RS, rr.P3RVOL, rr.AccelResidIC, rr.Status)
+		}
+	}
+
+	// D7.5 5-Factor Fama-MacBeth Partial Slopes (T+21)
+	if fmRep, fmErr := p.ComputeFamaMacBeth(ctx, indexName, method, 21); fmErr == nil && fmRep != nil && len(fmRep.Factors) > 0 {
+		fmt.Fprintln(w)
+		fmt.Fprintf(w, "  D7.5 T+21 5-FACTOR FAMA-MACBETH PARTIAL SLOPES (n=%d dates, OLS %%/1-SD & Rank β):\n", fmRep.DatesEvaluated)
+		fmt.Fprintf(w, "  %-26s | %-10s | %-8s | %-8s | %-8s || %-10s | %-8s | %s\n",
+			"Factor", "OLS %/SD", "OLS t_NW", "Boot t", "OLS Hit%", "Rank β", "Rank t", "Rank Hit%")
+		fmt.Fprintln(w, "  ------------------------------------------------------------------------------------------------------")
+		for _, f := range fmRep.Factors {
+			fmt.Fprintf(w, "  %-26s | %+9.3f%% | %+8.2f | %+8.2f | %7.1f%% || %+10.4f | %+8.2f | %7.1f%%\n",
+				f.FactorName, f.OLSSlope, f.OLSTNW, f.OLSBootT, f.OLSHitPct, f.RankBeta, f.RankTNW, f.RankHitPct)
+		}
+	}
+
+	// D7.6 Pillar 3 (RVOL Z-Score) Shadow Ablation (Exhaustion Veto Z <= 0.50 vs Baseline)
+	if rvolAbl, rErr := p.ComputeRVOLShadowAblation(ctx, indexName, method, 21); rErr == nil && rvolAbl != nil && rvolAbl.DatesEvaluated > 0 {
+		fmt.Fprintln(w)
+		fmt.Fprintf(w, "  D7.6 T+21 PILLAR 3 (RVOL Z-SCORE) SHADOW ABLATION (n=%d dates, Exhaustion Veto Z <= %.2f vs Baseline):\n", rvolAbl.DatesEvaluated, rvolAbl.VetoZCutoff)
+		fmt.Fprintf(w, "  Baseline Pool IC: %+.4f (t_NW=%+.2f, Avg Ret=%+.2f%%)  |  Vetoed (Z<=%.2f) IC: %+.4f (t_NW=%+.2f, Avg Ret=%+.2f%%)  |  ΔIC: %+.4f\n",
+			rvolAbl.BaselineIC, rvolAbl.BaselineTNW, rvolAbl.AvgRetAllPct,
+			rvolAbl.VetoZCutoff, rvolAbl.VetoedIC, rvolAbl.VetoedTNW, rvolAbl.AvgRetVetoedPct, rvolAbl.DeltaIC)
 	}
 
 	fmt.Fprintln(w)

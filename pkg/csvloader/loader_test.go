@@ -151,3 +151,47 @@ func TestCountActiveHoldings(t *testing.T) {
 		t.Errorf("expected 2 active holdings, got %d (err: %v)", count3, err)
 	}
 }
+
+func TestHasExitHoldings(t *testing.T) {
+	// 1. Empty CSV
+	f1, err := os.CreateTemp("", "exits1_*.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(f1.Name())
+	f1.WriteString("ticker,weight\n")
+	f1.Close()
+
+	hasExits, err := HasExitHoldings(f1.Name())
+	if err != nil || hasExits {
+		t.Errorf("expected false for empty CSV, got %v (err: %v)", hasExits, err)
+	}
+
+	// 2. Only active holdings (no exits)
+	f2, err := os.CreateTemp("", "exits2_*.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(f2.Name())
+	f2.WriteString("ticker,weight\nNSE:ZYDUSLIFE,0.20\n")
+	f2.Close()
+
+	hasExits, err = HasExitHoldings(f2.Name())
+	if err != nil || hasExits {
+		t.Errorf("expected false for active holdings without exits, got %v (err: %v)", hasExits, err)
+	}
+
+	// 3. Exits with 0.0000
+	f3, err := os.CreateTemp("", "exits3_*.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(f3.Name())
+	f3.WriteString("ticker,weight\nNSE:SHRIPISTON,0.0000\n")
+	f3.Close()
+
+	hasExits, err = HasExitHoldings(f3.Name())
+	if err != nil || !hasExits {
+		t.Errorf("expected true for 0.0000 exit, got %v (err: %v)", hasExits, err)
+	}
+}

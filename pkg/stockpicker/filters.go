@@ -599,8 +599,8 @@ func isEligible(
 				fcfFailed = true
 			}
 			if f.OperatingCashflow <= 0 || fcfFailed || !cfoPatPassed {
-				// Check Sector CFO Relief condition before eliminating
-				if passedRelief, channel, reasonCode := ApplySectorCFORelief(&f, closes, opens, t, rEff, asOf); passedRelief {
+				// Check Sector CFO Relief condition before eliminating (with asymmetric exit hysteresis when isExisting)
+				if passedRelief, channel, reasonCode := ApplySectorCFOReliefWithHysteresis(&f, closes, opens, t, rEff, asOf, isExisting, 0); passedRelief {
 					_ = channel
 				} else {
 					stats.EliminatedCashFlow++
@@ -1320,18 +1320,35 @@ func CheckSMABoundaryFlickerCooldown(closes []float64, minRatio float64) (bool, 
 // MatchesSectorReliefSignature verifies whether a candidate qualifies for Sector CFO Relief
 // (Financial Services / Real Estate with Comp RS > 0.0, 0.0 < VCP <= 1.25, Deliv Delta >= 0.0, and healthy ROE / positive Net Income).
 func MatchesSectorReliefSignature(f *yfinance.Fundamentals, closes, opens []float64, ticker string, asOf time.Time) (bool, string) {
+	return MatchesSectorReliefSignatureWithHysteresis(f, closes, opens, ticker, asOf, false)
+}
+
+// MatchesSectorReliefSignatureWithHysteresis evaluates Sector CFO Relief with asymmetric exit hysteresis
+// when isPriorSurvivor is true (widening RS, VCP, delivery, and ROE exit bands without bypassing 200-SMA or 52W hard gates).
+func MatchesSectorReliefSignatureWithHysteresis(f *yfinance.Fundamentals, closes, opens []float64, ticker string, asOf time.Time, isPriorSurvivor bool) (bool, string) {
 	if f.Sector != "Financial Services" && f.Sector != "Real Estate" {
 		return false, "NOT-FINANCIAL"
 	}
 	if len(closes) < 20 {
 		return false, "INSUFFICIENT-HISTORY"
 	}
+	minRS := 0.0
+	maxVCP := 1.25
+	minDeliv := 0.0
+	minROE := 0.12
+	if isPriorSurvivor {
+		minRS = -0.02
+		maxVCP = 1.35
+		minDeliv = -0.02
+		minROE = 0.11
+	}
+
 	compRS, _, _, _ := yfinance.CalculateCompositeRS(closes, nil, ticker)
-	if compRS <= 0.0 {
+	if compRS <= minRS {
 		return false, "RS-NEGATIVE"
 	}
 	vcpRatio, _ := yfinance.CalculateVCPTightness(closes, opens)
-	if vcpRatio > 1.25 || vcpRatio <= 0.0 {
+	if vcpRatio > maxVCP || vcpRatio <= 0.0 {
 		return false, "VCP-LOOSE"
 	}
 
@@ -1365,7 +1382,7 @@ func MatchesSectorReliefSignature(f *yfinance.Fundamentals, closes, opens []floa
 		}
 		return false, "DELIVERY-STALE"
 	}
-	if delivDelta < 0.0 {
+	if delivDelta < minDeliv {
 		if isProvisional {
 			return false, "DELIV-NEGATIVE-PROVISIONAL"
 		}
@@ -1374,7 +1391,7 @@ func MatchesSectorReliefSignature(f *yfinance.Fundamentals, closes, opens []floa
 
 	if f.Sector == "Financial Services" {
 		effROE := getEffectiveFinancialROE(f)
-		if effROE < 0.12 {
+		if effROE < minROE {
 			return false, "ROE-WEAK"
 		}
 	} else if f.Sector == "Real Estate" {
@@ -1389,9 +1406,44 @@ func MatchesSectorReliefSignature(f *yfinance.Fundamentals, closes, opens []floa
 	return true, "RELIEF-GRANTED"
 }
 
+// FinancialServicesCooldownRemaining counts how many PIT trading sessions remain in a cooldown
+// after a Financial Services ticker exited Stage-1 (trailingPassedSessions ordered oldest -> newest).
+func FinancialServicesCooldownRemaining(trailingPassedSessions []bool, cooldownSessions int) int {
+	if cooldownSessions <= 0 || len(trailingPassedSessions) == 0 {
+		return 0
+	}
+	// If the stock was IN on the most recent prior session, no exit cooldown applies.
+	if trailingPassedSessions[len(trailingPassedSessions)-1] {
+		return 0
+	}
+	outStreak := 0
+	sawPriorIn := false
+	for i := len(trailingPassedSessions) - 1; i >= 0; i-- {
+		if !trailingPassedSessions[i] {
+			outStreak++
+		} else {
+			sawPriorIn = true
+			break
+		}
+	}
+	if !sawPriorIn || outStreak >= cooldownSessions {
+		return 0
+	}
+	return cooldownSessions - outStreak
+}
+
 // ApplySectorCFORelief evaluates cash conversion with macro regime gating.
 func ApplySectorCFORelief(f *yfinance.Fundamentals, closes, opens []float64, ticker string, rEff float64, asOf time.Time) (passed bool, channel string, reasonCode string) {
-	passedSig, reason := MatchesSectorReliefSignature(f, closes, opens, ticker, asOf)
+	return ApplySectorCFOReliefWithHysteresis(f, closes, opens, ticker, rEff, asOf, false, 0)
+}
+
+// ApplySectorCFOReliefWithHysteresis evaluates Sector CFO Relief with asymmetric exit hysteresis
+// and a trading-session re-entry cooldown for Financial Services flicker prevention.
+func ApplySectorCFOReliefWithHysteresis(f *yfinance.Fundamentals, closes, opens []float64, ticker string, rEff float64, asOf time.Time, isPriorSurvivor bool, cooldownSessionsRemaining int) (passed bool, channel string, reasonCode string) {
+	if f != nil && f.Sector == "Financial Services" && !isPriorSurvivor && cooldownSessionsRemaining > 0 {
+		return false, "sector_cfo_relief_cooldown", fmt.Sprintf("FIN-COOLDOWN-%dS", cooldownSessionsRemaining)
+	}
+	passedSig, reason := MatchesSectorReliefSignatureWithHysteresis(f, closes, opens, ticker, asOf, isPriorSurvivor)
 	if passedSig {
 		if rEff >= 0.50 {
 			return true, "sector_cfo_relief_live", reason
