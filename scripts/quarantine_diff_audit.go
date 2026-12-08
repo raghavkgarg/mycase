@@ -1,3 +1,5 @@
+//go:build ignore
+
 // scripts/quarantine_diff_audit.go
 // Audits quarantine classification consistency across launchpad.go, bottleneck.go,
 // staging.go, and stockpicker.quarantine.go on data/mycase.db.

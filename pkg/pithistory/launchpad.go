@@ -78,9 +78,9 @@ t_dates AS (
 }
 
 // SQLQuarantinePredicate returns the canonical SQL boolean condition that evaluates to TRUE when a candidate is quarantined.
+// Sole trigger: institutional distribution flight (delivery_delta <= -0.08).
 func SQLQuarantinePredicate(d1Col, d3Col, vcpCol, delivCol string) string {
-	return fmt.Sprintf(`(((%[1]s IS NOT NULL AND %[1]s <= -4.0 AND NOT (%[3]s <= 0.75 AND %[4]s > 0 AND %[1]s > -10.0)) OR (%[2]s IS NOT NULL AND %[2]s <= -8.0 AND NOT (%[1]s >= 3.0 AND %[3]s <= 0.75 AND %[4]s > 0))) OR (%[4]s IS NOT NULL AND %[4]s <= -0.08))`,
-		d1Col, d3Col, vcpCol, delivCol)
+	return fmt.Sprintf(`(%s IS NOT NULL AND %s <= -0.08)`, delivCol, delivCol)
 }
 
 // SQLNotQuarantinedPredicate returns the canonical SQL boolean condition that evaluates to TRUE when a candidate is NOT quarantined.
@@ -197,7 +197,7 @@ func SQLLaunchpadClassificationCaseFull(d1Col, d3Col, vcpCol, delivCol, compRSCo
 
 // ClassifyLaunchpad evaluates the Launchpad 9-tier state in pure Go.
 func ClassifyLaunchpad(m LaunchpadMetrics) string {
-	if m.IsDecliner || IsCandidateQuarantined(m.Delta1D, m.Delta3D, m.VCPRatio, m.DeliveryDelta) {
+	if IsCandidateQuarantined(m.Delta1D, m.Delta3D, m.VCPRatio, m.DeliveryDelta) {
 		return StateQuarantine
 	}
 

@@ -216,8 +216,8 @@ INSERT INTO pit_candidate_scores (
 -- T-2 (2026-11-25) baseline for ACUTAAS prior quarantine drop
 ('2026-11-25', 'niftytotalmarket', 'earlymb', 'NSE:ACUTAAS', 'Health', true, false, '', 48.1, 35.0, 34.0, 0.20, 0.70, 0.1, 0.0, 0.020, false, 0.0),
 
--- T-1 (2026-11-26): ACUTAAS suffers -14.6pt drop -> active QUARANTINE cooldown on 11-27
-('2026-11-26', 'niftytotalmarket', 'earlymb', 'NSE:ACUTAAS',    'Health', true, false, '', 33.5, 34.0, 33.0, 0.20, 0.70, 0.1, 0.0, 0.010, false, 0.0),
+-- T-1 (2026-11-26): ACUTAAS suffers -9.0% delivery flight -> active QUARANTINE cooldown on 11-27
+('2026-11-26', 'niftytotalmarket', 'earlymb', 'NSE:ACUTAAS',    'Health', true, false, '', 33.5, 34.0, 33.0, 0.20, 0.70, 0.1, 0.0, -0.090, false, 0.0),
 ('2026-11-26', 'niftytotalmarket', 'earlymb', 'NSE:THELEELA',   'Cons',   true, false, '', 50.6, 33.0, 32.0, 0.25, 0.65, 0.2, 0.0, 0.040, true,  0.2),
 ('2026-11-26', 'niftytotalmarket', 'earlymb', 'NSE:BOSCHLTD',   'Auto',   true, false, '', 41.9, 28.0, 27.0, 0.18, 0.72, 0.1, 0.0, 0.030, false, 0.0),
 ('2026-11-26', 'niftytotalmarket', 'earlymb', 'NSE:ZYDUSLIFE',  'Health', true, false, '', 28.3, 30.0, 29.0, 0.10, 0.80, 0.1, 0.0, 0.010, false, 0.0),

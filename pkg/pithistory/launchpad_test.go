@@ -37,8 +37,8 @@ func TestIsCandidateQuarantined(t *testing.T) {
 			delta3D:     ptr(0.0),
 			vcpRatio:    0.85,
 			delivDelta:  0.02,
-			expectedQ:   true,
-			description: "1D drop <= -4.0pt with loose base should be quarantined",
+			expectedQ:   false,
+			description: "1D score drop without delivery flight should not be quarantined",
 		},
 		{
 			name:        "tight_coil_guard_protects_1d_drop",
@@ -47,7 +47,7 @@ func TestIsCandidateQuarantined(t *testing.T) {
 			vcpRatio:    0.65,
 			delivDelta:  0.04,
 			expectedQ:   false,
-			description: "Tight-Coil Guard (VCP <= 0.75, Deliv > 0, 1D drop > -10.0pt) protects moderate shakeout",
+			description: "1D score drop with positive delivery should not be quarantined",
 		},
 		{
 			name:        "extreme_1d_drop_bypasses_tight_coil",
@@ -55,8 +55,8 @@ func TestIsCandidateQuarantined(t *testing.T) {
 			delta3D:     ptr(-11.0),
 			vcpRatio:    0.65,
 			delivDelta:  0.04,
-			expectedQ:   true,
-			description: "Extreme 1D drop <= -10.0pt must be quarantined even if coil is tight",
+			expectedQ:   false,
+			description: "Score drop alone without delivery flight should not be quarantined",
 		},
 		{
 			name:        "3d_bleed_unprotected",
@@ -64,8 +64,8 @@ func TestIsCandidateQuarantined(t *testing.T) {
 			delta3D:     ptr(-8.5),
 			vcpRatio:    0.65,
 			delivDelta:  0.03,
-			expectedQ:   true,
-			description: "3D score bleed <= -8.0pt should be quarantined without rebound",
+			expectedQ:   false,
+			description: "3D score bleed without delivery flight should not be quarantined",
 		},
 		{
 			name:        "rebound_guard_protects_3d_bleed",
@@ -249,14 +249,11 @@ func TestClassifyLaunchpad(t *testing.T) {
 
 func TestSQLQuarantinePredicate(t *testing.T) {
 	pred := SQLQuarantinePredicate("delta_1d", "delta_3d", "vcp_ratio", "delivery_delta")
-	if !strings.Contains(pred, "delta_1d <= -4.0") {
-		t.Errorf("missing delta_1d <= -4.0 in predicate: %s", pred)
+	if strings.Contains(pred, "delta_1d <= -4.0") {
+		t.Errorf("score-drop delta_1d <= -4.0 should not be in predicate: %s", pred)
 	}
-	if !strings.Contains(pred, "vcp_ratio <= 0.75 AND delivery_delta > 0") {
-		t.Errorf("missing tight coil guard in predicate: %s", pred)
-	}
-	if !strings.Contains(pred, "delta_1d >= 3.0") {
-		t.Errorf("missing rebound guard in predicate: %s", pred)
+	if strings.Contains(pred, "delta_3d <= -8.0") {
+		t.Errorf("score-drop delta_3d <= -8.0 should not be in predicate: %s", pred)
 	}
 	if !strings.Contains(pred, "delivery_delta <= -0.08") {
 		t.Errorf("missing outflow guard in predicate: %s", pred)

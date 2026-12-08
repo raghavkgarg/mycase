@@ -1,3 +1,5 @@
+//go:build ignore
+
 // scripts/rebuild_shadow_v4_2.go
 // Creates and populates table pit_candidate_scores_v4_2 in DuckDB data/mycase.db
 // enforcing Dual Gate, Canonical Quarantine, and Pre-Multiplier Reconstruction.

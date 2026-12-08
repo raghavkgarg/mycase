@@ -2,8 +2,10 @@ package stockpicker_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/raghavkgarg/mycase/pkg/config"
+	"github.com/raghavkgarg/mycase/pkg/marketdata"
 	"github.com/raghavkgarg/mycase/pkg/selectiontracker"
 	"github.com/raghavkgarg/mycase/pkg/stockpicker"
 	"github.com/raghavkgarg/mycase/pkg/yfinance"
@@ -38,8 +40,8 @@ func TestEvaluateQuarantineDeltas(t *testing.T) {
 			delta3D:     ptr(0.0),
 			vcpRatio:    0.85,
 			delivDelta:  0.02,
-			expectedQ:   true,
-			description: "1D drop <= -4.0pt with loose base should be quarantined",
+			expectedQ:   false,
+			description: "1D score drop without delivery flight should not be quarantined",
 		},
 		{
 			name:        "tight_coil_guard_protects_1d_drop",
@@ -48,7 +50,7 @@ func TestEvaluateQuarantineDeltas(t *testing.T) {
 			vcpRatio:    0.65,
 			delivDelta:  0.04,
 			expectedQ:   false,
-			description: "Tight-Coil Guard (VCP <= 0.75, Deliv > 0, 1D drop > -10.0pt) protects moderate shakeout",
+			description: "1D score drop with positive delivery should not be quarantined",
 		},
 		{
 			name:        "extreme_1d_drop_bypasses_tight_coil",
@@ -56,8 +58,8 @@ func TestEvaluateQuarantineDeltas(t *testing.T) {
 			delta3D:     ptr(-11.0),
 			vcpRatio:    0.65,
 			delivDelta:  0.04,
-			expectedQ:   true,
-			description: "Extreme 1D drop <= -10.0pt must be quarantined even if coil is tight",
+			expectedQ:   false,
+			description: "Score drop alone without delivery flight should not be quarantined",
 		},
 		{
 			name:        "3d_bleed_unprotected",
@@ -65,8 +67,8 @@ func TestEvaluateQuarantineDeltas(t *testing.T) {
 			delta3D:     ptr(-8.5),
 			vcpRatio:    0.65,
 			delivDelta:  0.03,
-			expectedQ:   true,
-			description: "3D score bleed <= -8.0pt should be quarantined without rebound",
+			expectedQ:   false,
+			description: "3D score bleed without delivery flight should not be quarantined",
 		},
 		{
 			name:        "rebound_guard_protects_3d_bleed",
@@ -119,7 +121,7 @@ func TestIsCandidateQuarantined(t *testing.T) {
 		}
 	})
 
-	t.Run("insufficient_calendar_history", func(t *testing.T) {
+	t.Run("insufficient_calendar_history_clear_without_deliv_flight", func(t *testing.T) {
 		shortCal := []string{"2026-11-20"}
 		status := stockpicker.IsCandidateQuarantined(
 			45.0,
@@ -130,12 +132,12 @@ func TestIsCandidateQuarantined(t *testing.T) {
 			1.0,
 			1.0,
 		)
-		if status.Verdict != stockpicker.VerdictUnverifiable {
-			t.Fatalf("expected UNVERIFIABLE, got %s", status.Verdict)
+		if status.Verdict != stockpicker.VerdictClear {
+			t.Fatalf("expected CLEAR, got %s", status.Verdict)
 		}
 	})
 
-	t.Run("missing_t1_premult_score", func(t *testing.T) {
+	t.Run("missing_t1_premult_score_clear_without_deliv_flight", func(t *testing.T) {
 		status := stockpicker.IsCandidateQuarantined(
 			45.0,
 			0.02,
@@ -145,23 +147,23 @@ func TestIsCandidateQuarantined(t *testing.T) {
 			1.0,
 			1.0,
 		)
-		if status.Verdict != stockpicker.VerdictUnverifiable {
-			t.Fatalf("expected UNVERIFIABLE, got %s", status.Verdict)
+		if status.Verdict != stockpicker.VerdictClear {
+			t.Fatalf("expected CLEAR, got %s", status.Verdict)
 		}
 	})
 
-	t.Run("factor_drop_1d_quarantined", func(t *testing.T) {
+	t.Run("factor_drop_1d_clear_without_deliv_flight", func(t *testing.T) {
 		status := stockpicker.IsCandidateQuarantined(
-			40.0, // T0: 40.0, T-1: 45.0 -> Delta = -5.0 pt <= -4.0
+			40.0, // T0: 40.0, T-1: 45.0 -> Delta = -5.0 pt (no delivery flight)
 			0.02,
 			cal,
 			map[string]float64{"2026-11-19": 45.0, "2026-11-17": 46.0},
-			0.85, // VCP > 0.75 (loose coil)
+			0.85,
 			1.0,
 			1.0,
 		)
-		if status.Verdict != stockpicker.VerdictQuarantined {
-			t.Fatalf("expected QUARANTINED, got %s", status.Verdict)
+		if status.Verdict != stockpicker.VerdictClear {
+			t.Fatalf("expected CLEAR, got %s", status.Verdict)
 		}
 	})
 
@@ -176,13 +178,13 @@ func TestIsCandidateQuarantined(t *testing.T) {
 			1.0,
 		)
 		if status.Verdict != stockpicker.VerdictClear {
-			t.Fatalf("expected CLEAR (exempted by tight coil), got %s (%s)", status.Verdict, status.Reason)
+			t.Fatalf("expected CLEAR, got %s (%s)", status.Verdict, status.Reason)
 		}
 	})
 
-	t.Run("factor_bleed_3d_quarantined", func(t *testing.T) {
+	t.Run("factor_bleed_3d_clear_without_deliv_flight", func(t *testing.T) {
 		status := stockpicker.IsCandidateQuarantined(
-			40.0, // T0: 40.0, T-1: 41.0 (1D delta = -1.0), T-3: 50.0 (3D delta = -10.0 <= -8.0)
+			40.0, // T0: 40.0, T-1: 41.0, T-3: 50.0 (3D delta = -10.0, no delivery flight)
 			0.02,
 			cal,
 			map[string]float64{"2026-11-19": 41.0, "2026-11-17": 50.0},
@@ -190,8 +192,8 @@ func TestIsCandidateQuarantined(t *testing.T) {
 			1.0,
 			1.0,
 		)
-		if status.Verdict != stockpicker.VerdictQuarantined {
-			t.Fatalf("expected QUARANTINED, got %s", status.Verdict)
+		if status.Verdict != stockpicker.VerdictClear {
+			t.Fatalf("expected CLEAR, got %s", status.Verdict)
 		}
 	})
 
@@ -230,10 +232,20 @@ func TestSelectTopNEarlyMultibagger_QuarantineWiring(t *testing.T) {
 	}
 	cal := []string{"2026-11-20", "2026-11-19", "2026-11-18", "2026-11-17"}
 
+	asOf, _ := time.Parse("2006-01-02", "2026-11-20")
+	var flightRecords []marketdata.DeliveryRecord
+	for i := 24; i >= 0; i-- {
+		dStr := asOf.AddDate(0, 0, -i).Format("2006-01-02")
+		pct := 50.0
+		if i < 5 {
+			pct = 40.0 // 5D avg 40% vs 20D baseline 50% => -10.0% DelivΔ (<= -8.0%)
+		}
+		flightRecords = append(flightRecords, marketdata.DeliveryRecord{Date: dStr, DeliveryPct: pct})
+	}
 	funds := map[string]yfinance.Fundamentals{
 		"NSE:CLEAN":        {Sector: "Industrials", MarketCap: 1e11},
-		"NSE:QUAR_NEW":     {Sector: "Industrials", MarketCap: 1e11},
-		"NSE:QUAR_HOLDING": {Sector: "Industrials", MarketCap: 1e11},
+		"NSE:QUAR_NEW":     {Sector: "Industrials", MarketCap: 1e11, DeliveryHistory: flightRecords},
+		"NSE:QUAR_HOLDING": {Sector: "Industrials", MarketCap: 1e11, DeliveryHistory: flightRecords},
 	}
 	tightCloses := make([]float64, 60)
 	tightOpens := make([]float64, 60)
@@ -264,6 +276,7 @@ func TestSelectTopNEarlyMultibagger_QuarantineWiring(t *testing.T) {
 		Scores:                scores,
 		RawScores:             rawScores,
 		PreMultScores:         rawScores,
+		AsOfDate:              "2026-11-20",
 		TradingCalendarDesc:   cal,
 		PreMultHistories:      preMultHistories,
 		RegimeMultiplier:      1.0,

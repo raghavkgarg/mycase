@@ -1,3 +1,5 @@
+//go:build ignore
+
 // scripts/replay_shadow_p90.go
 // Replays EvaluateShadowAdaptiveHurdle across all historical R_eff >= 0.50 PIT runs
 // in data/mycase.db and evaluates T+1 / T+5 / T+10 / T+21 realized forward returns.

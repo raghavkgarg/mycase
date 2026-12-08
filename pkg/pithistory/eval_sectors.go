@@ -539,7 +539,7 @@ func RenderUnifiedSectorSectionC4(w io.Writer, report *SectorDefenseReport) {
 	fmt.Fprintf(w, "\n--- C4. UNIFIED SECTOR CONCENTRATION & CAP DEFENSE AUDIT (Legacy & Shadow Pools) ---\n")
 	allocState := "100% Cash Preservation"
 	if !report.CashPreservation && report.SelectedCount > 0 {
-		allocState = fmt.Sprintf("%d Active Holdings", report.SelectedCount)
+		allocState = fmt.Sprintf("%d Selected (Open + Pending T+1)", report.SelectedCount)
 	}
 	fmt.Fprintf(w, "  * Portfolio Allocation State: %s (MaxStocksPerSector = 3 | MaxSectorWeightCap = 25.0%%)\n", allocState)
 	if len(report.UnifiedSectors) > 0 {

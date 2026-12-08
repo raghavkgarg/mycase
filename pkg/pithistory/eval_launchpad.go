@@ -265,7 +265,7 @@ LIMIT 20;
 				qReason, isQuar = quarantinedMap["NSE:"+cleanSym]
 			}
 
-			if isSec5Decliner || velPattern == "FADE-SHARP" || launchpadState == "QUARANTINE" || isQuar {
+			if launchpadState == "QUARANTINE" || isQuar {
 				launchpadState = "QUARANTINE"
 			}
 
@@ -482,9 +482,7 @@ classified_history AS (
         CASE WHEN s1.passed_stage1 THEN ROUND(s0.raw_score - s1.raw_score, 1) ELSE NULL END as delta_1d,
         CASE WHEN s3.passed_stage1 THEN ROUND(s0.raw_score - s3.raw_score, 1) ELSE NULL END as delta_3d,
         CASE 
-            WHEN (((s0.raw_score - s1.raw_score <= -4.0 AND NOT (s0.vcp_ratio <= 0.75 AND s0.delivery_delta > 0 AND s0.raw_score - s1.raw_score > -10.0))
-                  OR (s0.raw_score - s3.raw_score <= -8.0 AND NOT (s0.raw_score - s1.raw_score >= 3.0 AND s0.vcp_ratio <= 0.75 AND s0.delivery_delta > 0)))
-                  OR s0.delivery_delta <= -0.08)
+            WHEN (s0.delivery_delta IS NOT NULL AND s0.delivery_delta <= -0.08)
                 THEN 'QUARANTINE'
             -- Refined Two-Lane Quality Gate + Pre-Ignition Volume Dry-Up
             WHEN %s THEN 
@@ -615,9 +613,7 @@ classified_history AS (
         s0.as_of_date,
         s0.ticker,
         CASE 
-            WHEN (((s0.raw_score - s1.raw_score <= -4.0 AND NOT (s0.vcp_ratio <= 0.75 AND s0.delivery_delta > 0 AND s0.raw_score - s1.raw_score > -10.0))
-                  OR (s0.raw_score - s3.raw_score <= -8.0 AND NOT (s0.raw_score - s1.raw_score >= 3.0 AND s0.vcp_ratio <= 0.75 AND s0.delivery_delta > 0)))
-                  OR s0.delivery_delta <= -0.08)
+            WHEN (s0.delivery_delta IS NOT NULL AND s0.delivery_delta <= -0.08)
                 THEN 'QUARANTINE'
             WHEN %s THEN 
                 CASE WHEN r0.regime_multiplier >= 0.50 THEN 'ARMED-ACTIVE' ELSE 'ARMED-GUARDED' END
@@ -829,7 +825,7 @@ func RenderLaunchpadRunwayReport(w io.Writer, report *LaunchpadRunwayReport, sec
 	fmt.Fprintln(w, "  • MOM-LOOSE       : Comp RS >= +30.0% & VCP > 0.85 (high RS but base expanding/loose)")
 	fmt.Fprintln(w, "  • VELOCITY-POP    : 1D Δ >= 4.0pt & (VCP > 0.85 OR Deliv Δ < +2.0%) (score pop without base tightness)")
 	fmt.Fprintln(w, "  • BASE-ACCUM      : VCP <= 0.85 (developing structure)")
-	fmt.Fprintln(w, "  • QUARANTINE      : Deliv Δ <= -8.0% (distribution flight) OR Score drop <= -4.0pt in 1D / <= -8.0pt in 3D (tight coil VCP<=0.75 & Deliv>0 exempts moderate 1D dips > -10pt)")
+	fmt.Fprintln(w, "  • QUARANTINE      : Deliv Δ <= -8.0% (institutional distribution flight)")
 	fmt.Fprintln(w, "  • UNFORMED        : VCP > 0.85 without momentum")
 	fmt.Fprintln(w)
 
@@ -1378,9 +1374,7 @@ classified_history AS (
         ROUND(s0.raw_score - s1.raw_score, 1) AS delta_1d,
         ROUND(s0.raw_score - s3.raw_score, 1) AS delta_3d,
         CASE 
-            WHEN (((s0.raw_score - s1.raw_score <= -4.0 AND NOT (s0.vcp_ratio <= 0.75 AND s0.delivery_delta > 0 AND s0.raw_score - s1.raw_score > -10.0))
-                  OR (s0.raw_score - s3.raw_score <= -8.0 AND NOT (s0.raw_score - s1.raw_score >= 3.0 AND s0.vcp_ratio <= 0.75 AND s0.delivery_delta > 0)))
-                  OR s0.delivery_delta <= -0.08)
+            WHEN (s0.delivery_delta IS NOT NULL AND s0.delivery_delta <= -0.08)
                 THEN 'QUARANTINE'
             WHEN s0.vcp_ratio <= 0.70 AND (
                 ((LOWER(COALESCE(s0.sector, '')) LIKE '%%%%health%%%%' OR LOWER(COALESCE(s0.sector, '')) LIKE '%%%%pharma%%%%' OR LOWER(COALESCE(s0.sector, '')) LIKE '%%%%defensive%%%%')
@@ -1525,9 +1519,7 @@ classified_history AS (
         CASE WHEN s3.passed_stage1 THEN ROUND(s0.raw_score - s3.raw_score, 1) ELSE NULL END AS delta_3d,
         s1.passed_stage1,
         CASE 
-            WHEN (((s0.raw_score - s1.raw_score <= -4.0 AND NOT (s0.vcp_ratio <= 0.75 AND s0.delivery_delta > 0 AND s0.raw_score - s1.raw_score > -10.0))
-                  OR (s0.raw_score - s3.raw_score <= -8.0 AND NOT (s0.raw_score - s1.raw_score >= 3.0 AND s0.vcp_ratio <= 0.75 AND s0.delivery_delta > 0)))
-                  OR s0.delivery_delta <= -0.08)
+            WHEN (s0.delivery_delta IS NOT NULL AND s0.delivery_delta <= -0.08)
                 THEN 'QUARANTINE'
             -- Refined Two-Lane Quality Gate + Pre-Ignition Volume Dry-Up
             WHEN %s THEN 

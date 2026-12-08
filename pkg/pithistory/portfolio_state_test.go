@@ -136,6 +136,14 @@ func TestReconcileSynthesisWithPortfolio(t *testing.T) {
 		CashBalance:         20854,
 		OpenPositions: []PaperPosition{
 			{
+				Ticker:        "NSE:AEROFLEX",
+				Sector:        "Industrials",
+				Status:        PaperStatusOpen,
+				CurrPrice:     505.50,
+				Shares:        20.0,
+				EntryEffScore: 45.1,
+			},
+			{
 				Ticker:        "NSE:AFFLE",
 				Sector:        "Communication Services",
 				Status:        PaperStatusOpen,
@@ -166,18 +174,65 @@ func TestReconcileSynthesisWithPortfolio(t *testing.T) {
 			Ticker:         "NSE:AFFLE",
 			DeploymentGate: 30.0,
 		},
+		NearestCandidate: SynthesisNearestCandidate{
+			Ticker: "NSE:AEROFLEX",
+		},
 		EliminatedCandidates: []SynthesisEliminatedCandidate{
 			{Ticker: "NSE:GODREJAGRO", Reason: "SCORE_ACCUMULATION_GATE", Trajectory: "A_STEADY"},
 			{Ticker: "NSE:SAILIFE", Reason: "PEAD_GRADUATION_PARADOX_0_PCT_HIT", Trajectory: "A_STEADY"},
 		},
 	}
 
-	ReconcileSynthesisWithPortfolio(facts, state, nil)
+	lp := &LaunchpadRunwayReport{
+		Candidates: []LaunchpadCandidate{
+			{Ticker: "NSE:AEROFLEX", State: "BASE-STRONG", ST0: 30.1, EffectiveScore: 45.1, DeliveryDelta: 0.052, VCPRatio: 0.50},
+			{Ticker: "NSE:KMEW", State: "BASE-STRONG", ST0: 38.2, EffectiveScore: 39.2, DeliveryDelta: -0.004, VCPRatio: 0.65},
+		},
+	}
+	ReconcileSynthesisWithPortfolio(facts, state, lp)
 
 	if facts.TopCandidate.Ticker != "NSE:THELEELA" {
 		t.Fatalf("expected held NSE:AFFLE replaced by top pending NSE:THELEELA, got %s", facts.TopCandidate.Ticker)
 	}
+	if facts.NearestCandidate.Ticker != "NSE:KMEW" {
+		t.Fatalf("expected held NSE:AEROFLEX skipped in NearestCandidate in favor of NSE:KMEW, got %s", facts.NearestCandidate.Ticker)
+	}
 	if len(facts.EliminatedCandidates) != 1 || facts.EliminatedCandidates[0].Ticker != "NSE:SAILIFE" {
 		t.Fatalf("expected NSE:GODREJAGRO removed from EliminatedCandidates, got %+v", facts.EliminatedCandidates)
+	}
+}
+
+func TestBuildCanonicalPortfolioState_CurrEffScoreNotOverwrittenByStaleAction(t *testing.T) {
+	ledger := &PaperLedgerSummary{
+		AsOfDate:    "2026-12-08",
+		TotalEquity: 200000,
+		OpenPositions: []PaperPosition{
+			{
+				Ticker:        "NSE:KMEW",
+				Sector:        "Industrials",
+				Status:        PaperStatusOpen,
+				CurrPrice:     724.10,
+				Shares:        13.81,
+				EntryEffScore: 38.8,
+				CurrEffScore:  36.8,
+				DaysHeld:      1,
+			},
+		},
+		TodayActions: []PaperActionItem{
+			{
+				Ticker:   "NSE:KMEW",
+				Action:   "BUY_FILL",
+				EffScore: 38.8,
+			},
+		},
+	}
+
+	state := BuildCanonicalPortfolioState("2026-12-08", ledger, nil)
+	h, ok := state.ByTicker["NSE:KMEW"]
+	if !ok {
+		t.Fatal("expected NSE:KMEW in canonical state")
+	}
+	if math.Abs(h.EffScore-36.8) > 1e-6 {
+		t.Fatalf("expected CurrEffScore 36.8 to take precedence over TodayActions, got %.1f", h.EffScore)
 	}
 }

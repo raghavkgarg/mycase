@@ -393,20 +393,20 @@ func TestFormatDiagnosticFootprint(t *testing.T) {
 		t.Errorf("expected 'Energy coil awaiting volume', got %q", d3)
 	}
 
-	// Decliner / Breakdown
+	// Distribution flight quarantine
 	d1_neg5_6 := -5.6
 	d3_pos5_8 := 5.8
-	d4 := FormatDiagnosticFootprint("BASE-ACCUM", "FADE-SHARP", 0.66, 0.103, 0.069, 0.19, true, &d1_neg5_6, &d3_pos5_8)
-	if d4 != "🛑 QUARANTINE (-5.6pt)" {
-		t.Errorf("expected '🛑 QUARANTINE (-5.6pt)', got %q", d4)
+	d4 := FormatDiagnosticFootprint("QUARANTINE", "FADE-SHARP", 0.66, -0.09, 0.069, 0.19, true, &d1_neg5_6, &d3_pos5_8)
+	if d4 != "🛑 QUARANTINE (Deliv -9.0%)" {
+		t.Errorf("expected '🛑 QUARANTINE (Deliv -9.0%%)', got %q", d4)
 	}
 
-	// Multi-day bleed
+	// Score fade without delivery flight should not be quarantined
 	d1_neg0_9 := -0.9
 	d3_neg12_8 := -12.8
 	d5 := FormatDiagnosticFootprint("BASE-STRONG", "FADE-SHARP", 0.71, 0.037, 0.301, 0.17, false, &d1_neg0_9, &d3_neg12_8)
-	if d5 != "🛑 QUARANTINE (3D -12.8pt)" {
-		t.Errorf("expected '🛑 QUARANTINE (3D -12.8pt)', got %q", d5)
+	if strings.Contains(d5, "QUARANTINE") {
+		t.Errorf("expected no QUARANTINE for score fade without delivery flight, got %q", d5)
 	}
 
 	// Score CV stealth high

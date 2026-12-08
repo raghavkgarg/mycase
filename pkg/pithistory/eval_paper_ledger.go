@@ -146,7 +146,11 @@ func renderPaperLedgerBody(w io.Writer, s *PaperLedgerSummary, titlePrefix strin
 
 	if len(s.OpenPositions) > 0 {
 		fmt.Fprintln(w)
-		fmt.Fprintln(w, "  ▶ OPEN & PENDING PAPER POSITIONS:")
+		if strings.HasPrefix(titlePrefix, "A7.") {
+			fmt.Fprintln(w, "  ▶ OPEN & PENDING PROBE POSITIONS (Counterfactual):")
+		} else {
+			fmt.Fprintln(w, "  ▶ OPEN & PENDING PAPER POSITIONS:")
+		}
 		fmt.Fprintf(w, "  %-14s | %-12s | %-10s | %-10s | %-10s | %9s | %9s | %10s | %7s | %5s | %s\n",
 			"Ticker", "Status", "Buy Rec", "Entry Date", "Exit Rec", "Entry Px", "Curr Px", "Unrlzd", "Ret %", "Days", "Fill / Note")
 		fmt.Fprintln(w, "  "+strings.Repeat("-", 138))

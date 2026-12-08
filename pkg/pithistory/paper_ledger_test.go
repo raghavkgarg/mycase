@@ -197,7 +197,7 @@ func TestPaperLedger_BreakdownOverrideCompoundGuard(t *testing.T) {
 		{"2026-11-24", "NSE:ZYDUSLIFE", "Healthcare", 40.0, 36.0, 0.90, 0.02, false},
 		{"2026-11-25", "NSE:ZYDUSLIFE", "Healthcare", 39.0, 35.1, 0.90, 0.02, false},
 		{"2026-11-26", "NSE:ZYDUSLIFE", "Healthcare", 38.0, 34.2, 0.90, 0.01, false},
-		{"2026-11-27", "NSE:ZYDUSLIFE", "Healthcare", 22.0, 28.6, 0.98, -0.025, false},
+		{"2026-11-27", "NSE:ZYDUSLIFE", "Healthcare", 22.0, 28.6, 0.98, -0.085, false},
 
 		{"2026-11-23", "NSE:REBOUND", "Consumer Defensive", 45.0, 40.5, 0.80, 0.02, true},
 		{"2026-11-24", "NSE:REBOUND", "Consumer Defensive", 45.0, 40.5, 0.80, 0.02, false},

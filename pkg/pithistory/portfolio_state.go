@@ -109,10 +109,12 @@ func BuildCanonicalPortfolioState(asOfDate string, paperLedger *PaperLedgerSumma
 			}
 			eff := p.CurrEffScore
 			if eff <= 0 {
-				eff = p.EntryEffScore
+				if s, ok := actionScore[p.Ticker]; ok && s > 0 {
+					eff = s
+				}
 			}
-			if s, ok := actionScore[p.Ticker]; ok && s > 0 {
-				eff = s
+			if eff <= 0 {
+				eff = p.EntryEffScore
 			}
 			h := CanonicalHolding{
 				Ticker:            p.Ticker,

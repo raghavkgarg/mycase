@@ -358,11 +358,29 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 		if topLpCand.Verdict != "" {
 			topCandObj.ValuationTier = standardizeValuationTier(topLpCand.Verdict)
 		}
+		if topLpCand.UpsidePct != nil {
+			topCandObj.ValuationMosVsUniverse = math.Round((*topLpCand.UpsidePct)*10.0) / 10.0
+		}
 		if topLpCand.TrajectoryClass != "" {
 			topCandObj.TrajectoryClass = topLpCand.TrajectoryClass
 		}
 		if topLpCand.PillarTag != "" {
 			topCandObj.LoadBearingPillar = topLpCand.PillarTag
+		}
+	} else if p != nil && p.db != nil && asOf != "" && topCandObj.Ticker != "" && topCandObj.Ticker != "None" {
+		var upsidePtr *float64
+		var verdictPtr *string
+		if err := p.db.QueryRowContext(ctx, `
+			SELECT upside_pct, mos_verdict
+			FROM v_pit_candidate_scores
+			WHERE as_of_date = ? AND index_name = ? AND method = ? AND ticker = ?
+		`, asOf, indexName, method, topCandObj.Ticker).Scan(&upsidePtr, &verdictPtr); err == nil {
+			if verdictPtr != nil && *verdictPtr != "" {
+				topCandObj.ValuationTier = standardizeValuationTier(*verdictPtr)
+			}
+			if upsidePtr != nil {
+				topCandObj.ValuationMosVsUniverse = math.Round((*upsidePtr)*10.0) / 10.0
+			}
 		}
 	}
 
@@ -507,117 +525,7 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 			}
 		}
 		if bestCand != nil {
-			c := *bestCand
-				nearest.Ticker = c.Ticker
-				nearest.Tier = c.State
-				nearest.RawScore = math.Round(c.ST0*10.0) / 10.0
-				nearest.DelivDelta = math.Round(c.DeliveryDelta*1000.0) / 10.0
-				if c.PillarTag != "" {
-					nearest.LoadBearingPillar = c.PillarTag
-				}
-				if c.Verdict != "" {
-					nearest.ValuationTier = standardizeValuationTier(c.Verdict)
-				}
-				nearest.SmoothedEffToday = math.Round(c.EffectiveScore*10.0) / 10.0
-				t1Eff := 0.30*(c.ST0*rEff) + 0.70*c.EffectiveScore
-				nearest.SmoothedEffT1 = math.Round(t1Eff*100.0) / 100.0
-				nearest.HurdleGapT1 = math.Round((t1Eff-30.0)*100.0) / 100.0
-				nearest.TrajectoryBoundaryProximity = false
-				nearest.TrajectoryBandMargin = 0.0
-				if c.Delta1D != nil && c.Delta3D != nil {
-					nearest.ScoreVelocity3DDelta = math.Round(*c.Delta3D*10.0) / 10.0
-					d1 := *c.Delta1D
-					d3 := *c.Delta3D
-					denom := math.Max(math.Abs(d1), 0.5)
-					ratio := math.Abs((d3/3.0)-d1) / denom
-					if ratio < 0.40 {
-						margin := math.Round((0.40-ratio)*100.0) / 100.0
-						if margin <= 0.05 {
-							nearest.TrajectoryBoundaryProximity = true
-							nearest.TrajectoryBandMargin = margin
-						}
-					}
-				} else if c.Delta3D != nil {
-					nearest.ScoreVelocity3DDelta = math.Round(*c.Delta3D*10.0) / 10.0
-				}
-				if c.State == "QUARANTINE" {
-					nearest.BindingConstraint = "QUARANTINE_COOLDOWN"
-					nearest.BindingConditionDetail = "QUARANTINE PROBATION (prior session momentum shock cooldown)"
-				} else if c.VCPRatio > 0.60 {
-					nearest.BindingConstraint = "BASE_VOLATILITY_COMPRESSION"
-					nearest.BindingConditionDetail = fmt.Sprintf("VCP_CONTRACTION (%.2f vs <=0.60 ARMED threshold)", c.VCPRatio)
-				} else {
-					nearest.BindingConstraint = "PRE_IGNITION_VOLUME"
-					nearest.BindingConditionDetail = fmt.Sprintf("PRE_VOL_CONFIRMATION (Pre-Vol <=0.85 dry-up confirmation; VCP %.2f base cleared)", c.VCPRatio)
-				}
-
-				dailyVelocity := nearest.ScoreVelocity3DDelta / 3.0
-				if dailyVelocity <= 0.01 {
-					dailyVelocity = nearest.SmoothedEffT1 - nearest.SmoothedEffToday
-				}
-				if dailyVelocity <= 0.01 {
-					dailyVelocity = 1.0
-				}
-
-				neededPts := 30.0 - nearest.SmoothedEffToday
-				sessionsToGate := 0
-				if neededPts > 0 {
-					if nearest.SmoothedEffT1 >= 30.0 {
-						sessionsToGate = 1
-					} else {
-						sessionsToGate = int(math.Ceil(neededPts / dailyVelocity))
-						if sessionsToGate < 1 {
-							sessionsToGate = 1
-						}
-					}
-				}
-				nearest.SessionsToSmoothedGate = sessionsToGate
-
-				cvEst := 0
-				if c.ScoreCV > 0.08 {
-					cvEst = int(math.Ceil((c.ScoreCV - 0.08) / 0.10))
-					if cvEst < 1 {
-						cvEst = 1
-					}
-				}
-				nearest.CVSessionsEstimated = cvEst
-
-				vcpEst := 0
-				if c.VCPRatio > 0.60 {
-					vcpEst = int(math.Ceil((c.VCPRatio - 0.60) / 0.05))
-					if vcpEst < 1 {
-						vcpEst = 1
-					}
-				}
-
-				armedBlockerSessions := 2
-				armedBlockerDesc := "Pre-Vol confirmation <= 0.85"
-				if vcpEst > 0 {
-					armedBlockerSessions = vcpEst
-					armedBlockerDesc = fmt.Sprintf("VCP contraction (%.2f -> <=0.60)", c.VCPRatio)
-				}
-
-				nearest.SessionsToArmedConfirmation = sessionsToGate + armedBlockerSessions
-				if vcpEst > 0 {
-					nearest.CVFormula = fmt.Sprintf("VCP/CV model: VCP %.2f requires contraction to <=0.60 (~%d sessions) | CV %.2f for STEALTH-HIGH (~%d sessions)", c.VCPRatio, vcpEst, c.ScoreCV, cvEst)
-				} else {
-					nearest.CVFormula = fmt.Sprintf("VCP/Vol model: VCP %.2f in base zone (<=0.60 cleared) | Requires ~%d sessions Pre-Vol volume dry-up confirmation (<=0.85)", c.VCPRatio, armedBlockerSessions)
-				}
-				sessionWord := "session"
-				if sessionsToGate != 1 {
-					sessionWord = "sessions"
-				}
-				maxConcurrent := sessionsToGate
-				if armedBlockerSessions > maxConcurrent {
-					maxConcurrent = armedBlockerSessions
-				}
-				if nearest.SmoothedEffT1 >= 30.0 {
-					nearest.FormulaAudit = fmt.Sprintf("smoothed_gate: T+1 projection 0.30*(%.1f*%.2f) + 0.70*%.1f = %.2f pts (>= 30.0 gate -> %d %s); armed_status: requires %d sessions of %s -> total %d sessions confirmation (sequential model; concurrent clearance could compress to %d sessions)",
-						c.ST0, rEff, nearest.SmoothedEffToday, nearest.SmoothedEffT1, sessionsToGate, sessionWord, armedBlockerSessions, armedBlockerDesc, nearest.SessionsToArmedConfirmation, maxConcurrent)
-				} else {
-					nearest.FormulaAudit = fmt.Sprintf("smoothed_gate: T+1 proj 0.30*(%.1f*%.2f) + 0.70*%.1f = %.2f pts (< 30.0; ceil((30.0 - %.1f) / %.2f [daily velocity]) = %d %s); armed_status: requires %d sessions of %s -> total %d sessions confirmation (sequential model; concurrent clearance could compress to %d sessions)",
-						c.ST0, rEff, nearest.SmoothedEffToday, nearest.SmoothedEffT1, nearest.SmoothedEffToday, dailyVelocity, sessionsToGate, sessionWord, armedBlockerSessions, armedBlockerDesc, nearest.SessionsToArmedConfirmation, maxConcurrent)
-				}
+			populateNearestCandidate(&nearest, *bestCand, rEff)
 		}
 	}
 
@@ -886,10 +794,139 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 	}
 }
 
+func populateNearestCandidate(nearest *SynthesisNearestCandidate, c LaunchpadCandidate, rEff float64) {
+	if rEff <= 0 {
+		rEff = 1.0
+	}
+	nearest.Ticker = c.Ticker
+	nearest.Tier = c.State
+	nearest.RawScore = math.Round(c.ST0*10.0) / 10.0
+	nearest.DelivDelta = math.Round(c.DeliveryDelta*1000.0) / 10.0
+	if c.PillarTag != "" {
+		nearest.LoadBearingPillar = c.PillarTag
+	}
+	if c.Verdict != "" {
+		nearest.ValuationTier = standardizeValuationTier(c.Verdict)
+	}
+	nearest.SmoothedEffToday = math.Round(c.EffectiveScore*10.0) / 10.0
+	t1Eff := 0.30*(c.ST0*rEff) + 0.70*c.EffectiveScore
+	nearest.SmoothedEffT1 = math.Round(t1Eff*100.0) / 100.0
+	nearest.HurdleGapT1 = math.Round((t1Eff-30.0)*100.0) / 100.0
+	nearest.TrajectoryBoundaryProximity = false
+	nearest.TrajectoryBandMargin = 0.0
+	if c.Delta1D != nil && c.Delta3D != nil {
+		nearest.ScoreVelocity3DDelta = math.Round(*c.Delta3D*10.0) / 10.0
+		d1 := *c.Delta1D
+		d3 := *c.Delta3D
+		denom := math.Max(math.Abs(d1), 0.5)
+		ratio := math.Abs((d3/3.0)-d1) / denom
+		if ratio < 0.40 {
+			margin := math.Round((0.40-ratio)*100.0) / 100.0
+			if margin <= 0.05 {
+				nearest.TrajectoryBoundaryProximity = true
+				nearest.TrajectoryBandMargin = margin
+			}
+		}
+	} else if c.Delta3D != nil {
+		nearest.ScoreVelocity3DDelta = math.Round(*c.Delta3D*10.0) / 10.0
+	}
+	if c.State == "QUARANTINE" {
+		nearest.BindingConstraint = "QUARANTINE_COOLDOWN"
+		nearest.BindingConditionDetail = "QUARANTINE PROBATION (prior session institutional delivery flight cooldown)"
+	} else if c.VCPRatio > 0.60 {
+		nearest.BindingConstraint = "BASE_VOLATILITY_COMPRESSION"
+		nearest.BindingConditionDetail = fmt.Sprintf("VCP_CONTRACTION (%.2f vs <=0.60 ARMED threshold)", c.VCPRatio)
+	} else {
+		nearest.BindingConstraint = "PRE_IGNITION_VOLUME"
+		nearest.BindingConditionDetail = fmt.Sprintf("PRE_VOL_CONFIRMATION (Pre-Vol <=0.85 dry-up confirmation; VCP %.2f base cleared)", c.VCPRatio)
+	}
+
+	dailyVelocity := nearest.ScoreVelocity3DDelta / 3.0
+	if dailyVelocity <= 0.01 {
+		dailyVelocity = nearest.SmoothedEffT1 - nearest.SmoothedEffToday
+	}
+	if dailyVelocity <= 0.01 {
+		dailyVelocity = 1.0
+	}
+
+	neededPts := 30.0 - nearest.SmoothedEffToday
+	sessionsToGate := 0
+	if neededPts > 0 {
+		if nearest.SmoothedEffT1 >= 30.0 {
+			sessionsToGate = 1
+		} else {
+			sessionsToGate = int(math.Ceil(neededPts / dailyVelocity))
+			if sessionsToGate < 1 {
+				sessionsToGate = 1
+			}
+		}
+	}
+	nearest.SessionsToSmoothedGate = sessionsToGate
+
+	cvEst := 0
+	if c.ScoreCV > 0.08 {
+		cvEst = int(math.Ceil((c.ScoreCV - 0.08) / 0.10))
+		if cvEst < 1 {
+			cvEst = 1
+		}
+	}
+	nearest.CVSessionsEstimated = cvEst
+
+	vcpEst := 0
+	if c.VCPRatio > 0.60 {
+		vcpEst = int(math.Ceil((c.VCPRatio - 0.60) / 0.05))
+		if vcpEst < 1 {
+			vcpEst = 1
+		}
+	}
+
+	armedBlockerSessions := 2
+	armedBlockerDesc := "Pre-Vol confirmation <= 0.85"
+	if vcpEst > 0 {
+		armedBlockerSessions = vcpEst
+		armedBlockerDesc = fmt.Sprintf("VCP contraction (%.2f -> <=0.60)", c.VCPRatio)
+	}
+
+	nearest.SessionsToArmedConfirmation = sessionsToGate + armedBlockerSessions
+	if vcpEst > 0 {
+		nearest.CVFormula = fmt.Sprintf("VCP/CV model: VCP %.2f requires contraction to <=0.60 (~%d sessions) | CV %.2f for STEALTH-HIGH (~%d sessions)", c.VCPRatio, vcpEst, c.ScoreCV, cvEst)
+	} else {
+		nearest.CVFormula = fmt.Sprintf("VCP/Vol model: VCP %.2f in base zone (<=0.60 cleared) | Requires ~%d sessions Pre-Vol volume dry-up confirmation (<=0.85)", c.VCPRatio, armedBlockerSessions)
+	}
+	sessionWord := "session"
+	if sessionsToGate != 1 {
+		sessionWord = "sessions"
+	}
+	maxConcurrent := sessionsToGate
+	if armedBlockerSessions > maxConcurrent {
+		maxConcurrent = armedBlockerSessions
+	}
+	if nearest.SmoothedEffT1 >= 30.0 {
+		nearest.FormulaAudit = fmt.Sprintf("smoothed_gate: T+1 projection 0.30*(%.1f*%.2f) + 0.70*%.1f = %.2f pts (>= 30.0 gate -> %d %s); armed_status: requires %d sessions of %s -> total %d sessions confirmation (sequential model; concurrent clearance could compress to %d sessions)",
+			c.ST0, rEff, nearest.SmoothedEffToday, nearest.SmoothedEffT1, sessionsToGate, sessionWord, armedBlockerSessions, armedBlockerDesc, nearest.SessionsToArmedConfirmation, maxConcurrent)
+	} else {
+		nearest.FormulaAudit = fmt.Sprintf("smoothed_gate: T+1 proj 0.30*(%.1f*%.2f) + 0.70*%.1f = %.2f pts (< 30.0; ceil((30.0 - %.1f) / %.2f [daily velocity]) = %d %s); armed_status: requires %d sessions of %s -> total %d sessions confirmation (sequential model; concurrent clearance could compress to %d sessions)",
+			c.ST0, rEff, nearest.SmoothedEffToday, nearest.SmoothedEffT1, nearest.SmoothedEffToday, dailyVelocity, sessionsToGate, sessionWord, armedBlockerSessions, armedBlockerDesc, nearest.SessionsToArmedConfirmation, maxConcurrent)
+	}
+}
+
 // ReconcileSynthesisWithPortfolio aligns Part E synthesis facts with the canonical portfolio state
 // so held positions are not re-evaluated as fresh Top Candidates and approved T+1 buys (e.g. SECTOR_SPLIT)
 // are not listed as disqualified in §E2. Preserves the SynthesisPayload JSON schema identically.
 func ReconcileSynthesisWithPortfolio(facts *SynthesisPayload, state *CanonicalPortfolioState, launchpadReport *LaunchpadRunwayReport) {
+	ReconcileSynthesisWithPortfolioWithDB(context.Background(), nil, "", "", "", facts, state, launchpadReport)
+}
+
+// ReconcileSynthesisWithPortfolioWithDB aligns Part E synthesis facts with the canonical portfolio state
+// and falls back to v_pit_candidate_scores when a queued T+1 buy is outside the top-20 §B1 runway slice.
+func ReconcileSynthesisWithPortfolioWithDB(
+	ctx context.Context,
+	p *DB,
+	indexName, method, asOfDate string,
+	facts *SynthesisPayload,
+	state *CanonicalPortfolioState,
+	launchpadReport *LaunchpadRunwayReport,
+) {
 	if facts == nil || state == nil || !state.FromPaperLedger {
 		return
 	}
@@ -927,15 +964,18 @@ func ReconcileSynthesisWithPortfolio(facts *SynthesisPayload, state *CanonicalPo
 			facts.TopCandidate.Disqualified = false
 			facts.TopCandidate.DisqualificationReason = "QUALIFIED FOR SELECTION (T+1 BUY QUEUED)"
 
-			// Update raw/T+1/valuation/pillar fields from launchpadReport so no stale fields carry over from the held ticker
+			// Update raw/T+1/valuation/pillar fields from launchpadReport (or v_pit_candidate_scores if outside top-20 §B1)
+			// so no stale fields carry over from the held ticker.
+			rEff := facts.Regime.REff
+			if rEff <= 0 {
+				rEff = 1.0
+			}
+			matchedLP := false
 			if launchpadReport != nil {
 				for _, c := range launchpadReport.Candidates {
 					if c.Ticker == topPending.Ticker {
+						matchedLP = true
 						facts.TopCandidate.RawScore = math.Round(c.ST0*10.0) / 10.0
-						rEff := facts.Regime.REff
-						if rEff <= 0 {
-							rEff = 1.0
-						}
 						t1Eff := 0.30*(c.ST0*rEff) + 0.70*c.EffectiveScore
 						facts.TopCandidate.SmoothedEffT1 = math.Round(t1Eff*100.0) / 100.0
 						facts.TopCandidate.ClearsSmoothedGateT1 = t1Eff >= facts.TopCandidate.DeploymentGate
@@ -959,9 +999,55 @@ func ReconcileSynthesisWithPortfolio(facts *SynthesisPayload, state *CanonicalPo
 					}
 				}
 			}
+			if !matchedLP && p != nil && p.db != nil && asOfDate != "" {
+				var rawSc, smoothSc float64
+				var upsidePtr *float64
+				var verdictPtr *string
+				if err := p.db.QueryRowContext(ctx, `
+					SELECT raw_score, COALESCE(smoothed_score, raw_score), upside_pct, mos_verdict
+					FROM v_pit_candidate_scores
+					WHERE as_of_date = ? AND index_name = ? AND method = ? AND ticker = ?
+				`, asOfDate, indexName, method, topPending.Ticker).Scan(&rawSc, &smoothSc, &upsidePtr, &verdictPtr); err == nil {
+					facts.TopCandidate.RawScore = math.Round(rawSc*10.0) / 10.0
+					proj := stockpicker.ComputeProjectionAndBoundary(rawSc, smoothSc, rEff, facts.TopCandidate.DeploymentGate)
+					facts.TopCandidate.SmoothedEffT1 = math.Round(proj.EffScoreT1*100.0) / 100.0
+					facts.TopCandidate.ClearsSmoothedGateT1 = proj.EffScoreT1 >= facts.TopCandidate.DeploymentGate
+					facts.TopCandidate.RegimeStopLossOptimistic = math.Round(proj.Floor*10000.0) / 10000.0
+					facts.TopCandidate.RegimeStopLossStress15Pct = math.Round(proj.StressFloor*10000.0) / 10000.0
+					if verdictPtr != nil && *verdictPtr != "" {
+						facts.TopCandidate.ValuationTier = standardizeValuationTier(*verdictPtr)
+					}
+					if upsidePtr != nil {
+						facts.TopCandidate.ValuationMosVsUniverse = math.Round((*upsidePtr)*10.0) / 10.0
+					}
+				}
+			}
 		} else {
 			facts.TopCandidate.Disqualified = false
 			facts.TopCandidate.DisqualificationReason = "HELD IN BOOK (ACTIVE POSITION)"
+		}
+	}
+
+	// 3b. Ensure NearestCandidate (§E8) is not already an active or pending holding in the book
+	if launchpadReport != nil {
+		if _, inBook := state.ByTicker[facts.NearestCandidate.Ticker]; inBook {
+			isTopDisqualified := facts.TopCandidate.LagPeakRisk || facts.TopCandidate.TrajectoryClass == "B_FRONT_LOADED_SURGE"
+			var bestCand *LaunchpadCandidate
+			for i := range launchpadReport.Candidates {
+				cand := &launchpadReport.Candidates[i]
+				if _, held := state.ByTicker[cand.Ticker]; held {
+					continue
+				}
+				if (!isTopDisqualified || cand.Ticker != facts.TopCandidate.Ticker) &&
+					(cand.State == "STEALTH-LOW" || cand.State == "STEALTH-HIGH" || cand.State == "COIL-COMPRESS" || cand.State == "BASE-STRONG") {
+					if bestCand == nil || cand.EffectiveScore > bestCand.EffectiveScore {
+						bestCand = cand
+					}
+				}
+			}
+			if bestCand != nil {
+				populateNearestCandidate(&facts.NearestCandidate, *bestCand, facts.Regime.REff)
+			}
 		}
 	}
 

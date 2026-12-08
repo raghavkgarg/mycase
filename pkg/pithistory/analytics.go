@@ -259,7 +259,7 @@ func (p *DB) RunDeepAnalysisWithOptions(ctx context.Context, indexName, method s
 	paperLedgerSummary, _ := p.AnalyzePaperLedger(ctx, latestRun.AsOfDate, indexName, method)
 	portfolioState := BuildCanonicalPortfolioState(latestRun.AsOfDate, paperLedgerSummary, execReport)
 	ApplyCanonicalPortfolioState(portfolioState, execReport, sectorReport, regimeReport)
-	ReconcileSynthesisWithPortfolio(synthesisFacts, portfolioState, launchpadReport)
+	ReconcileSynthesisWithPortfolioWithDB(ctx, p, indexName, method, latestRun.AsOfDate, synthesisFacts, portfolioState, launchpadReport)
 	b2Method := method + "_b2probe"
 	b2Cfg := DefaultB2ProbePaperLedgerConfig(method)
 	b2Cfg.DataIntegrityGated = dataIntegrityGated

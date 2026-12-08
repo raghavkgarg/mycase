@@ -1062,16 +1062,12 @@ func ColorizeUpside(upsidePtr *float64, width int) string {
 
 // FormatDiagnosticFootprint derives a concise, plain-English qualitative take
 func FormatDiagnosticFootprint(state, pattern string, vcp, deliv, compRS, scoreCV float64, isDecliner bool, delta1D, delta3D *float64, preVol ...*float64) string {
-	// 1. Confirmed score decliners / sharp breakdowns (Quarantined)
-	if state == StateQuarantine || isDecliner || pattern == "FADE-SHARP" || IsCandidateQuarantined(delta1D, delta3D, vcp, deliv) {
-		if delta1D != nil && *delta1D <= -4.0 {
-			return fmt.Sprintf("🛑 QUARANTINE (%+.1fpt)", *delta1D)
-		} else if delta3D != nil && *delta3D <= -8.0 {
-			return fmt.Sprintf("🛑 QUARANTINE (3D %+.1fpt)", *delta3D)
-		} else if deliv <= -0.08 {
+	// 1. Confirmed institutional distribution flight (Quarantined)
+	if state == StateQuarantine || IsCandidateQuarantined(delta1D, delta3D, vcp, deliv) {
+		if deliv <= -0.08 {
 			return fmt.Sprintf("🛑 QUARANTINE (Deliv %+.1f%%)", deliv*100)
 		}
-		return "🛑 QUARANTINE: Score drop"
+		return "🛑 QUARANTINE: Distribution flight"
 	}
 
 	// 2. Fading bases

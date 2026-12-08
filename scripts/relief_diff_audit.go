@@ -1,3 +1,5 @@
+//go:build ignore
+
 // scripts/relief_diff_audit.go
 // Standalone audit script evaluating Financial Services and Real Estate Stage-1 relief membership
 // specifically for the Early Multibagger ('earlymb') strategy across the 57 historical trading dates in data/mycase.db.

@@ -1507,7 +1507,7 @@ func RenderExecutiveSummaryReport(w io.Writer, report *ExecutiveSummaryReport) {
 	lpAccum = formatCompactAccumWatch(lpAccum, 46)
 
 	qCount := report.LaunchpadQuarant
-	qLine := fmt.Sprintf("%d Quarantined (delivery/bleed guards)", qCount)
+	qLine := fmt.Sprintf("%d Quarantined (delivery flight <= -8.0%%)", qCount)
 	if qCount == 0 {
 		qLine = "Quarantine Sentry: 0 candidates suppressed"
 	}
@@ -1800,7 +1800,7 @@ func RenderSectionA3(w io.Writer, report *ExecutiveSummaryReport) {
 	lpAccum = formatCompactAccumWatch(lpAccum, 46)
 
 	qCount := report.LaunchpadQuarant
-	qLine := fmt.Sprintf("%d Quarantined (delivery/bleed guards)", qCount)
+	qLine := fmt.Sprintf("%d Quarantined (delivery flight <= -8.0%%)", qCount)
 	if qCount == 0 {
 		qLine = "Quarantine Sentry: 0 candidates suppressed"
 	}

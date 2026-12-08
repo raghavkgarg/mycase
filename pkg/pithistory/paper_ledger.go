@@ -18,7 +18,7 @@ const (
 
 	// paperLedgerLogicVersion should be bumped whenever paper-ledger entry/exit/event rules change
 	// so SyncPaperLedger automatically backfills stale cached rows.
-	paperLedgerLogicVersion = "v3_2L_12slot_guards"
+	paperLedgerLogicVersion = "v3_2M_curr_effscore_fills"
 )
 
 func paperLedgerSignature(cfg PaperLedgerConfig) string {
@@ -511,6 +511,11 @@ func (p *DB) stepPaperLedgerDate(
 		pos.AllocatedCapital -= trimCost
 		pos.Shares -= trimShares
 		pos.DilutePending = false
+		effScore := pos.CurrEffScore
+		if cand, ok := candMap[pos.Ticker]; ok && !isMissingFundamentalOrFetchFail(cand) {
+			effScore = cand.EffectiveScore
+			pos.CurrEffScore = effScore
+		}
 		events = append(events, paperEvent{
 			EventID:     fmt.Sprintf("%s:%s:DILUTE_TRIM", pos.PositionID, asOfDate),
 			PositionID:  pos.PositionID,
@@ -522,7 +527,7 @@ func (p *DB) stepPaperLedgerDate(
 			Price:       fillPx,
 			SharesDelta: -trimShares,
 			CashDelta:   trimProceeds,
-			EffScore:    pos.CurrEffScore,
+			EffScore:    effScore,
 			Reason:      fmt.Sprintf("Sector split (%s 20%% -> 10%%)", pos.Sector),
 		})
 	}
@@ -552,6 +557,11 @@ func (p *DB) stepPaperLedgerDate(
 		pos.CurrPrice = fillPx
 		pos.FillSource = fillSrc
 		pos.Status = PaperStatusOpen
+		effScore := pos.EntryEffScore
+		if cand, ok := candMap[pos.Ticker]; ok && !isMissingFundamentalOrFetchFail(cand) {
+			effScore = cand.EffectiveScore
+			pos.CurrEffScore = effScore
+		}
 		events = append(events, paperEvent{
 			EventID:     fmt.Sprintf("%s:%s:BUY_FILL", pos.PositionID, asOfDate),
 			PositionID:  pos.PositionID,
@@ -564,7 +574,7 @@ func (p *DB) stepPaperLedgerDate(
 			SharesDelta: pos.Shares,
 			CashDelta:   -pos.AllocatedCapital,
 			RawScore:    pos.EntryRawScore,
-			EffScore:    pos.EntryEffScore,
+			EffScore:    effScore,
 			Reason:      fillSrc,
 		})
 	}

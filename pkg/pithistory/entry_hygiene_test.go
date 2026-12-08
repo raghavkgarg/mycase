@@ -100,12 +100,12 @@ func TestEvaluateEntryOverextensionAndQuarantineT0(t *testing.T) {
 			t.Fatalf("insert pit_run %s: %v", dt, err)
 		}
 	}
-	// NSE:CRASH drops 40.0 -> 25.0 (-15.0pt) on 2026-12-02 with VCP 0.90.
+	// NSE:CRASH suffers institutional distribution flight (-9.0% <= -8.0%) on 2026-12-02.
 	if _, err := db.Conn().ExecContext(ctx, `
 		INSERT INTO pit_candidate_scores (as_of_date, index_name, method, ticker, passed_stage1, raw_score, vcp_ratio, delivery_delta)
 		VALUES
 			('2026-12-01', 'niftytotalmarket', 'earlymb', 'NSE:CRASH', true, 40.0, 0.90, 0.0),
-			('2026-12-02', 'niftytotalmarket', 'earlymb', 'NSE:CRASH', true, 25.0, 0.90, -0.02);
+			('2026-12-02', 'niftytotalmarket', 'earlymb', 'NSE:CRASH', true, 25.0, 0.90, -0.09);
 	`); err != nil {
 		t.Fatalf("insert candidate scores: %v", err)
 	}

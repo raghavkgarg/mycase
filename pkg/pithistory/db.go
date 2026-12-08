@@ -928,7 +928,7 @@ GROUP BY ticker;
 	return res, rows.Err()
 }
 
-// GetQuarantinedTickers returns candidates that have suffered severe momentum collapse (delta_1d <= -4.0pt or delta_3d <= -8.0pt)
+// GetQuarantinedTickers returns candidates that have suffered institutional distribution flight (delivery_delta <= -8.0%)
 // in the most recent PIT snapshots prior to asOfDate.
 func (p *DB) GetQuarantinedTickers(ctx context.Context, indexName, method, asOfDate string) (map[string]string, error) {
 	return p.GetQuarantinedTickersAt(ctx, indexName, method, asOfDate, false)
@@ -984,12 +984,6 @@ WHERE dt = (SELECT MAX(dt) FROM ranked_dates)
 		var d1Ptr, d3Ptr, delivPtr *float64
 		if err := rows.Scan(&ticker, &dt, &d1Ptr, &d3Ptr, &delivPtr); err == nil {
 			var reasons []string
-			if d1Ptr != nil && *d1Ptr <= -4.0 {
-				reasons = append(reasons, fmt.Sprintf("1D %+.1f", *d1Ptr))
-			}
-			if d3Ptr != nil && *d3Ptr <= -8.0 {
-				reasons = append(reasons, fmt.Sprintf("3D %+.1f", *d3Ptr))
-			}
 			if delivPtr != nil && *delivPtr <= -0.08 {
 				reasons = append(reasons, fmt.Sprintf("Deliv %+.1f%%", *delivPtr*100.0))
 			}
