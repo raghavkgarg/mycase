@@ -47,6 +47,7 @@ type DataHealthReport struct {
 	PriceSpikeAlerts         []string                   `json:"price_spike_alerts,omitempty"`
 	OpenManualChecks         []cache.ManualIntervention `json:"open_manual_checks,omitempty"`
 	PendingManualActions     []string                   `json:"pending_manual_actions,omitempty"`
+	CohortStabilityNote      string                     `json:"cohort_stability_note,omitempty"`
 	HealthStatus             string                     `json:"health_status"`
 	ProvenanceMix            string                     `json:"provenance_mix,omitempty"`
 	DistinctConfigSHAs       int                        `json:"distinct_config_shas,omitempty"`
@@ -311,6 +312,27 @@ ORDER BY o.dt DESC, o.ticker ASC;
 	}
 	rep.PendingManualActions = CollectPendingManualActions(rep)
 
+	// FIX-07: One-line §D1 cohort-stability check (historical QUARANTINE rows & active universe count)
+	var histQuarantine int
+	qHistQuar := fmt.Sprintf(`
+		WITH scored AS (
+			SELECT
+				c.passed_stage1,
+				c.vcp_ratio,
+				c.delivery_delta,
+				c.raw_score - LAG(c.raw_score, 1) OVER (PARTITION BY c.ticker ORDER BY c.as_of_date) AS delta_1d,
+				c.raw_score - LAG(c.raw_score, 3) OVER (PARTITION BY c.ticker ORDER BY c.as_of_date) AS delta_3d
+			FROM v_pit_candidate_scores c
+			WHERE c.index_name = ? AND c.method = ? AND CAST(c.as_of_date AS VARCHAR) <= ?
+		)
+		SELECT COUNT(*) FROM scored
+		WHERE COALESCE(passed_stage1, false) = true AND (%s);
+	`, SQLQuarantinePredicate("delta_1d", "delta_3d", "vcp_ratio", "delivery_delta"))
+	if qErr := p.db.QueryRowContext(ctx, qHistQuar, indexName, method, asOfDate).Scan(&histQuarantine); qErr == nil {
+		rep.CohortStabilityNote = fmt.Sprintf("Historical QUARANTINE rows=%d | Active universe=%d (missing_data=%d)",
+			histQuarantine, rep.TotalCandidates-rep.MissingDataCount, rep.MissingDataCount)
+	}
+
 	return rep, nil
 }
 
@@ -418,6 +440,17 @@ func RenderDataHealthSectionD1(w io.Writer, healthRep *DataHealthReport, latestR
 	// 1. Silent Drop Alerts & Provenance Mix (ENH-1.1)
 	if healthRep.ProvenanceMix != "" {
 		fmt.Fprintf(w, "  • Run Provenance & Mix  : %s\n", healthRep.ProvenanceMix)
+	}
+	if latestRun != nil {
+		univDelta := ""
+		if prevRun != nil && prevRun.TotalConstituents > 0 && latestRun.TotalConstituents != prevRun.TotalConstituents {
+			univDelta = fmt.Sprintf(" (Δ %+d vs %s; missing_data=%d)", latestRun.TotalConstituents-prevRun.TotalConstituents, prevRun.AsOfDate, healthRep.MissingDataCount)
+		}
+		note := healthRep.CohortStabilityNote
+		if note == "" {
+			note = fmt.Sprintf("Active universe=%d%s", latestRun.TotalConstituents, univDelta)
+		}
+		fmt.Fprintf(w, "  • Cohort Stability      : %s\n", note)
 	}
 	if latestRun != nil && prevRun != nil {
 		regimeStatus := healthRep.RegimeFreezeStatus
@@ -536,6 +569,17 @@ func RenderDataHealthReport(w io.Writer, healthRep *DataHealthReport, latestRun,
 	// 1. Silent Drop Alerts & Provenance Mix (ENH-1.1)
 	if healthRep.ProvenanceMix != "" {
 		fmt.Fprintf(w, "  • Run Provenance & Mix  : %s\n", healthRep.ProvenanceMix)
+	}
+	if latestRun != nil {
+		univDelta := ""
+		if prevRun != nil && prevRun.TotalConstituents > 0 && latestRun.TotalConstituents != prevRun.TotalConstituents {
+			univDelta = fmt.Sprintf(" (Δ %+d vs %s; missing_data=%d)", latestRun.TotalConstituents-prevRun.TotalConstituents, prevRun.AsOfDate, healthRep.MissingDataCount)
+		}
+		note := healthRep.CohortStabilityNote
+		if note == "" {
+			note = fmt.Sprintf("Active universe=%d%s", latestRun.TotalConstituents, univDelta)
+		}
+		fmt.Fprintf(w, "  • Cohort Stability      : %s\n", note)
 	}
 	if latestRun != nil && prevRun != nil {
 		regimeStatus := healthRep.RegimeFreezeStatus

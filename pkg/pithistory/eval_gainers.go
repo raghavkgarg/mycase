@@ -557,12 +557,13 @@ WHERE c.as_of_date = ? AND c.index_name = ? AND c.method = ? AND c.passed_stage1
 		report.TapeZOK = ok
 		report.TapeZLabel = lbl
 		if ok {
+			report.TapeSeverity = ClassifyTapeZ(z)
 			if z > 2.0 {
-				report.TapeSeverity = "MAXIMUM_SEVERITY_BETA_BOUNCE"
 				report.TapeGradingMsg = fmt.Sprintf("🔴 MAXIMUM-SEVERITY CAUTION (Beta Bounce | %s)", lbl)
 			} else if z > 1.5 {
-				report.TapeSeverity = "MODERATE_CAUTION"
 				report.TapeGradingMsg = fmt.Sprintf("🟡 MODERATE CAUTION (Elevated Tail Beta | %s)", lbl)
+			} else {
+				report.TapeGradingMsg = fmt.Sprintf("⚪ BALANCED PARTICIPATION (Standard Rotation | %s)", lbl)
 			}
 		}
 	}
@@ -1170,19 +1171,18 @@ func RenderDailyGainersReportA4(w io.Writer, report *DailyGainersReport, currSym
 		report.TopQuartilePct = topQPct
 
 		if report.TapeZOK {
-			switch {
-			case report.TapeZ > 2.0:
-				report.TapeSeverity = "MAXIMUM_SEVERITY_BETA_BOUNCE"
+			report.TapeSeverity = ClassifyTapeZ(report.TapeZ)
+			switch report.TapeSeverity {
+			case "MAXIMUM_SEVERITY_BETA_BOUNCE":
 				report.TapeGradingMsg = fmt.Sprintf("🔴 MAXIMUM-SEVERITY CAUTION (Beta Bounce | %s)", report.TapeZLabel)
-			case report.TapeZ > 1.5:
-				report.TapeSeverity = "MODERATE_CAUTION"
+			case "ELEVATED_TAIL_BETA":
 				report.TapeGradingMsg = fmt.Sprintf("🟡 MODERATE CAUTION (Elevated Tail Beta | %s)", report.TapeZLabel)
-			case stealthPct >= 40.0:
-				report.TapeSeverity = "HIGH_CONVICTION"
-				report.TapeGradingMsg = fmt.Sprintf("🟢 HIGH CONVICTION (Institutional Base Breakouts | %s)", report.TapeZLabel)
 			default:
-				report.TapeSeverity = "BALANCED_PARTICIPATION"
-				report.TapeGradingMsg = fmt.Sprintf("⚪ BALANCED PARTICIPATION (Standard Rotation | %s)", report.TapeZLabel)
+				if stealthPct >= 40.0 {
+					report.TapeGradingMsg = fmt.Sprintf("🟢 HIGH CONVICTION (Institutional Base Breakouts | %s)", report.TapeZLabel)
+				} else {
+					report.TapeGradingMsg = fmt.Sprintf("⚪ BALANCED PARTICIPATION (Standard Rotation | %s)", report.TapeZLabel)
+				}
 			}
 		} else {
 			switch {

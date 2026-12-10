@@ -522,15 +522,27 @@ retryLoop:
 	slog.InfoContext(ctx, "prices.fetch_complete", "active", len(activeKeys), "total", len(rawTickers), "source", srcTag)
 
 	if len(failedKeys) > 0 && len(rawTickers) > 0 {
-		failPct := float64(len(failedKeys)) * 100.0 / float64(len(rawTickers))
-		sampleCount := min(len(failedKeys), 10)
-		if failPct >= 5.0 {
-			slog.ErrorContext(ctx, "prices.fetch_failure_critical",
-				"fail_pct", failPct, "failed", len(failedKeys), "total", len(rawTickers),
-				"sample", strings.Join(failedKeys[:sampleCount], ","))
+		var nonExemptFailed []string
+		for _, k := range failedKeys {
+			if !yfinance.IsStructuralREITExemption(k) {
+				nonExemptFailed = append(nonExemptFailed, k)
+			}
+		}
+		if len(nonExemptFailed) == 0 {
+			slog.DebugContext(ctx, "prices.fetch_failure_exempt_only",
+				"failed", len(failedKeys), "total", len(rawTickers),
+				"sample", strings.Join(failedKeys[:min(len(failedKeys), 10)], ","))
 		} else {
-			slog.WarnContext(ctx, "prices.fetch_failure",
-				"failed", len(failedKeys), "total", len(rawTickers), "fail_pct", failPct)
+			failPct := float64(len(nonExemptFailed)) * 100.0 / float64(len(rawTickers))
+			sampleCount := min(len(nonExemptFailed), 10)
+			if failPct >= 5.0 {
+				slog.ErrorContext(ctx, "prices.fetch_failure_critical",
+					"fail_pct", failPct, "failed", len(nonExemptFailed), "total", len(rawTickers),
+					"sample", strings.Join(nonExemptFailed[:sampleCount], ","))
+			} else {
+				slog.WarnContext(ctx, "prices.fetch_failure",
+					"failed", len(nonExemptFailed), "total", len(rawTickers), "fail_pct", failPct)
+			}
 		}
 	}
 

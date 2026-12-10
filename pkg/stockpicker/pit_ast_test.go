@@ -25,7 +25,7 @@ var allowedBaseline = map[string]int{
 	"pkg/pithistory/db.go:(*DB).SaveRunSnapshot:Now":                                1,
 	"pkg/pithistory/delivery_backfill.go:(*DB).BackfillDeliveryAndScoreAccel:Now":   2,
 	"pkg/pithistory/delivery_backfill.go:(*DB).BackfillDeliveryAndScoreAccel:Since": 2,
-	"pkg/pithistory/delivery_sync.go:(*DB).SyncStaleDeliveryData:Now":               3,
+	"pkg/pithistory/delivery_sync.go:(*DB).SyncStaleDeliveryData:Now":               2,
 	"pkg/pithistory/eval_health.go:(*DB).AuditDataHealth:Now":                       1,
 	"pkg/stockpicker/incubator.go:GenerateIncubatorWatchlist:Now":                   1,
 	"pkg/stockpicker/io.go:PrintScuttlebutt:Now":                                   7,

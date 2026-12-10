@@ -131,13 +131,25 @@ func ComputeTapeZScore(historyTailShares []float64, todayTailShare float64) (z f
 		return 0, false, "n/a (zero std)"
 	}
 	z = (todayTailShare - mean) / std
-	grade := "BALANCED_PARTICIPATION"
+	grade := ClassifyTapeZ(z)
 	if z > 2.0 {
 		grade = "MAXIMUM_SEVERITY_BETA_BOUNCE (z>2.0)"
 	} else if z > 1.5 {
 		grade = "ELEVATED_TAIL_BETA (z>1.5)"
 	}
 	return z, true, fmt.Sprintf("z=%+.2f (%s)", z, grade)
+}
+
+// ClassifyTapeZ maps a rolling tape z-score to the canonical Tape Grading label shared across §A4.3, §E4, and §E8.
+func ClassifyTapeZ(tapeZ float64) string {
+	switch {
+	case tapeZ > 2.0:
+		return "MAXIMUM_SEVERITY_BETA_BOUNCE"
+	case tapeZ > 1.5:
+		return "ELEVATED_TAIL_BETA"
+	default:
+		return "BALANCED_PARTICIPATION"
+	}
 }
 
 // ComputeE8FragilityMult evaluates 0.50x before 0.75x (PROVISIONAL cutoffs) (ENH-2.1).

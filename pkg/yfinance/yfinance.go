@@ -487,7 +487,11 @@ func FetchFundamentals(ctx context.Context, tickers []string) (map[string]Fundam
 			saveToCache("fundamentals", res.ticker, res.fund)
 		} else {
 			// Skip this ticker but don't fail the whole execution (API discipline: fail gracefully).
-			slog.WarnContext(ctx, "fundamentals.ticker_skipped", "ticker", res.ticker, "err", res.err)
+			if IsStructuralREITExemption(res.ticker) {
+				slog.DebugContext(ctx, "fundamentals.ticker_skipped_exempt", "ticker", res.ticker, "err", res.err)
+			} else {
+				slog.WarnContext(ctx, "fundamentals.ticker_skipped", "ticker", res.ticker, "err", res.err)
+			}
 		}
 	}
 
@@ -502,6 +506,19 @@ func FetchFundamentals(ctx context.Context, tickers []string) (map[string]Fundam
 	}
 
 	return fundamentals, nil
+}
+
+// structuralREITExemptions lists NSE REITs/InvITs whose Yahoo Finance / NSE equity
+// endpoints structurally 404 or omit standard equity delivery reports.
+var structuralREITExemptions = map[string]bool{
+	"NSE:BAGMANE": true,
+	"NSE:BIRET":   true,
+	"NSE:EMBASSY": true,
+}
+
+// IsStructuralREITExemption reports whether ticker is a known non-equity REIT/InvIT exemption.
+func IsStructuralREITExemption(ticker string) bool {
+	return structuralREITExemptions[ticker]
 }
 
 // FormatPrevComingResultDates parses raw timestamps/date strings and formats as "DD-MM-YY -> DD-MM-YY"

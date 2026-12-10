@@ -51,9 +51,12 @@ type SynthesisRegime struct {
 	REffVelocity3D             float64 `json:"r_eff_velocity_3d"`
 	VelocityDecelerating       bool    `json:"velocity_decelerating"`
 	RegimeBand                 string  `json:"regime_band"`
-	NEffDates                  int     `json:"n_eff_dates"`
-	StatisticallyValidated     bool    `json:"statistically_validated"`
-	PriorDeploymentsReturnedToCashWithin int `json:"prior_deployments_at_similar_reff_returned_to_cash_within"`
+	NEffDates                            int     `json:"n_eff_dates"`
+	StatisticallyValidated               bool    `json:"statistically_validated"`
+	BinaryMaturedExpDates                int     `json:"binary_matured_exp_dates"`
+	BinaryExpansionBlocksFullyMatured    int     `json:"binary_expansion_blocks_fully_matured"`
+	RegimePolicySupported                bool    `json:"regime_policy_supported"`
+	PriorDeploymentsReturnedToCashWithin int     `json:"prior_deployments_at_similar_reff_returned_to_cash_within"`
 	HysteresisKeptObligations  int     `json:"hysteresis_kept_obligations"`
 }
 
@@ -251,6 +254,14 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 		}
 	}
 
+	var binMaturedExpDates, binFullyMaturedBlocks int
+	var binRegimePolicySupported bool
+	if regimeReport != nil {
+		binMaturedExpDates = regimeReport.BinaryReadiness.ExpansionMaturedT21Dates
+		binFullyMaturedBlocks = regimeReport.BinaryReadiness.FullyMaturedExpBlocks
+		binRegimePolicySupported = regimeReport.BinaryReadiness.RegimePolicySupported
+	}
+
 	regimeObj := SynthesisRegime{
 		REff:                                 rEff,
 		REffVelocity3D:                       math.Round(rVel*10000.0) / 10000.0,
@@ -258,6 +269,9 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 		RegimeBand:                           regimeBand,
 		NEffDates:                            nEffDates,
 		StatisticallyValidated:               nEffDates >= 5,
+		BinaryMaturedExpDates:                binMaturedExpDates,
+		BinaryExpansionBlocksFullyMatured:    binFullyMaturedBlocks,
+		RegimePolicySupported:                binRegimePolicySupported,
 		PriorDeploymentsReturnedToCashWithin: priorDeploymentsReturnedToCashWithin,
 		HysteresisKeptObligations:            0,
 	}
@@ -635,6 +649,9 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 		tapeAttr.TopQuartilePct = math.Round(dailyGainers.TopQuartilePct)
 		tapeZ = dailyGainers.TapeZ
 		tapeZOK = dailyGainers.TapeZOK
+		if tapeZOK {
+			tapeSev = ClassifyTapeZ(tapeZ)
+		}
 	}
 
 	avgCompRS := 0.0
@@ -754,12 +771,97 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 	if !topCandObj.Disqualified && topCandObj.Ticker != "" {
 		addQueueCand(topCandObj.Ticker, topCandObj.RawScore, "")
 	}
+	for _, sc := range selectedCandidates {
+		addQueueCand(sc.ticker, sc.rawScore, "")
+	}
 	if sectorReport != nil {
 		for _, cf := range sectorReport.CounterfactualTop5 {
 			addQueueCand(cf.Ticker, cf.RawScore, cf.DisqualReason)
 		}
 	}
+	if launchpadReport != nil {
+		for _, lc := range launchpadReport.Candidates {
+			if lc.EffectiveScore >= 30.0 || lc.HurdleGap >= 0 {
+				addQueueCand(lc.Ticker, lc.ST0, "")
+			}
+		}
+	}
 	cleanQueue, excludedQueue := BuildCleanT21Queue(queueInputs)
+	if len(excludedQueue) > 0 {
+		avoidByTicker := make(map[string]string, len(excludedQueue))
+		for _, ex := range excludedQueue {
+			avoidByTicker[ex.Ticker] = "AVOID (" + ex.Reason + ")"
+		}
+		for i := range eliminated {
+			if eliminated[i].Reason == "ALLOC BUFFER" {
+				if av, ok := avoidByTicker[eliminated[i].Ticker]; ok {
+					eliminated[i].Reason = av
+				}
+			}
+		}
+		if av, isAvoid := avoidByTicker[topCandObj.Ticker]; isAvoid {
+			demotedTicker := topCandObj.Ticker
+			alreadyElim := false
+			for _, el := range eliminated {
+				if el.Ticker == demotedTicker {
+					alreadyElim = true
+					break
+				}
+			}
+			if !alreadyElim {
+				eliminated = append([]SynthesisEliminatedCandidate{{
+					Ticker:     demotedTicker,
+					Reason:     av,
+					Trajectory: topCandObj.TrajectoryClass,
+				}}, eliminated...)
+			}
+			if len(cleanQueue) > 0 {
+				nextTop := cleanQueue[0]
+				topCandObj.Ticker = nextTop.Ticker
+				topCandObj.RawScore = nextTop.Score
+				topCandObj.SmoothedEffToday = math.Round(nextTop.Score*10.0) / 10.0
+				topCandObj.Disqualified = false
+				topCandObj.DisqualificationReason = ""
+				for _, sc := range selectedCandidates {
+					if sc.ticker == nextTop.Ticker {
+						topCandObj.RawScore = sc.rawScore
+						topCandObj.SmoothedEffToday = math.Round(sc.effectiveScore*10.0) / 10.0
+						proj := stockpicker.ComputeProjectionAndBoundary(sc.rawScore, sc.smoothedScore, regimeObj.REff, 30.0)
+						topCandObj.SmoothedEffT1 = math.Round(proj.EffScoreT1*100.0) / 100.0
+						topCandObj.ClearsSmoothedGateToday = sc.effectiveScore >= 30.0
+						topCandObj.ClearsSmoothedGateT1 = proj.EffScoreT1 >= 30.0
+						topCandObj.ClearsSmoothedGate = true
+						topCandObj.RegimeStopLossOptimistic = math.Round(proj.Floor*10000.0) / 10000.0
+						topCandObj.RegimeStopLossStress15Pct = math.Round(proj.StressFloor*10000.0) / 10000.0
+						break
+					}
+				}
+				if launchpadReport != nil {
+					for _, lc := range launchpadReport.Candidates {
+						if lc.Ticker == nextTop.Ticker {
+							if lc.Verdict != "" {
+								topCandObj.ValuationTier = standardizeValuationTier(lc.Verdict)
+							}
+							if lc.UpsidePct != nil {
+								topCandObj.ValuationMosVsUniverse = math.Round((*lc.UpsidePct)*10.0) / 10.0
+							}
+							if lc.TrajectoryClass != "" {
+								topCandObj.TrajectoryClass = lc.TrajectoryClass
+							}
+							if lc.PillarTag != "" {
+								topCandObj.LoadBearingPillar = lc.PillarTag
+							}
+							break
+						}
+					}
+				}
+			} else {
+				topCandObj.Disqualified = true
+				topCandObj.DisqualificationReason = av
+				topCandObj.ClearsSmoothedGate = false
+			}
+		}
+	}
 
 	return &SynthesisPayload{
 		AsOf:                     asOf,
@@ -1194,7 +1296,7 @@ func RenderSectionE(w io.Writer, facts *SynthesisPayload) {
 	correlatedDrag := "Sentry clear — no sector exceeds 3-stock distribution cluster threshold."
 	if len(facts.SectorDistributionAlerts) > 0 {
 		secAlertsStr = strings.Join(facts.SectorDistributionAlerts, ", ")
-		if facts.DeploymentStatus != "DEPLOYMENT_READY" {
+		if facts.DeploymentStatus != "DEPLOYMENT_READY" && facts.DeploymentStatus != "MAINTAIN_ACTIVE" {
 			correlatedDrag = fmt.Sprintf("Active sector distribution alert for %s (0 deployed; sector exposure suppressed in 100%% cash).", secAlertsStr)
 		} else {
 			correlatedDrag = fmt.Sprintf("Active sector distribution alert for %s (downweighting correlated cluster).", secAlertsStr)
@@ -1211,8 +1313,9 @@ func RenderSectionE(w io.Writer, facts *SynthesisPayload) {
 	// E4
 	fmt.Fprintln(w, "--- E4. TAPE CONVICTION & ATTRIBUTION INVERSION ---")
 	if facts.TapeZOK {
+		tapeLabel := ClassifyTapeZ(facts.TapeZ)
 		fmt.Fprintf(w, "  • Tape Grading         : %s (z=%+.2f | %.0f%% Tail Survivors, %.0f%% ARMED, %.0f%% Top Quartile)\n",
-			facts.TapeSeverity, facts.TapeZ, facts.TapeAttribution.TailSurvivorPct, facts.TapeAttribution.StealthArmedPct, facts.TapeAttribution.TopQuartilePct)
+			tapeLabel, facts.TapeZ, facts.TapeAttribution.TailSurvivorPct, facts.TapeAttribution.StealthArmedPct, facts.TapeAttribution.TopQuartilePct)
 	} else {
 		fmt.Fprintf(w, "  • Tape Grading         : %s (%.0f%% Tail Survivors, %.0f%% ARMED, %.0f%% Top Quartile)\n",
 			facts.TapeSeverity, facts.TapeAttribution.TailSurvivorPct, facts.TapeAttribution.StealthArmedPct, facts.TapeAttribution.TopQuartilePct)
@@ -1223,9 +1326,11 @@ func RenderSectionE(w io.Writer, facts *SynthesisPayload) {
 	// E5
 	fmt.Fprintln(w, "--- E5. EMPIRICAL ALPHA & FACTOR IC AUDIT ---")
 	fmt.Fprintf(w, "  • Composite Score IC   : Factor IC tracking active across horizons (T+5, T+10, T+21).\n")
-	valRegimeStr := fmt.Sprintf("VALIDATED (N_eff = %d dates >= 5 boundary)", facts.Regime.NEffDates)
-	if !facts.Regime.StatisticallyValidated {
-		valRegimeStr = fmt.Sprintf("UNVALIDATED (N_eff = %d dates < 5 boundary; operating outside statistical confidence)", facts.Regime.NEffDates)
+	valRegimeStr := fmt.Sprintf("VALIDATED (Binary Exp Dates=%d, Fully-Matured 21d Blocks=%d/8; regime_policy_supported=%v)",
+		facts.Regime.BinaryMaturedExpDates, facts.Regime.BinaryExpansionBlocksFullyMatured, facts.Regime.RegimePolicySupported)
+	if !facts.Regime.RegimePolicySupported {
+		valRegimeStr = fmt.Sprintf("UNVALIDATED (Binary Exp Dates=%d, Fully-Matured 21d Blocks=%d/8; regime_policy_supported=%v)",
+			facts.Regime.BinaryMaturedExpDates, facts.Regime.BinaryExpansionBlocksFullyMatured, facts.Regime.RegimePolicySupported)
 	}
 	fmt.Fprintf(w, "  • Regime Validation    : %s\n", valRegimeStr)
 	fmt.Fprintf(w, "  • ROCE Gate Alpha      : Raw T+5: %s | Regime Discounted: %s\n\n",
@@ -1245,6 +1350,11 @@ func RenderSectionE(w io.Writer, facts *SynthesisPayload) {
 		if q.Ticker == tc.Ticker {
 			tcValPct = q.ValuationWithinPct
 			break
+		}
+	}
+	if tcValPct == 0 && facts.ValPctMap != nil {
+		if vp, ok := facts.ValPctMap[tc.Ticker]; ok {
+			tcValPct = vp
 		}
 	}
 	fmt.Fprintf(w, "  • Top Candidate MOS    : %s (Within-Pool ValPct: %.0fth [display-only] | MoS vs Universe: %+.1f%%)\n\n",

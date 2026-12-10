@@ -333,15 +333,27 @@ WITH td AS (
     SELECT d, ROW_NUMBER() OVER (ORDER BY d) AS seq
     FROM trading_days
 ),
-lc AS (
-    SELECT p.date, p.close, td.seq
-    FROM prices p
-    JOIN td ON p.date = td.d
-    WHERE p.ticker = 'NSE:LIQUIDCASE' AND p.close > 0
+lc_pairs AS (
+    SELECT
+        t0.d AS start_date,
+        (
+            SELECT p0.close FROM prices p0
+            WHERE p0.ticker = 'NSE:LIQUIDCASE' AND p0.close > 0
+              AND p0.date <= t0.d AND p0.date >= t0.d - INTERVAL '5 days'
+            ORDER BY p0.date DESC LIMIT 1
+        ) AS c0_close,
+        (
+            SELECT p1.close FROM prices p1
+            WHERE p1.ticker = 'NSE:LIQUIDCASE' AND p1.close > 0
+              AND p1.date <= t1.d AND p1.date >= t1.d - INTERVAL '5 days'
+            ORDER BY p1.date DESC LIMIT 1
+        ) AS c1_close
+    FROM td t0
+    JOIN td t1 ON t1.seq = t0.seq + %d
 )
-SELECT strftime(c0.date, '%%Y-%%m-%%d'), (c1.close - c0.close) / c0.close
-FROM lc c0
-JOIN lc c1 ON c1.seq = c0.seq + %d;
+SELECT strftime(start_date, '%%Y-%%m-%%d'), (c1_close - c0_close) / c0_close
+FROM lc_pairs
+WHERE c0_close > 0 AND c1_close > 0;
 `, horizonDays)
 	rows, err := db.QueryContext(ctx, q)
 	if err != nil {

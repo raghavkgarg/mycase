@@ -107,13 +107,20 @@ func renderPaperLedgerBody(w io.Writer, s *PaperLedgerSummary, titlePrefix strin
 			s.WinRatePct, s.AvgWinPct, s.AvgLossPct, s.AvgHoldDays, s.WhipsawCount)
 	}
 
-	if len(s.TodayActions) > 0 {
+	var visibleActions []PaperActionItem
+	for _, a := range s.TodayActions {
+		if a.Action == "AVOID_SHADOW" {
+			continue // Surfaced as DEFERRED/AVOID in B0.1 rather than execution diff
+		}
+		visibleActions = append(visibleActions, a)
+	}
+	if len(visibleActions) > 0 {
 		fmt.Fprintln(w)
 		fmt.Fprintln(w, "  ▶ TODAY'S ACTION DIFF (Explicit BUY / HOLD / LIQUIDATE):")
 		fmt.Fprintf(w, "  %-14s | %-15s | %-12s | %10s | %10s | %7s | %-26s | %s\n",
 			"Ticker", "Sector", "Action", "Ref Px", "Capital", "EffSc", "Execution Window", "Reason")
 		fmt.Fprintln(w, "  "+strings.Repeat("-", 128))
-		for _, a := range s.TodayActions {
+		for _, a := range visibleActions {
 			badge := a.Action
 			switch a.Action {
 			case "BUY_SIGNAL":
@@ -130,6 +137,8 @@ func renderPaperLedgerBody(w io.Writer, s *PaperLedgerSummary, titlePrefix strin
 				badge = "✅ BUY FILL"
 			case "EXIT_FILL":
 				badge = "✔ EXIT FILL"
+			case "AVOID_SHADOW":
+				badge = "⛔ AVOID"
 			}
 			pxStr := "—"
 			if a.Price > 0 {

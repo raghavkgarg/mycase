@@ -18,7 +18,7 @@ const (
 
 	// paperLedgerLogicVersion should be bumped whenever paper-ledger entry/exit/event rules change
 	// so SyncPaperLedger automatically backfills stale cached rows.
-	paperLedgerLogicVersion = "v3_2M_curr_effscore_fills"
+	paperLedgerLogicVersion = "v3_5_grade_sizing"
 )
 
 func paperLedgerSignature(cfg PaperLedgerConfig) string {
@@ -52,6 +52,8 @@ type PaperLedgerConfig struct {
 	ScoreAccelMaxZ           float64 // e.g. 1.50 max 5D score velocity z-score for new entries (0 disables)
 	StarterSizingOnBetaBounce bool   // when true and IsBetaBounceTape is true, scale fresh tier-1 entries to 50% (10% starter)
 	IsBetaBounceTape         bool    // runtime flag set when TapeSeverity == MAXIMUM_SEVERITY_BETA_BOUNCE
+	TapeZ                    float64 // ENH-2.1 rolling tape z-score for E8 fragility sizing
+	TapeZOK                  bool
 	BreakevenTriggerPct  float64 // e.g. 5.0 arms breakeven floor
 	BreakevenFloorPct    float64 // e.g. 0.5 locks +0.5% once MFE >= BreakevenTriggerPct
 	WideTrailTriggerPct  float64 // e.g. 15.0 arms wide pullback trail
@@ -217,9 +219,12 @@ type paperCandScore struct {
 	RawScore        float64
 	EffectiveScore  float64
 	VCPRatio        float64
-	DeliveryDelta   float64 // fractional (e.g. -0.06 = -6.0%)
-	ScoreAccel      float64 // standardized 5D score velocity z-score
-	ScoreDelta1D    float64
+	DeliveryDelta    float64 // fractional (e.g. -0.06 = -6.0%)
+	ScoreAccel       float64 // standardized 5D score velocity z-score
+	ScoreAccel5DPct  float64 // within-pool 5D score_accel percentile (0..100) across Stage-1 survivors
+	IsFlickerFlagged bool    // §C3: >= 2 gate crossings in trailing 10 sessions
+	ConsecINSessions int     // consecutive trailing Stage-1 IN sessions ending at asOfDate
+	ScoreDelta1D     float64
 	HasDelta1D      bool
 	Quarantined     bool
 	Selected        bool
@@ -792,6 +797,7 @@ func (p *DB) stepPaperLedgerDate(
 		return picks[i].cand.Ticker < picks[j].cand.Ticker
 	})
 
+	gradeByTicker := make(map[string]ConvictionGradeResult)
 	if cfg.DataIntegrityGated {
 		picks = nil
 	} else if len(picks) > 0 {
@@ -809,6 +815,34 @@ func (p *DB) stepPaperLedgerDate(
 			}
 			if pk.cand.Quarantined && (!pk.cand.HasDelta1D || pk.cand.ScoreDelta1D < 0) {
 				continue // T0 QUARANTINE: block new damaged entry
+			}
+			if _, exists := activeTickers[pk.cand.Ticker]; !exists && asOfDate >= "2026-12-08" {
+				gr := EvaluateConvictionGrade(GradeInputs{
+					Ticker:                pk.cand.Ticker,
+					ScoreAccel5DPct:       pk.cand.ScoreAccel5DPct,
+					IsFlickerFlagged:      pk.cand.IsFlickerFlagged,
+					ConsecINSessions:      pk.cand.ConsecINSessions,
+					REff:                  regimeR,
+					TapeZ:                 cfg.TapeZ,
+					TapeZOK:               cfg.TapeZOK,
+					FullSlotAllocationINR: cfg.SlotCapital,
+				})
+				if gr.Grade == "Avoid" || gr.EffectiveMult == 0.0 {
+					events = append(events, paperEvent{
+						EventID:   fmt.Sprintf("%s:%s:%s:%s:AVOID_SHADOW", method, indexName, pk.cand.Ticker, asOfDate),
+						AsOfDate:  asOfDate,
+						IndexName: indexName,
+						Method:    method,
+						Ticker:    pk.cand.Ticker,
+						Action:    "AVOID_SHADOW",
+						Price:     closeMap[pk.cand.Ticker],
+						RawScore:  pk.cand.RawScore,
+						EffScore:  pk.cand.EffectiveScore,
+						Reason:    fmt.Sprintf("Avoid — %s | Shadow1x=true (Eff %.1f, Raw %.1f)", gr.Reason, pk.cand.EffectiveScore, pk.cand.RawScore),
+					})
+					continue // FIX-01: block Avoid (0.0x) candidate before SECTOR_SPLIT & T+1 BUY queuing
+				}
+				gradeByTicker[pk.cand.Ticker] = gr
 			}
 			if cfg.ScoreAccelMaxZ > 0 && pk.cand.ScoreAccel > cfg.ScoreAccelMaxZ {
 				continue // ACCEL-DEFER: block chasing 5D score spikes without affecting open HOLDs
@@ -859,6 +893,15 @@ func (p *DB) stepPaperLedgerDate(
 			allocCap = cfg.SlotCapital * 0.5
 			reason = fmt.Sprintf("BUY_SIGNAL + BETA_BOUNCE_STARTER (Eff %.1f, 10%% starter)", c.EffectiveScore)
 		}
+		if pk.tier == 1 {
+			if gr, ok := gradeByTicker[c.Ticker]; ok && gr.EffectiveMult > 0 && gr.EffectiveMult < 1.0 {
+				gradedCap := cfg.SlotCapital * gr.EffectiveMult
+				if gradedCap < allocCap {
+					allocCap = gradedCap
+					reason = fmt.Sprintf("BUY_SIGNAL + Grade %s %.2fx (Eff %.1f, Raw %.1f)", gr.Grade, gr.EffectiveMult, c.EffectiveScore, c.RawScore)
+				}
+			}
+		}
 
 		posID := fmt.Sprintf("%s:%s:%s:%s", method, indexName, c.Ticker, asOfDate)
 		if cfg.EnforceCashCap {
@@ -887,7 +930,11 @@ func (p *DB) stepPaperLedgerDate(
 				for ei := range events {
 					if events[ei].PositionID == existing.PositionID && events[ei].Action == "HOLD" {
 						events[ei].Action = "DILUTE_TRIM"
-						events[ei].Reason = fmt.Sprintf("DILUTE 50%% T+1 (SECTOR_SPLIT with %s)", c.Ticker)
+						if existing.DaysHeld >= cfg.HorizonDays || existing.TrailArmed {
+							events[ei].Reason = fmt.Sprintf("DILUTE 50%% T+1 (SECTOR_SPLIT with %s) | %s", c.Ticker, events[ei].Reason)
+						} else {
+							events[ei].Reason = fmt.Sprintf("DILUTE 50%% T+1 (SECTOR_SPLIT with %s)", c.Ticker)
+						}
 						updatedHold = true
 						break
 					}
@@ -1114,6 +1161,38 @@ func (p *DB) loadCandidateScoresForDate(ctx context.Context, asOfDate, indexName
 			ORDER BY as_of_date DESC
 			LIMIT 4
 		),
+		recent_10_dates AS (
+			SELECT DISTINCT as_of_date
+			FROM v_pit_candidate_scores
+			WHERE index_name = ? AND method = ? AND CAST(as_of_date AS VARCHAR) <= ?
+			ORDER BY as_of_date DESC
+			LIMIT 10
+		),
+		flicker_seq AS (
+			SELECT
+				c.ticker,
+				COALESCE(c.passed_stage1, false) AS passed_stage1,
+				LAG(COALESCE(c.passed_stage1, false)) OVER (PARTITION BY c.ticker ORDER BY c.as_of_date) AS prev_passed,
+				ROW_NUMBER() OVER (PARTITION BY c.ticker ORDER BY c.as_of_date DESC) AS rn
+			FROM v_pit_candidate_scores c
+			WHERE c.index_name = ? AND c.method = ?
+			  AND c.as_of_date IN (SELECT as_of_date FROM recent_10_dates)
+		),
+		flicker_stats AS (
+			SELECT
+				ticker,
+				COUNT(CASE WHEN prev_passed IS NOT NULL AND passed_stage1 != prev_passed THEN 1 END) >= 2 AS is_flicker_flagged,
+				COALESCE(MIN(CASE WHEN NOT passed_stage1 THEN rn END) - 1, COUNT(*)) AS consec_in_sessions
+			FROM flicker_seq
+			GROUP BY ticker
+		),
+		accel_pcts AS (
+			SELECT
+				ticker,
+				PERCENT_RANK() OVER (ORDER BY COALESCE(score_accel, 0.0) ASC) * 100.0 AS accel_pct
+			FROM v_pit_candidate_scores
+			WHERE index_name = ? AND method = ? AND CAST(as_of_date AS VARCHAR) = ? AND COALESCE(passed_stage1, false) = true
+		),
 		scored AS (
 			SELECT
 				c.ticker,
@@ -1134,14 +1213,26 @@ func (p *DB) loadCandidateScoresForDate(ctx context.Context, asOfDate, indexName
 			WHERE c.index_name = ? AND c.method = ?
 			  AND c.as_of_date IN (SELECT as_of_date FROM recent_dates)
 		)
-		SELECT ticker, sector, passed_stage1, data_fetch_failed, rejection_reason,
-		       raw_score, effective_score, vcp_ratio, delivery_delta, score_accel, selected,
-		       delta_1d, COALESCE((%s), false) AS is_quarantined
-		FROM scored
-		WHERE dt = ?;
-	`, SQLQuarantinePredicate("delta_1d", "delta_3d", "vcp_ratio", "delivery_delta"))
+		SELECT s.ticker, s.sector, s.passed_stage1, s.data_fetch_failed, s.rejection_reason,
+		       s.raw_score, s.effective_score, s.vcp_ratio, s.delivery_delta, s.score_accel, s.selected,
+		       s.delta_1d, COALESCE((%s), false) AS is_quarantined,
+		       COALESCE(ap.accel_pct, 0.0),
+		       COALESCE(fs.is_flicker_flagged, false),
+		       COALESCE(fs.consec_in_sessions, 0)
+		FROM scored s
+		LEFT JOIN accel_pcts ap ON s.ticker = ap.ticker
+		LEFT JOIN flicker_stats fs ON s.ticker = fs.ticker
+		WHERE s.dt = ?;
+	`, SQLQuarantinePredicate("s.delta_1d", "s.delta_3d", "s.vcp_ratio", "s.delivery_delta"))
 
-	rows, err := p.db.QueryContext(ctx, query, indexName, method, asOfDate, indexName, method, asOfDate)
+	rows, err := p.db.QueryContext(ctx, query,
+		indexName, method, asOfDate,
+		indexName, method, asOfDate,
+		indexName, method,
+		indexName, method, asOfDate,
+		indexName, method,
+		asOfDate,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("query candidate scores for %s: %w", asOfDate, err)
 	}
@@ -1152,7 +1243,8 @@ func (p *DB) loadCandidateScoresForDate(ctx context.Context, asOfDate, indexName
 		var d1 sql.NullFloat64
 		if err := rows.Scan(&c.Ticker, &c.Sector, &c.PassedStage1, &c.DataFetchFailed,
 			&c.RejectionReason, &c.RawScore, &c.EffectiveScore, &c.VCPRatio,
-			&c.DeliveryDelta, &c.ScoreAccel, &c.Selected, &d1, &c.Quarantined); err == nil {
+			&c.DeliveryDelta, &c.ScoreAccel, &c.Selected, &d1, &c.Quarantined,
+			&c.ScoreAccel5DPct, &c.IsFlickerFlagged, &c.ConsecINSessions); err == nil {
 			if d1.Valid {
 				c.ScoreDelta1D = d1.Float64
 				c.HasDelta1D = true
@@ -1453,13 +1545,16 @@ func (p *DB) AnalyzePaperLedger(ctx context.Context, asOfDate, indexName, method
 			WHEN 'BUY_SIGNAL'  THEN 2
 			WHEN 'CASH_SKIP'   THEN 3
 			WHEN 'DILUTE_TRIM' THEN 4
-			WHEN 'EXIT_FILL'   THEN 5
-			WHEN 'BUY_FILL'    THEN 6
-			ELSE 7
+			WHEN 'EXIT_FILL'    THEN 5
+			WHEN 'BUY_FILL'     THEN 6
+			WHEN 'HOLD'         THEN 7
+			WHEN 'AVOID_SHADOW' THEN 8
+			ELSE 9
 		END, e.ticker ASC;
 	`, daily.AsOfDate, indexName, method)
 	if err == nil {
 		defer evtRows.Close()
+		var rawActions []PaperActionItem
 		for evtRows.Next() {
 			var item PaperActionItem
 			if err := evtRows.Scan(&item.Ticker, &item.Sector, &item.Action, &item.Price, &item.Capital, &item.EffScore, &item.Reason); err == nil {
@@ -1478,11 +1573,32 @@ func (p *DB) AnalyzePaperLedger(ctx context.Context, asOfDate, indexName, method
 					} else {
 						item.FillNote = "Filled today"
 					}
+				case "AVOID_SHADOW":
+					item.FillNote = "Blocked (Shadow 1.0x)"
 				default:
 					item.FillNote = "Continue holding"
 				}
-				summary.TodayActions = append(summary.TodayActions, item)
+				rawActions = append(rawActions, item)
 			}
+		}
+
+		// FIX-02: Emit at most one row per ticker in TODAY'S ACTION DIFF.
+		// Merge same-day HOLD posture into DILUTE_TRIM (Filled today) when a remaining tranche is held.
+		idxByTicker := make(map[string]int, len(rawActions))
+		for _, item := range rawActions {
+			if existingIdx, seen := idxByTicker[item.Ticker]; seen {
+				existing := &summary.TodayActions[existingIdx]
+				if existing.Action == "DILUTE_TRIM" && existing.FillNote == "Filled today" && item.Action == "HOLD" {
+					remStr := "remaining tranche"
+					if existing.Capital > 0 {
+						remStr = fmt.Sprintf("Remaining %s", FormatINR(existing.Capital, false))
+					}
+					existing.Reason = fmt.Sprintf("%s | %s HELD: %s", existing.Reason, remStr, item.Reason)
+				}
+				continue
+			}
+			idxByTicker[item.Ticker] = len(summary.TodayActions)
+			summary.TodayActions = append(summary.TodayActions, item)
 		}
 	}
 

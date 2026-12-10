@@ -15,14 +15,18 @@ import (
 
 const ShadowReliefRuleSignature = "shadow_relief_v2:roce_deliv_override(deliv>=0.09,rs>=0.15,vcp<=1.20);sector_cfo_relief(Financials,RealEstate,deliv>=0.0,rs>0.0,0.0<vcp<=1.25,roe>=0.12);graduated_base_mult(0-1w:0.50,2-3w:0.75)"
 
+func isGitWorkingTreeDirty() bool {
+	statusOut, sErr := exec.Command("git", "status", "--porcelain").Output()
+	return sErr == nil && len(strings.TrimSpace(string(statusOut))) > 0
+}
+
 func getGitCommitHash() string {
 	out, err := exec.Command("git", "rev-parse", "--short", "HEAD").Output()
 	if err != nil {
 		return "0d069ae"
 	}
 	hash := strings.TrimSpace(string(out))
-	statusOut, sErr := exec.Command("git", "status", "--porcelain").Output()
-	if sErr == nil && len(strings.TrimSpace(string(statusOut))) > 0 {
+	if isGitWorkingTreeDirty() {
 		hash += "+dirty"
 	}
 	return hash
@@ -146,6 +150,13 @@ func (p *DB) RunDeepAnalysisWithOptions(ctx context.Context, indexName, method s
 	fmt.Fprintf(w, "Strategy:       %s\n", method)
 	fmt.Fprintf(w, "Market:         %s (Currency: %s)\n", marketDisplay, currSym)
 	fmt.Fprintf(w, "Engine Build:   commit %s | Config SHA: %s\n", commitHash, cfgHash)
+	if strings.Contains(commitHash, "+dirty") {
+		fmt.Fprintln(w, "⚠ Dirty Tree Guard: Working tree has uncommitted changes; any pit_runs writes are stamped capture_mode=DIRTY (not Clean-LIVE).")
+	}
+	if latestRun.EngineCommit != "" && latestRun.EngineCommit != "UNKNOWN" && latestRun.EngineCommit != commitHash {
+		fmt.Fprintf(w, "⚠ Provenance Warning: Report tree (%s) differs from latest pit_runs commit (%s | capture_mode=%s).\n",
+			commitHash, latestRun.EngineCommit, latestRun.CaptureMode)
+	}
 	exchangeKey := "NSE"
 	if marketDisplay == "US" {
 		exchangeKey = "NYSE"
@@ -255,6 +266,10 @@ func (p *DB) RunDeepAnalysisWithOptions(ctx context.Context, indexName, method s
 	ledgerCfg := DefaultPaperLedgerConfig()
 	ledgerCfg.DataIntegrityGated = dataIntegrityGated
 	ledgerCfg.IsBetaBounceTape = synthesisFacts != nil && synthesisFacts.TapeSeverity == "MAXIMUM_SEVERITY_BETA_BOUNCE"
+	if synthesisFacts != nil {
+		ledgerCfg.TapeZ = synthesisFacts.TapeZ
+		ledgerCfg.TapeZOK = synthesisFacts.TapeZOK
+	}
 	_ = p.SyncPaperLedger(ctx, indexName, method, latestRun.AsOfDate, ledgerCfg)
 	paperLedgerSummary, _ := p.AnalyzePaperLedger(ctx, latestRun.AsOfDate, indexName, method)
 	portfolioState := BuildCanonicalPortfolioState(latestRun.AsOfDate, paperLedgerSummary, execReport)

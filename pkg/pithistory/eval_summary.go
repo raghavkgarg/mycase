@@ -958,21 +958,39 @@ LIMIT 1;
 		}
 		t21Part := fmt.Sprintf("T+21 IC : %+.4f (t=%.2f, %.1f%% hit) %s", t21Sum.MeanRho, t21Sum.TStatistic, t21Sum.PositiveHitPct, icStatus)
 
-		var p4Rho, p2Rho float64
-		hasP4, hasP2 := false, false
 		if pErr == nil {
+			var filtered []PillarICSummary
 			for _, pil := range pillars {
-				if pil.PillarName == "Pillar 4: Institutional Deliv Δ" || (!hasP4 && strings.Contains(pil.PillarName, "Deliv")) {
-					p4Rho = pil.MeanRho
-					hasP4 = true
-				} else if strings.Contains(pil.PillarName, "Pillar 2") {
-					p2Rho = pil.MeanRho
-					hasP2 = true
+				if strings.HasPrefix(pil.PillarName, "Pillar ") {
+					filtered = append(filtered, pil)
 				}
 			}
-		}
-		if hasP4 && hasP2 {
-			report.FactorT21Text = fmt.Sprintf("%s  |  Lead: Pillar 4 Deliv Δ (%+.4f) > Pillar 2 VCP (%+.4f)", t21Part, p4Rho, p2Rho)
+			if len(filtered) >= 2 {
+				sort.Slice(filtered, func(i, j int) bool {
+					if filtered[i].MeanRho != filtered[j].MeanRho {
+						return filtered[i].MeanRho > filtered[j].MeanRho
+					}
+					return filtered[i].PillarName < filtered[j].PillarName
+				})
+				shortPillar := func(name string) string {
+					switch {
+					case strings.Contains(name, "Pillar 1"):
+						return "Pillar 1 RS"
+					case strings.Contains(name, "Pillar 2"):
+						return "VCP"
+					case strings.Contains(name, "Pillar 3"):
+						return "RVOL"
+					case strings.Contains(name, "Pillar 4") || strings.Contains(name, "Deliv"):
+						return "Pillar 4 Deliv Δ"
+					default:
+						return name
+					}
+				}
+				report.FactorT21Text = fmt.Sprintf("%s  |  Lead: %s (%+.4f) > %s (%+.4f)",
+					t21Part, shortPillar(filtered[0].PillarName), filtered[0].MeanRho, shortPillar(filtered[1].PillarName), filtered[1].MeanRho)
+			} else {
+				report.FactorT21Text = t21Part
+			}
 		} else {
 			report.FactorT21Text = t21Part
 		}
@@ -2198,6 +2216,21 @@ func RenderCapitalDeploymentAuditSynced(
 			})
 			return
 		}
+		if act, ok := actionByTicker[ticker]; ok && act.Action == "AVOID_SHADOW" {
+			verdict := "⛔ AVOID (CHASE)"
+			if strings.Contains(act.Reason, "FLICKER") {
+				verdict = "⛔ AVOID (FLICKER)"
+			}
+			notPickedRows = append(notPickedRows, auditRow{
+				ticker:   ticker,
+				sector:   sec,
+				score:    effScore,
+				dualGate: "PASSED",
+				verdict:  verdict,
+				decision: act.Reason,
+			})
+			return
+		}
 		if overext {
 			notPickedRows = append(notPickedRows, auditRow{
 				ticker:   ticker,
@@ -2300,12 +2333,14 @@ func RenderCapitalDeploymentAuditSynced(
 			return 0
 		case "⏸ DEFERRED (OVEREXT)":
 			return 1
-		case "⏳ ALLOC BUFFER":
+		case "⛔ AVOID (CHASE)", "⛔ AVOID (FLICKER)":
 			return 2
-		case "⚠ SPOT-DEFICIT":
+		case "⏳ ALLOC BUFFER":
 			return 3
-		default:
+		case "⚠ SPOT-DEFICIT":
 			return 4
+		default:
+			return 5
 		}
 	}
 	sort.SliceStable(notPickedRows, func(i, j int) bool {

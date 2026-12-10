@@ -30,7 +30,7 @@ func (p *DB) SyncStaleDeliveryData(ctx context.Context, asOfDate, indexName stri
 		row := p.db.QueryRowContext(ctx, "SELECT COALESCE(STRFTIME(MAX(as_of_date), '%Y-%m-%d'), '') FROM pit_runs WHERE index_name = ?", indexName)
 		_ = row.Scan(&asOfDate)
 		if asOfDate == "" {
-			asOfDate = time.Now().Format("2006-01-02")
+			return 0, nil
 		}
 	}
 
@@ -213,7 +213,7 @@ func (p *DB) HealStalePricesFromDelivery(ctx context.Context, asOfDate, indexNam
 		row := p.db.QueryRowContext(ctx, "SELECT COALESCE(STRFTIME(MAX(as_of_date), '%Y-%m-%d'), '') FROM pit_runs WHERE index_name = ?", indexName)
 		_ = row.Scan(&asOfDate)
 		if asOfDate == "" {
-			asOfDate = time.Now().Format("2006-01-02")
+			return 0, nil
 		}
 	}
 

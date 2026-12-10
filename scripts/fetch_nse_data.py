@@ -460,6 +460,15 @@ def sync_bhavcopy_delivery_bulk(symbols: list, target_date: str = None) -> int:
             with open(tmp_path, "w") as f:
                 json.dump(records_map, f)
             os.replace(tmp_path, bulk_cache_path)
+            cutoff = time.time() - 7 * 86400
+            for fname in os.listdir(DELIVERY_CACHE_DIR):
+                if fname.startswith("_bulk_") and fname.endswith(".json"):
+                    fpath = os.path.join(DELIVERY_CACHE_DIR, fname)
+                    try:
+                        if os.path.getmtime(fpath) < cutoff:
+                            os.remove(fpath)
+                    except Exception:
+                        pass
         except Exception:
             pass
 

@@ -224,130 +224,128 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 		tracker.InitialCount = len(activeKeys)
 	}
 
-	if len(activeKeys) == 0 {
-		slog.WarnContext(ctx, "pick.no_candidates_after_filters")
-		return nil, nil
-	}
-
-	// For EarlyMB, ensure Stage-1 survivors have full delivery history (>= 25 sessions)
-	// for Pillar 4 institutional accumulation delta scoring and PIT snapshotting.
-	if (opts.Method == "earlymb" || opts.Method == "early_multibagger") && len(activeKeys) > 0 {
-		asOfTarget := opts.AsOfDate
-		if asOfTarget == "" {
-			asOfTarget = opts.clock().SettlementDate(asOf).Format("2006-01-02")
-		}
-		enrichDeliveryHistory(ctx, activeKeys, fundamentals, asOfTarget)
-	}
-
-	// Compute Fair Price ensemble results for all active survivors
-	sectorMedians := yfinance.ComputeCohortSectorMedians(activeKeys, fundamentals)
-	defaultMedian := sectorMedians["Unclassified"]
-	fairPrices := make(map[string]*yfinance.FairPriceResult)
-	for _, t := range activeKeys {
-		f := fundamentals[t]
-		med, ok := sectorMedians[f.Sector]
-		if !ok || (med.PE == 0 && med.PB == 0 && med.EVEBITDA == 0) {
-			med = defaultMedian
-		}
-		if fp, err := yfinance.CalculateFairPrice(&f, med); err == nil {
-			fairPrices[t] = fp
-		} else {
-			slog.DebugContext(ctx, "pick.fairprice_error", "ticker", t, "err", err)
-		}
-	}
-
 	var selectedKeys []string
-	var finalWeights map[string]float64
-	var scores map[string]float64
-
-	// Anti-churn cooldown: block recently-exited tickers from re-entering for a
-	// configurable window (unless they rank high enough to bypass). Loaded from
-	// prior selection reports keyed on the golden universe name.
-	goldenBase := csvloader.GetUniverseName(opts.GoldenPath)
-	if goldenBase == "" {
-		goldenBase = displayNameVal
-	}
-	recentExits, cdErr := LoadRecentExits(goldenBase, goldenWeights, opts.CooldownDays, asOf)
-	if cdErr != nil {
-		return nil, fmt.Errorf("loading recent exits: %w", cdErr)
-	}
-	if len(recentExits) > 0 {
-		slog.InfoContext(ctx, "pick.cooldown_loaded", "recent_exits", len(recentExits), "cooldown_days", opts.CooldownDays)
-	}
-
-	smartHysteresis := SmartHysteresisConfig{
-		MinScoreDelta:             opts.HysteresisMinScoreDelta,
-		RequireGrowthAcceleration: opts.HysteresisRequireGrowthAcceleration,
-		FullHistory:               fullHistory,
-		EnableSentryGate:          !opts.DisableSentryGate,
-		AsOfDate:                  opts.AsOfDate,
-		AsOf:                      asOf,
-		QuarantinedTickers:        opts.QuarantinedTickers,
-	}
-
+	finalWeights := make(map[string]float64)
+	scores := make(map[string]float64)
+	fairPrices := make(map[string]*yfinance.FairPriceResult)
 	var spotScores map[string]float64
 	var score5DAvgMap map[string]float64
 	var scoreAccelMap map[string]float64
 	var earlyPoolSigma float64
 	isEarlyMB := opts.Method == "earlymb" || opts.Method == "early_multibagger"
 
-	if opts.Method == "fairprice" {
-		scores = ScoreFairPrice(ctx, activeKeys, fundamentals, fairPrices, cfg.HardFilters)
-		selectedKeys = SelectTopNFairPriceWithCooldown(activeKeys, scores, fairPrices, fundamentals, cfg.HardFilters, opts.TopN, goldenWeights, opts.HysteresisBuffer, tracker, recentExits, opts.CooldownDays, opts.CooldownBypassRank, smartHysteresis)
-		finalWeights = NormalizeFairPriceWeights(selectedKeys, scores, fundamentals, cfg.HardFilters, goldenWeights, opts.RebalanceTolerance)
-	} else if opts.Method == "value" {
-		scores = ScoreValue(ctx, activeKeys, fundamentals, fullHistory, cfg.HardFilters)
-		selectedKeys = SelectTopNValueWithCooldown(activeKeys, scores, fundamentals, cfg.HardFilters, opts.TopN, goldenWeights, opts.HysteresisBuffer, tracker, recentExits, opts.CooldownDays, opts.CooldownBypassRank, smartHysteresis)
-		finalWeights = NormalizeValueWeights(selectedKeys, scores, fundamentals, cfg.HardFilters, goldenWeights, opts.RebalanceTolerance)
-	} else if opts.Method == "multibagger" {
-		scores = ScoreMultibagger(ctx, activeKeys, fundamentals, fullHistory, cfg.HardFilters)
-		selectedKeys = SelectTopNMultibaggerWithCooldown(activeKeys, scores, fundamentals, cfg.HardFilters, opts.TopN, goldenWeights, opts.HysteresisBuffer, tracker, recentExits, opts.CooldownDays, opts.CooldownBypassRank, smartHysteresis)
-		finalWeights = NormalizeMultibaggerWeights(selectedKeys, scores, fundamentals, cfg.HardFilters, goldenWeights, opts.RebalanceTolerance)
-	} else if isEarlyMB {
-		var preMultScores, baseMults map[string]float64
-		spotScores, preMultScores, baseMults, _ = ScoreEarlyMultibaggerWithDetails(ctx, activeKeys, fundamentals, fullHistory, cfg.HardFilters, opts.AsOfDate)
-		scores, score5DAvgMap, scoreAccelMap, earlyPoolSigma = ApplyEarlyMB5DSmoothing(activeKeys, spotScores, opts.TrailingStage1Scores, fundamentals)
-		smartHysteresis.RawScores = spotScores
-		smartHysteresis.PreMultScores = preMultScores
-		smartHysteresis.BaseMultsT0 = baseMults
-		if len(opts.PreMultHistories) > 0 {
-			smartHysteresis.PreMultHistories = opts.PreMultHistories
-		}
-		if len(opts.TradingCalendarDesc) > 0 {
-			smartHysteresis.TradingCalendarDesc = opts.TradingCalendarDesc
-		}
-		selectedKeys = SelectTopNEarlyMultibaggerWithCooldown(activeKeys, scores, fundamentals, fullHistory, cfg.HardFilters, opts.TopN, goldenWeights, opts.HysteresisBuffer, tracker, recentExits, opts.CooldownDays, opts.CooldownBypassRank, smartHysteresis)
-		finalWeights = NormalizeEarlyMultibaggerWeights(selectedKeys, scores, fundamentals, cfg.HardFilters, goldenWeights, opts.RebalanceTolerance)
-	} else if opts.Method == "us_quality_momentum" {
-		scores = ScoreUSQualityMomentum(ctx, activeKeys, fundamentals, fullHistory, cfg.HardFilters)
-		selectedKeys = SelectTopNUSQMWithCooldown(activeKeys, scores, fundamentals, fullHistory, cfg.HardFilters, opts.TopN, goldenWeights, opts.HysteresisBuffer, tracker, recentExits, opts.CooldownDays, opts.CooldownBypassRank, smartHysteresis)
-		finalWeights = NormalizeUSQMWeights(selectedKeys, scores, fundamentals, cfg.HardFilters, goldenWeights, opts.RebalanceTolerance)
+	if len(activeKeys) == 0 {
+		slog.WarnContext(ctx, "pick.no_candidates_after_filters")
 	} else {
-		selectedKeys = SelectTopNStandardWithCooldown(activeKeys, slicedPrices, benchmarkPrices, fundamentals, cfg.Weights, opts.TopN, goldenWeights, opts.HysteresisBuffer, tracker, recentExits, opts.CooldownDays, opts.CooldownBypassRank, smartHysteresis)
-		finalWeights = NormalizeStandardWeights(selectedKeys, slicedPrices, benchmarkPrices, fundamentals, cfg.Weights, goldenWeights, opts.RebalanceTolerance)
-	}
+		// For EarlyMB, ensure Stage-1 survivors have full delivery history (>= 25 sessions)
+		// for Pillar 4 institutional accumulation delta scoring and PIT snapshotting.
+		if isEarlyMB {
+			asOfTarget := opts.AsOfDate
+			if asOfTarget == "" {
+				asOfTarget = opts.clock().SettlementDate(asOf).Format("2006-01-02")
+			}
+			enrichDeliveryHistory(ctx, activeKeys, fundamentals, asOfTarget)
+		}
 
-	sort.Slice(selectedKeys, func(i, j int) bool {
-		return finalWeights[selectedKeys[i]] > finalWeights[selectedKeys[j]]
-	})
+		// Compute Fair Price ensemble results for all active survivors
+		sectorMedians := yfinance.ComputeCohortSectorMedians(activeKeys, fundamentals)
+		defaultMedian := sectorMedians["Unclassified"]
+		for _, t := range activeKeys {
+			f := fundamentals[t]
+			med, ok := sectorMedians[f.Sector]
+			if !ok || (med.PE == 0 && med.PB == 0 && med.EVEBITDA == 0) {
+				med = defaultMedian
+			}
+			if fp, err := yfinance.CalculateFairPrice(&f, med); err == nil {
+				fairPrices[t] = fp
+			} else {
+				slog.DebugContext(ctx, "pick.fairprice_error", "ticker", t, "err", err)
+			}
+		}
 
-	if opts.Method == "fairprice" {
-		PrintFairPriceTable(selectedKeys, finalWeights, scores, fairPrices, fundamentals, fullHistory, displayNameVal, opts.Method)
-		if !opts.SkipScuttlebutt {
-			PrintScuttlebutt(selectedKeys, fundamentals, fairPrices, displayNameVal, opts.Method)
+		// Anti-churn cooldown: block recently-exited tickers from re-entering for a
+		// configurable window (unless they rank high enough to bypass). Loaded from
+		// prior selection reports keyed on the golden universe name.
+		goldenBase := csvloader.GetUniverseName(opts.GoldenPath)
+		if goldenBase == "" {
+			goldenBase = displayNameVal
 		}
-	} else if opts.Method == "earlymb" || opts.Method == "early_multibagger" {
-		PrintEarlyMultibaggerTable(selectedKeys, finalWeights, scores, fairPrices, fundamentals, fullHistory, displayNameVal, opts.Method)
-		if !opts.SkipScuttlebutt {
-			PrintScuttlebutt(selectedKeys, fundamentals, fairPrices, displayNameVal, opts.Method)
+		recentExits, cdErr := LoadRecentExits(goldenBase, goldenWeights, opts.CooldownDays, asOf)
+		if cdErr != nil {
+			return nil, fmt.Errorf("loading recent exits: %w", cdErr)
 		}
-	} else if opts.Method == "value" || opts.Method == "multibagger" || opts.Method == "us_quality_momentum" {
-		PrintMultibaggerTable(selectedKeys, finalWeights, scores, fairPrices, fundamentals, fullHistory, displayNameVal, opts.Method)
-		if !opts.SkipScuttlebutt && opts.Method != "us_quality_momentum" {
-			PrintScuttlebutt(selectedKeys, fundamentals, fairPrices, displayNameVal, opts.Method)
+		if len(recentExits) > 0 {
+			slog.InfoContext(ctx, "pick.cooldown_loaded", "recent_exits", len(recentExits), "cooldown_days", opts.CooldownDays)
 		}
-	} else {
-		PrintStandardTable(selectedKeys, finalWeights, fullHistory, displayNameVal, opts.Method)
+
+		smartHysteresis := SmartHysteresisConfig{
+			MinScoreDelta:             opts.HysteresisMinScoreDelta,
+			RequireGrowthAcceleration: opts.HysteresisRequireGrowthAcceleration,
+			FullHistory:               fullHistory,
+			EnableSentryGate:          !opts.DisableSentryGate,
+			AsOfDate:                  opts.AsOfDate,
+			AsOf:                      asOf,
+			QuarantinedTickers:        opts.QuarantinedTickers,
+		}
+
+		if opts.Method == "fairprice" {
+			scores = ScoreFairPrice(ctx, activeKeys, fundamentals, fairPrices, cfg.HardFilters)
+			selectedKeys = SelectTopNFairPriceWithCooldown(activeKeys, scores, fairPrices, fundamentals, cfg.HardFilters, opts.TopN, goldenWeights, opts.HysteresisBuffer, tracker, recentExits, opts.CooldownDays, opts.CooldownBypassRank, smartHysteresis)
+			finalWeights = NormalizeFairPriceWeights(selectedKeys, scores, fundamentals, cfg.HardFilters, goldenWeights, opts.RebalanceTolerance)
+		} else if opts.Method == "value" {
+			scores = ScoreValue(ctx, activeKeys, fundamentals, fullHistory, cfg.HardFilters)
+			selectedKeys = SelectTopNValueWithCooldown(activeKeys, scores, fundamentals, cfg.HardFilters, opts.TopN, goldenWeights, opts.HysteresisBuffer, tracker, recentExits, opts.CooldownDays, opts.CooldownBypassRank, smartHysteresis)
+			finalWeights = NormalizeValueWeights(selectedKeys, scores, fundamentals, cfg.HardFilters, goldenWeights, opts.RebalanceTolerance)
+		} else if opts.Method == "multibagger" {
+			scores = ScoreMultibagger(ctx, activeKeys, fundamentals, fullHistory, cfg.HardFilters)
+			selectedKeys = SelectTopNMultibaggerWithCooldown(activeKeys, scores, fundamentals, cfg.HardFilters, opts.TopN, goldenWeights, opts.HysteresisBuffer, tracker, recentExits, opts.CooldownDays, opts.CooldownBypassRank, smartHysteresis)
+			finalWeights = NormalizeMultibaggerWeights(selectedKeys, scores, fundamentals, cfg.HardFilters, goldenWeights, opts.RebalanceTolerance)
+		} else if isEarlyMB {
+			var preMultScores, baseMults map[string]float64
+			spotScores, preMultScores, baseMults, _ = ScoreEarlyMultibaggerWithDetails(ctx, activeKeys, fundamentals, fullHistory, cfg.HardFilters, opts.AsOfDate)
+			scores, score5DAvgMap, scoreAccelMap, earlyPoolSigma = ApplyEarlyMB5DSmoothing(activeKeys, spotScores, opts.TrailingStage1Scores, fundamentals)
+			smartHysteresis.RawScores = spotScores
+			smartHysteresis.PreMultScores = preMultScores
+			smartHysteresis.BaseMultsT0 = baseMults
+			if len(opts.PreMultHistories) > 0 {
+				smartHysteresis.PreMultHistories = opts.PreMultHistories
+			}
+			if len(opts.TradingCalendarDesc) > 0 {
+				smartHysteresis.TradingCalendarDesc = opts.TradingCalendarDesc
+			}
+			selectedKeys = SelectTopNEarlyMultibaggerWithCooldown(activeKeys, scores, fundamentals, fullHistory, cfg.HardFilters, opts.TopN, goldenWeights, opts.HysteresisBuffer, tracker, recentExits, opts.CooldownDays, opts.CooldownBypassRank, smartHysteresis)
+			finalWeights = NormalizeEarlyMultibaggerWeights(selectedKeys, scores, fundamentals, cfg.HardFilters, goldenWeights, opts.RebalanceTolerance)
+		} else if opts.Method == "us_quality_momentum" {
+			scores = ScoreUSQualityMomentum(ctx, activeKeys, fundamentals, fullHistory, cfg.HardFilters)
+			selectedKeys = SelectTopNUSQMWithCooldown(activeKeys, scores, fundamentals, fullHistory, cfg.HardFilters, opts.TopN, goldenWeights, opts.HysteresisBuffer, tracker, recentExits, opts.CooldownDays, opts.CooldownBypassRank, smartHysteresis)
+			finalWeights = NormalizeUSQMWeights(selectedKeys, scores, fundamentals, cfg.HardFilters, goldenWeights, opts.RebalanceTolerance)
+		} else {
+			selectedKeys = SelectTopNStandardWithCooldown(activeKeys, slicedPrices, benchmarkPrices, fundamentals, cfg.Weights, opts.TopN, goldenWeights, opts.HysteresisBuffer, tracker, recentExits, opts.CooldownDays, opts.CooldownBypassRank, smartHysteresis)
+			finalWeights = NormalizeStandardWeights(selectedKeys, slicedPrices, benchmarkPrices, fundamentals, cfg.Weights, goldenWeights, opts.RebalanceTolerance)
+		}
+
+		sort.Slice(selectedKeys, func(i, j int) bool {
+			return finalWeights[selectedKeys[i]] > finalWeights[selectedKeys[j]]
+		})
+
+		if opts.Method == "fairprice" {
+			PrintFairPriceTable(selectedKeys, finalWeights, scores, fairPrices, fundamentals, fullHistory, displayNameVal, opts.Method)
+			if !opts.SkipScuttlebutt {
+				PrintScuttlebutt(selectedKeys, fundamentals, fairPrices, displayNameVal, opts.Method)
+			}
+		} else if isEarlyMB {
+			PrintEarlyMultibaggerTable(selectedKeys, finalWeights, scores, fairPrices, fundamentals, fullHistory, displayNameVal, opts.Method)
+			if !opts.SkipScuttlebutt {
+				PrintScuttlebutt(selectedKeys, fundamentals, fairPrices, displayNameVal, opts.Method)
+			}
+		} else if opts.Method == "value" || opts.Method == "multibagger" || opts.Method == "us_quality_momentum" {
+			PrintMultibaggerTable(selectedKeys, finalWeights, scores, fairPrices, fundamentals, fullHistory, displayNameVal, opts.Method)
+			if !opts.SkipScuttlebutt && opts.Method != "us_quality_momentum" {
+				PrintScuttlebutt(selectedKeys, fundamentals, fairPrices, displayNameVal, opts.Method)
+			}
+		} else {
+			PrintStandardTable(selectedKeys, finalWeights, fullHistory, displayNameVal, opts.Method)
+		}
 	}
 
 	sectors := make(map[string]string)

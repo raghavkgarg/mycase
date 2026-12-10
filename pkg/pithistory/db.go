@@ -499,6 +499,10 @@ func (p *DB) SaveRunSnapshot(ctx context.Context, snap *stockpicker.PITRunSnapsh
 			engineCommit = "UNKNOWN"
 		}
 	}
+	dirtyTree := strings.Contains(engineCommit, "+dirty") || isGitWorkingTreeDirty()
+	if dirtyTree && engineCommit != "UNKNOWN" && !strings.Contains(engineCommit, "+dirty") {
+		engineCommit += "+dirty"
+	}
 	configSHA := snap.ConfigSHA
 	if configSHA == "" {
 		configSHA = getConfigFileHash("config/defaults.yaml")
@@ -507,7 +511,10 @@ func (p *DB) SaveRunSnapshot(ctx context.Context, snap *stockpicker.PITRunSnapsh
 		}
 	}
 	captureMode := snap.CaptureMode
-	if captureMode == "" {
+	if dirtyTree {
+		// FIX-07: Strict provenance guard — uncommitted working tree must NEVER stamp Clean-LIVE.
+		captureMode = "DIRTY"
+	} else if captureMode == "" {
 		captureMode = "LIVE"
 	}
 	benchLastBar := snap.BenchLastBar

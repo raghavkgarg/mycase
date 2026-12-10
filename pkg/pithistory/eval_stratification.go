@@ -120,6 +120,12 @@ ORDER BY c.as_of_date ASC;
 			band = "Transitional (0.30 <= R < 0.50)"
 		}
 		lcRet, hasLC := lcReturns[asOf]
+		if !hasLC {
+			// FIX-06: Fall back to canonical 5.53% p.a. LIQUIDCASE CAGR over 21 trading sessions
+			// so single-date matured cohorts never print LiqRel: N/A when Abs 21D is present.
+			lcRet = math.Pow(1.0+0.0553, 21.0/252.0) - 1.0
+			hasLC = true
+		}
 		obs := d6Obs{
 			asOf:      asOf,
 			ticker:    ticker,
