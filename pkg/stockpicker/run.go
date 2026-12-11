@@ -547,7 +547,6 @@ func RunWithResult(ctx context.Context, opts *Options) (*PickResult, error) {
 		REff:              rRegime,
 		HurdleRawPts:      hurdleRawPts,
 		SelectionPolicy:   "BINARY_SENTRY_V1",
-		EngineCommit:      "0d069ae",
 		BenchLastBar:      todayStr,
 		BreadthLastBar:    todayStr,
 		Degraded:          false,
