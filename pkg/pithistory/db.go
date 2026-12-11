@@ -377,6 +377,12 @@ CREATE TABLE IF NOT EXISTS paper_ledger_positions (
     post_exit_10d_px   DOUBLE,
     post_exit_10d_ret  DOUBLE,
     dilute_pending     BOOLEAN DEFAULT FALSE,
+    peak_close         DOUBLE DEFAULT 0.0,
+    trail_armed        BOOLEAN DEFAULT FALSE,
+    trail_stop_px      DOUBLE DEFAULT 0.0,
+    t21_decay_counterfactual_px   DOUBLE DEFAULT 0.0,
+    t21_decay_counterfactual_date VARCHAR DEFAULT '',
+    held_deliv_flight  BOOLEAN DEFAULT FALSE,
     created_at         TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at         TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -447,6 +453,12 @@ func (p *DB) initSchema(ctx context.Context) error {
 	_, _ = p.db.ExecContext(ctx, "UPDATE pit_runs SET capture_mode = 'UNKNOWN' WHERE capture_mode IS NULL OR capture_mode = '';")
 	_, _ = p.db.ExecContext(ctx, "ALTER TABLE paper_ledger_daily ADD COLUMN IF NOT EXISTS liquid_yield_inr DOUBLE DEFAULT 0.0;")
 	_, _ = p.db.ExecContext(ctx, "ALTER TABLE paper_ledger_daily ADD COLUMN IF NOT EXISTS logic_sig VARCHAR DEFAULT '';")
+	_, _ = p.db.ExecContext(ctx, "ALTER TABLE paper_ledger_positions ADD COLUMN IF NOT EXISTS peak_close DOUBLE DEFAULT 0.0;")
+	_, _ = p.db.ExecContext(ctx, "ALTER TABLE paper_ledger_positions ADD COLUMN IF NOT EXISTS trail_armed BOOLEAN DEFAULT FALSE;")
+	_, _ = p.db.ExecContext(ctx, "ALTER TABLE paper_ledger_positions ADD COLUMN IF NOT EXISTS trail_stop_px DOUBLE DEFAULT 0.0;")
+	_, _ = p.db.ExecContext(ctx, "ALTER TABLE paper_ledger_positions ADD COLUMN IF NOT EXISTS t21_decay_counterfactual_px DOUBLE DEFAULT 0.0;")
+	_, _ = p.db.ExecContext(ctx, "ALTER TABLE paper_ledger_positions ADD COLUMN IF NOT EXISTS t21_decay_counterfactual_date VARCHAR DEFAULT '';")
+	_, _ = p.db.ExecContext(ctx, "ALTER TABLE paper_ledger_positions ADD COLUMN IF NOT EXISTS held_deliv_flight BOOLEAN DEFAULT FALSE;")
 	// Clean out any artificial dummy index placeholder rows (e.g. DUMMYINXGN, DUMMYTRVN)
 	_, _ = p.db.ExecContext(ctx, "DELETE FROM pit_candidate_scores WHERE UPPER(ticker) LIKE '%DUMMY%';")
 	// Consolidate onto pure niftytotalmarket base: remove redundant sub-index physical rows

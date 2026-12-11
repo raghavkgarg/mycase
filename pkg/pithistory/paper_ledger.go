@@ -18,7 +18,7 @@ const (
 
 	// paperLedgerLogicVersion should be bumped whenever paper-ledger entry/exit/event rules change
 	// so SyncPaperLedger automatically backfills stale cached rows.
-	paperLedgerLogicVersion = "v3_5_grade_sizing"
+	paperLedgerLogicVersion = "v3_6_enh00_persist"
 )
 
 func paperLedgerSignature(cfg PaperLedgerConfig) string {
@@ -1263,7 +1263,9 @@ func (p *DB) loadPaperPositions(ctx context.Context, indexName, method string) (
 		       entry_raw_score, entry_eff_score, entry_regime_r, curr_price, curr_eff_score,
 		       COALESCE(CAST(exit_signal_date AS VARCHAR), ''), COALESCE(CAST(exit_date AS VARCHAR), ''), exit_price, COALESCE(exit_reason, ''),
 		       realized_pnl_inr, realized_ret_pct, mfe_pct, mae_pct, days_held,
-		       post_exit_5d_px, post_exit_5d_ret, post_exit_10d_px, post_exit_10d_ret, COALESCE(dilute_pending, false)
+		       post_exit_5d_px, post_exit_5d_ret, post_exit_10d_px, post_exit_10d_ret, COALESCE(dilute_pending, false),
+		       COALESCE(peak_close, 0.0), COALESCE(trail_armed, false), COALESCE(trail_stop_px, 0.0),
+		       COALESCE(t21_decay_counterfactual_px, 0.0), COALESCE(t21_decay_counterfactual_date, ''), COALESCE(held_deliv_flight, false)
 		FROM paper_ledger_positions
 		WHERE index_name = ? AND method = ?
 		ORDER BY signal_date ASC, ticker ASC;
@@ -1284,6 +1286,8 @@ func (p *DB) loadPaperPositions(ctx context.Context, indexName, method string) (
 			&pos.ExitSignalDate, &pos.ExitDate, &pos.ExitPrice, &pos.ExitReason,
 			&pos.RealizedPnLINR, &pos.RealizedRetPct, &pos.MFEPct, &pos.MAEPct, &pos.DaysHeld,
 			&p5Px, &p5Ret, &p10Px, &p10Ret, &pos.DilutePending,
+			&pos.PeakClose, &pos.TrailArmed, &pos.TrailStopPx,
+			&pos.T21DecayCounterfactualPx, &pos.T21DecayCounterfactualDate, &pos.HeldDelivFlight,
 		); err == nil {
 			if p5Px.Valid {
 				v := p5Px.Float64
@@ -1387,8 +1391,9 @@ func insertPaperRowsTx(
 				exit_signal_date, exit_date, exit_price, exit_reason,
 				realized_pnl_inr, realized_ret_pct, mfe_pct, mae_pct, days_held,
 				post_exit_5d_px, post_exit_5d_ret, post_exit_10d_px, post_exit_10d_ret, dilute_pending,
+				peak_close, trail_armed, trail_stop_px, t21_decay_counterfactual_px, t21_decay_counterfactual_date, held_deliv_flight,
 				updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP);
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP);
 		`,
 			pos.PositionID, pos.IndexName, pos.Method, pos.Ticker, pos.Sector, pos.Status,
 			pos.SignalDate, entryDate, pos.EntryPrice, pos.FillSource,
@@ -1397,6 +1402,8 @@ func insertPaperRowsTx(
 			exitSigDate, exitDate, pos.ExitPrice, pos.ExitReason,
 			pos.RealizedPnLINR, pos.RealizedRetPct, pos.MFEPct, pos.MAEPct, pos.DaysHeld,
 			pos.PostExit5DPx, pos.PostExit5DRet, pos.PostExit10DPx, pos.PostExit10DRet, pos.DilutePending,
+			pos.PeakClose, pos.TrailArmed, pos.TrailStopPx,
+			pos.T21DecayCounterfactualPx, pos.T21DecayCounterfactualDate, pos.HeldDelivFlight,
 		)
 		if err != nil {
 			return fmt.Errorf("insert paper position %s: %w", pos.PositionID, err)

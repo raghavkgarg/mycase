@@ -556,9 +556,19 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 	if topCandObj.Ticker != "" {
 		cfTickers = append(cfTickers, topCandObj.Ticker)
 	}
+	for _, sc := range selectedCandidates {
+		cfTickers = append(cfTickers, sc.ticker)
+	}
 	if sectorReport != nil {
 		for _, cf := range sectorReport.CounterfactualTop5 {
 			cfTickers = append(cfTickers, cf.Ticker)
+		}
+	}
+	if launchpadReport != nil {
+		for _, lc := range launchpadReport.Candidates {
+			if lc.EffectiveScore >= 30.0 || lc.HurdleGap >= 0 {
+				cfTickers = append(cfTickers, lc.Ticker)
+			}
 		}
 	}
 	if len(cfTickers) > 0 {
