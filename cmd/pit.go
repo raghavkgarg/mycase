@@ -200,6 +200,17 @@ var PitCommand = &cli.Command{
 			},
 			Action: runPitPaper,
 		},
+		{
+			Name:    "stamp-commit",
+			Aliases: []string{"stamp-provenance"},
+			Usage:   "Stamp current git commit and capture_mode (LIVE or DIRTY) onto a pit_runs row",
+			Flags: []cli.Flag{
+				&cli.StringFlag{Name: "index", Aliases: []string{"i"}, Value: "niftytotalmarket", Usage: "Index name"},
+				&cli.StringFlag{Name: "method", Aliases: []string{"m"}, Value: "earlymb", Usage: "Strategy method"},
+				&cli.StringFlag{Name: "date", Aliases: []string{"d"}, Value: "", Usage: "As-of date (YYYY-MM-DD), defaults to latest pit_runs date"},
+			},
+			Action: runPitStampCommit,
+		},
 	},
 }
 
@@ -794,5 +805,25 @@ func runPitPaper(ctx context.Context, c *cli.Command) error {
 	if b2Summary, b2Err := pitDB.AnalyzePaperLedger(ctx, latestDate, indexVal, b2Method); b2Err == nil {
 		pithistory.RenderB2ProbeCounterfactual(os.Stdout, b2Summary)
 	}
+	return nil
+}
+
+func runPitStampCommit(ctx context.Context, c *cli.Command) error {
+	indexVal := c.String("index")
+	methodVal := c.String("method")
+	dateVal := c.String("date")
+
+	pitDB, err := pithistory.Open("")
+	if err != nil {
+		return fmt.Errorf("open pithistory db: %w", err)
+	}
+	defer pitDB.Close()
+
+	resolvedDate, commitHash, captureMode, rowsAffected, err := pitDB.StampRunProvenance(ctx, indexVal, methodVal, dateVal)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Stamped pit_runs (%s | %s | %s): engine_commit=%s | capture_mode=%s | rows=%d\n",
+		pithistory.NormalizeIndexName(indexVal), methodVal, resolvedDate, commitHash, captureMode, rowsAffected)
 	return nil
 }

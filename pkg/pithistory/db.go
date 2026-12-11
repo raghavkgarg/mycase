@@ -1732,3 +1732,50 @@ SELECT * FROM pit_data_health;
 	_, err := p.db.ExecContext(ctx, viewDDL)
 	return err
 }
+
+// StampRunProvenance updates engine_commit and capture_mode on an existing pit_runs row
+// (defaulting to the latest as_of_date when asOfDate is empty) using the current working tree
+// provenance guard (+dirty -> DIRTY, clean -> LIVE).
+func (p *DB) StampRunProvenance(ctx context.Context, indexName, method, asOfDate string) (string, string, string, int64, error) {
+	if p == nil || p.db == nil {
+		return "", "", "", 0, fmt.Errorf("db is not initialized")
+	}
+	canonIndex := NormalizeIndexName(indexName)
+	targetDate := strings.TrimSpace(asOfDate)
+	if targetDate == "" {
+		if err := p.db.QueryRowContext(ctx, `
+			SELECT COALESCE(CAST(MAX(as_of_date) AS VARCHAR), '')
+			FROM pit_runs
+			WHERE index_name = ? AND method = ?;
+		`, canonIndex, method).Scan(&targetDate); err != nil {
+			return "", "", "", 0, fmt.Errorf("resolve latest as_of_date: %w", err)
+		}
+	}
+	if targetDate == "" {
+		return "", "", "", 0, fmt.Errorf("no pit_runs found for index=%s method=%s", canonIndex, method)
+	}
+
+	engineCommit := getGitCommitHash()
+	if engineCommit == "" || engineCommit == "unknown" {
+		engineCommit = "UNKNOWN"
+	}
+	dirtyTree := strings.Contains(engineCommit, "+dirty") || isGitWorkingTreeDirty()
+	if dirtyTree && engineCommit != "UNKNOWN" && !strings.Contains(engineCommit, "+dirty") {
+		engineCommit += "+dirty"
+	}
+	captureMode := "LIVE"
+	if dirtyTree {
+		captureMode = "DIRTY"
+	}
+
+	res, err := p.db.ExecContext(ctx, `
+		UPDATE pit_runs
+		SET engine_commit = ?, capture_mode = ?
+		WHERE CAST(as_of_date AS VARCHAR) = ? AND index_name = ? AND method = ?;
+	`, engineCommit, captureMode, targetDate, canonIndex, method)
+	if err != nil {
+		return targetDate, engineCommit, captureMode, 0, fmt.Errorf("update pit_runs provenance: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return targetDate, engineCommit, captureMode, n, nil
+}
