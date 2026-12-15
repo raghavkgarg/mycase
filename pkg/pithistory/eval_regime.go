@@ -61,6 +61,9 @@ ORDER BY r.as_of_date ASC;
 		); err != nil {
 			continue
 		}
+		if cash < 0 && math.Abs(cash) < 1e-6 {
+			cash = 0.0
+		}
 
 		if pol == "B" {
 			report.BinaryRuns++

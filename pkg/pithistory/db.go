@@ -1162,6 +1162,7 @@ WITH price_tr AS (
         date,
         close,
         open,
+        LAG(close, 1) OVER (PARTITION BY ticker ORDER BY date) AS prev_close,
         GREATEST(
             ABS(close - COALESCE(open, close)),
             GREATEST(
@@ -1176,6 +1177,10 @@ price_features AS (
         ticker,
         date,
         close,
+        CASE
+            WHEN prev_close > 0.0 THEN (close - prev_close) / prev_close
+            ELSE 0.0
+        END AS ret1d,
         AVG(close) OVER (
             PARTITION BY ticker 
             ORDER BY date 
@@ -1188,42 +1193,72 @@ price_features AS (
         ) AS atr10
     FROM price_tr
 ),
-recomputed AS (
-    SELECT 
+pivot_raw AS (
+    SELECT
         s.as_of_date,
         s.index_name,
         s.method,
         s.ticker,
-        40.0 * GREATEST(0.0, LEAST(1.0, (s.composite_rs - (-0.30)) / (0.70 - (-0.30)))) AS p1,
-        40.0 * GREATEST(0.0, LEAST(1.0, (0.75 - s.vcp_ratio) / (0.75 - 0.25))) AS p2,
-        CASE 
-            WHEN s.delivery_delta < -0.05 THEN
-                ((5.0 * GREATEST(0.0, LEAST(1.0, (s.rvol_z_score - 0.0) / (3.0 - 0.0)))) +
-                 (5.0 * GREATEST(0.0, LEAST(1.0, (s.decayed_pp - 0.0) / (12.0 - 0.0))))) *
-                (1.0 - LEAST(0.50, ABS(s.delivery_delta + 0.05) * 2.5))
-            ELSE
-                ((5.0 * GREATEST(0.0, LEAST(1.0, (s.rvol_z_score - 0.0) / (3.0 - 0.0)))) +
-                 (5.0 * GREATEST(0.0, LEAST(1.0, (s.decayed_pp - 0.0) / (12.0 - 0.0)))))
-        END AS p3,
-        10.0 * GREATEST(0.0, LEAST(1.0, (s.delivery_delta - (-0.10)) / (0.15 - (-0.10)))) AS p4,
-        CASE 
-            WHEN s.vcp_ratio > 0.85 THEN GREATEST(0.50, 1.0 - 0.50 * (s.vcp_ratio - 0.85))
-            ELSE 1.0
-        END AS vcp_damp,
-        1.0 + (2.0 * GREATEST(-0.20, LEAST(0.10, s.delivery_delta))) AS deliv_mult,
-        CASE 
-            WHEN pf.atr10 > 0.0 AND pf.sma20 > 0.0 AND ((pf.close - pf.sma20) / pf.atr10) > 2.0 THEN
-                GREATEST(0.60, 1.0 - 0.20 * (((pf.close - pf.sma20) / pf.atr10) - 2.0))
-            ELSE 1.0
-        END AS ext_damp
+        s.composite_rs,
+        s.vcp_ratio,
+        s.rvol_z_score,
+        s.decayed_pp,
+        s.delivery_delta,
+        pf.ret1d,
+        CASE
+            WHEN pf.atr10 > 0.0 AND pf.sma20 > 0.0 THEN (pf.close - pf.sma20) / pf.atr10
+            ELSE NULL
+        END AS z_base
     FROM pit_candidate_scores s
     JOIN price_features pf ON s.ticker = pf.ticker AND s.as_of_date = pf.date
     WHERE (s.index_name = ? OR s.index_name = ?) AND s.method = ?
+),
+pivot_damped AS (
+    SELECT
+        *,
+        CASE
+            WHEN z_base IS NULL THEN 1.0
+            WHEN z_base >= -0.5 AND z_base <= 0.5 THEN 1.15
+            WHEN z_base > 0.5 AND z_base <= 1.5 THEN 1.15 - 0.15 * (z_base - 0.5)
+            WHEN z_base > 1.5 THEN GREATEST(0.50, 1.00 - 0.25 * (z_base - 1.5))
+            WHEN z_base < -0.5 AND z_base >= -1.5 THEN 1.15 + 0.15 * (z_base + 0.5)
+            ELSE GREATEST(0.60, 1.00 + 0.20 * (z_base + 1.5))
+        END AS raw_pivot_damp
+    FROM pivot_raw
+),
+recomputed AS (
+    SELECT 
+        as_of_date,
+        index_name,
+        method,
+        ticker,
+        40.0 * GREATEST(0.0, LEAST(1.0, (composite_rs - (-0.30)) / (0.70 - (-0.30)))) AS p1,
+        40.0 * GREATEST(0.0, LEAST(1.0, (0.75 - vcp_ratio) / (0.75 - 0.25))) AS p2,
+        CASE 
+            WHEN delivery_delta < -0.05 THEN
+                ((5.0 * GREATEST(0.0, LEAST(1.0, (rvol_z_score - 0.0) / (3.0 - 0.0)))) +
+                 (5.0 * GREATEST(0.0, LEAST(1.0, (decayed_pp - 0.0) / (12.0 - 0.0))))) *
+                (1.0 - LEAST(0.50, ABS(delivery_delta + 0.05) * 2.5))
+            ELSE
+                ((5.0 * GREATEST(0.0, LEAST(1.0, (rvol_z_score - 0.0) / (3.0 - 0.0)))) +
+                 (5.0 * GREATEST(0.0, LEAST(1.0, (decayed_pp - 0.0) / (12.0 - 0.0)))))
+        END AS p3,
+        10.0 * GREATEST(0.0, LEAST(1.0, (delivery_delta - (-0.10)) / (0.15 - (-0.10)))) AS p4,
+        CASE 
+            WHEN vcp_ratio > 0.85 THEN GREATEST(0.50, 1.0 - 0.50 * (vcp_ratio - 0.85))
+            ELSE 1.0
+        END AS vcp_damp,
+        1.0 + (2.0 * GREATEST(-0.20, LEAST(0.10, delivery_delta))) AS deliv_mult,
+        CASE
+            WHEN (ret1d < -0.04 OR delivery_delta < -0.05) AND raw_pivot_damp > 1.0 THEN 1.0
+            ELSE raw_pivot_damp
+        END AS pivot_damp
+    FROM pivot_damped
 )
 UPDATE pit_candidate_scores
 SET raw_score = CASE 
         WHEN passed_stage1 = false THEN 0.0
-        ELSE GREATEST(0.0, LEAST(100.0, ROUND((r.p1 + r.p2 + r.p3 + r.p4) * (r.vcp_damp * r.deliv_mult * r.ext_damp) * 10.0) / 10.0))
+        ELSE GREATEST(0.0, LEAST(100.0, ROUND((r.p1 + r.p2 + r.p3 + r.p4) * (r.vcp_damp * r.deliv_mult * r.pivot_damp) * 10.0) / 10.0))
     END
 FROM recomputed r
 WHERE pit_candidate_scores.as_of_date = r.as_of_date

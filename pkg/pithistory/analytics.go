@@ -162,6 +162,10 @@ func (p *DB) RunDeepAnalysisWithOptions(ctx context.Context, indexName, method s
 		exchangeKey = "NYSE"
 	}
 	earliestDate := runs[len(runs)-1].AsOfDate
+	var fullEarliest string
+	if err := p.db.QueryRowContext(ctx, "SELECT COALESCE(MIN(as_of_date)::VARCHAR, '') FROM v_pit_runs WHERE index_name = ? AND method = ?", indexName, method).Scan(&fullEarliest); err == nil && fullEarliest != "" && fullEarliest < earliestDate {
+		earliestDate = fullEarliest
+	}
 	latestDate := latestRun.AsOfDate
 	fmt.Fprintf(w, "Calendar Audit: %s\n", p.auditExchangeHolidays(ctx, exchangeKey, earliestDate, latestDate))
 	ts := opts.ReportTimestamp

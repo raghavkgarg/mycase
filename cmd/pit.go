@@ -54,6 +54,7 @@ var PitCommand = &cli.Command{
 				&cli.StringFlag{Name: "method", Aliases: []string{"m"}, Value: "earlymb", Usage: "Strategy method (earlymb, multibagger)"},
 				&cli.IntFlag{Name: "top", Aliases: []string{"t"}, Value: 10, Usage: "Number of top stocks to select"},
 				&cli.BoolFlag{Name: "force", Aliases: []string{"f"}, Usage: "Force re-running PIT calculation even if file already exists"},
+				&cli.BoolFlag{Name: "recompute-all", Usage: "Explicitly recompute raw_score across all historical dates in pit_candidate_scores"},
 				&cli.StringFlag{Name: "date", Aliases: []string{"d"}, Usage: "As-of date (YYYY-MM-DD) for the PIT snapshot (defaults to latest settled trading day)"},
 			},
 			Action: runPitUpdate,
@@ -296,7 +297,7 @@ func runPitUpdate(ctx context.Context, c *cli.Command) error {
 					integrity.TotalCandidates-integrity.FailedCandidates, integrity.TotalCandidates)
 			}
 		}
-		if isForce {
+		if c.Bool("recompute-all") {
 			if count, rErr := pitDB.RecomputeHistoricalScores(ctx, indexVal, methodVal); rErr == nil && count > 0 {
 				fmt.Printf("   ✓ Re-computed %d historical scores across Point-in-Time database.\n", count)
 			}

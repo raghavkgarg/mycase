@@ -676,7 +676,7 @@ WHERE c.index_name = ? AND c.method = ? AND c.passed_stage1 = true AND c.forward
 	}
 
 	rsTrend := "NORMAL"
-	if avgCompRS <= 15.0 {
+	if avgCompRS <= 12.0 {
 		rsTrend = "CYCLE_LOW_WASHOUT"
 	}
 
@@ -1172,19 +1172,20 @@ func ReconcileSynthesisWithPortfolioWithDB(
 		}
 	}
 
-	// 5. Reconcile CleanT21Queue: exclude OPEN (non-pending) held names and ensure topPending is included
+	// 5. Reconcile CleanT21Queue: exclude OPEN (non-pending) held names, clear when book is at max capacity (12) with no pending entries, and ensure topPending is included
 	var recQueue []CleanQueueEntry
-	hasTopPending := false
-	for _, q := range facts.CleanT21Queue {
-		if existing, ok := state.ByTicker[q.Ticker]; ok && !existing.IsPending {
-			continue
+	if !(facts.DeploymentStatus == "MAINTAIN_ACTIVE" && topPending == nil && state.OpenCount >= 12) {
+		hasTopPending := false
+		for _, q := range facts.CleanT21Queue {
+			if existing, ok := state.ByTicker[q.Ticker]; ok && !existing.IsPending {
+				continue
+			}
+			if topPending != nil && q.Ticker == topPending.Ticker {
+				hasTopPending = true
+			}
+			recQueue = append(recQueue, q)
 		}
-		if topPending != nil && q.Ticker == topPending.Ticker {
-			hasTopPending = true
-		}
-		recQueue = append(recQueue, q)
-	}
-	if topPending != nil && !hasTopPending {
+		if topPending != nil && !hasTopPending {
 		spotTier := "BASE-ACCUM"
 		peadCaut := false
 		if launchpadReport != nil {
@@ -1212,15 +1213,16 @@ func ReconcileSynthesisWithPortfolioWithDB(
 			if facts.ValPctMap != nil {
 				valPct = facts.ValPctMap[topPending.Ticker]
 			}
-			recQueue = append([]CleanQueueEntry{{
-				Ticker:             topPending.Ticker,
-				Grade:              gr.Grade,
-				Score:              topPending.EffScore,
-				EffectiveMult:      gr.EffectiveMult,
-				ValuationWithinPct: valPct,
-				Shadow1xLogged:     gr.Shadow1xLogged,
-				Reason:             gr.Reason,
-			}}, recQueue...)
+				recQueue = append([]CleanQueueEntry{{
+					Ticker:             topPending.Ticker,
+					Grade:              gr.Grade,
+					Score:              topPending.EffScore,
+					EffectiveMult:      gr.EffectiveMult,
+					ValuationWithinPct: valPct,
+					Shadow1xLogged:     gr.Shadow1xLogged,
+					Reason:             gr.Reason,
+				}}, recQueue...)
+			}
 		}
 	}
 	facts.CleanT21Queue = recQueue
@@ -1261,7 +1263,11 @@ func RenderSectionE(w io.Writer, facts *SynthesisPayload) {
 		rawGap, rawMacroHurdle, smoothedGap, tc.DeploymentGate)
 	blocker := "LAG-ONLY (Smoothing delay; regime supportive)"
 	if !tc.Disqualified && tc.SmoothedEffToday >= tc.DeploymentGate {
-		blocker = "CLEARED (Execution Gates Passed — Capital Deployed)"
+		if facts.DeploymentStatus == "MAINTAIN_ACTIVE" {
+			blocker = "ALLOC BUFFER (Execution Gates Passed — Zero New Allocation; Book/Sector Cap)"
+		} else {
+			blocker = "CLEARED (Execution Gates Passed — Capital Deployed)"
+		}
 	} else if tc.RawScore*facts.Regime.REff < tc.DeploymentGate {
 		blocker = fmt.Sprintf("REGIME-INSUFFICIENT (Macro expansion required: R_eff %.4f)", facts.Regime.REff)
 	}
@@ -1290,6 +1296,8 @@ func RenderSectionE(w io.Writer, facts *SynthesisPayload) {
 		disqText = fmt.Sprintf("DISQUALIFIED FROM LIVE ENTRY (%s)", tc.DisqualificationReason)
 	} else if tc.DisqualificationReason != "" {
 		disqText = tc.DisqualificationReason
+	} else if facts.DeploymentStatus == "MAINTAIN_ACTIVE" {
+		disqText = "DEFERRED FROM LIVE ENTRY (ALLOC BUFFER — Book/Sector Cap)"
 	}
 	fmt.Fprintf(w, "  • Disqualification     : %s\n", disqText)
 	for i, ec := range facts.EliminatedCandidates {
@@ -1308,6 +1316,8 @@ func RenderSectionE(w io.Writer, facts *SynthesisPayload) {
 		secAlertsStr = strings.Join(facts.SectorDistributionAlerts, ", ")
 		if facts.DeploymentStatus != "DEPLOYMENT_READY" && facts.DeploymentStatus != "MAINTAIN_ACTIVE" {
 			correlatedDrag = fmt.Sprintf("Active sector distribution alert for %s (0 deployed; sector exposure suppressed in 100%% cash).", secAlertsStr)
+		} else if facts.DeploymentStatus == "MAINTAIN_ACTIVE" {
+			correlatedDrag = fmt.Sprintf("Active sector distribution alert for %s (monitoring correlated cluster; no new entries queued).", secAlertsStr)
 		} else {
 			correlatedDrag = fmt.Sprintf("Active sector distribution alert for %s (downweighting correlated cluster).", secAlertsStr)
 		}
@@ -1390,6 +1400,8 @@ func RenderSectionE(w io.Writer, facts *SynthesisPayload) {
 				q.Ticker, q.Grade, q.EffectiveMult, q.ValuationWithinPct, q.Shadow1xLogged))
 		}
 		fmt.Fprintf(w, "  • Clean T+21 Queue     : %s\n", strings.Join(qParts, " | "))
+	} else if facts.DeploymentStatus == "MAINTAIN_ACTIVE" {
+		fmt.Fprintln(w, "  • Clean T+21 Queue     : (empty — Book/Sector Cap or QUARANTINE / OVEREXT-DEFER / Avoid filters active)")
 	} else {
 		fmt.Fprintln(w, "  • Clean T+21 Queue     : (empty after QUARANTINE / OVEREXT-DEFER / Avoid filters)")
 	}
