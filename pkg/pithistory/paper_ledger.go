@@ -218,8 +218,9 @@ type paperCandScore struct {
 	RejectionReason string
 	RawScore        float64
 	EffectiveScore  float64
-	VCPRatio        float64
+	VCPRatio         float64
 	DeliveryDelta    float64 // fractional (e.g. -0.06 = -6.0%)
+	CompositeRS      float64 // fractional (e.g. -0.0227 = -2.27%)
 	ScoreAccel       float64 // standardized 5D score velocity z-score
 	ScoreAccel5DPct  float64 // within-pool 5D score_accel percentile (0..100) across Stage-1 survivors
 	IsFlickerFlagged bool    // §C3: >= 2 gate crossings in trailing 10 sessions
@@ -875,7 +876,7 @@ func (p *DB) stepPaperLedgerDate(
 		if sec == "" {
 			sec = "Unknown"
 		}
-		if sectorCount[sec] >= 3 {
+		if sectorCount[sec] >= MaxStocksPerSector {
 			continue // MaxStocksPerSector = 3
 		}
 		allocCap := cfg.SlotCapital
@@ -990,6 +991,21 @@ func (p *DB) stepPaperLedgerDate(
 			EffScore:   c.EffectiveScore,
 			Reason:     reason,
 		})
+		if c.CompositeRS < 0.0 {
+			events = append(events, paperEvent{
+				EventID:    fmt.Sprintf("%s:%s:%s:%s:NEG_RS_SHADOW", method, indexName, c.Ticker, asOfDate),
+				PositionID: posID,
+				AsOfDate:   asOfDate,
+				IndexName:  indexName,
+				Method:     method,
+				Ticker:     c.Ticker,
+				Action:     "NEG_RS_SHADOW",
+				Price:      closeMap[c.Ticker],
+				RawScore:   c.RawScore,
+				EffScore:   c.EffectiveScore,
+				Reason:     fmt.Sprintf("NEG_RS_SHADOW (CompRS %.2f%% < 0.0%%)", c.CompositeRS*100.0),
+			})
+		}
 	}
 
 	// Step E: Compute daily portfolio mark
@@ -1204,6 +1220,7 @@ func (p *DB) loadCandidateScoresForDate(ctx context.Context, asOfDate, indexName
 				COALESCE(c.effective_score, 0.0) AS effective_score,
 				COALESCE(c.vcp_ratio, 1.0) AS vcp_ratio,
 				COALESCE(c.delivery_delta, 0.0) AS delivery_delta,
+				COALESCE(c.composite_rs, 0.0) AS composite_rs,
 				COALESCE(c.score_accel, 0.0) AS score_accel,
 				COALESCE(c.selected, false) AS selected,
 				CAST(c.as_of_date AS VARCHAR) AS dt,
@@ -1214,7 +1231,7 @@ func (p *DB) loadCandidateScoresForDate(ctx context.Context, asOfDate, indexName
 			  AND c.as_of_date IN (SELECT as_of_date FROM recent_dates)
 		)
 		SELECT s.ticker, s.sector, s.passed_stage1, s.data_fetch_failed, s.rejection_reason,
-		       s.raw_score, s.effective_score, s.vcp_ratio, s.delivery_delta, s.score_accel, s.selected,
+		       s.raw_score, s.effective_score, s.vcp_ratio, s.delivery_delta, s.composite_rs, s.score_accel, s.selected,
 		       s.delta_1d, COALESCE((%s), false) AS is_quarantined,
 		       COALESCE(ap.accel_pct, 0.0),
 		       COALESCE(fs.is_flicker_flagged, false),
@@ -1243,7 +1260,7 @@ func (p *DB) loadCandidateScoresForDate(ctx context.Context, asOfDate, indexName
 		var d1 sql.NullFloat64
 		if err := rows.Scan(&c.Ticker, &c.Sector, &c.PassedStage1, &c.DataFetchFailed,
 			&c.RejectionReason, &c.RawScore, &c.EffectiveScore, &c.VCPRatio,
-			&c.DeliveryDelta, &c.ScoreAccel, &c.Selected, &d1, &c.Quarantined,
+			&c.DeliveryDelta, &c.CompositeRS, &c.ScoreAccel, &c.Selected, &d1, &c.Quarantined,
 			&c.ScoreAccel5DPct, &c.IsFlickerFlagged, &c.ConsecINSessions); err == nil {
 			if d1.Valid {
 				c.ScoreDelta1D = d1.Float64
@@ -1554,9 +1571,10 @@ func (p *DB) AnalyzePaperLedger(ctx context.Context, asOfDate, indexName, method
 			WHEN 'DILUTE_TRIM' THEN 4
 			WHEN 'EXIT_FILL'    THEN 5
 			WHEN 'BUY_FILL'     THEN 6
-			WHEN 'HOLD'         THEN 7
-			WHEN 'AVOID_SHADOW' THEN 8
-			ELSE 9
+			WHEN 'HOLD'          THEN 7
+			WHEN 'AVOID_SHADOW'  THEN 8
+			WHEN 'NEG_RS_SHADOW' THEN 9
+			ELSE 10
 		END, e.ticker ASC;
 	`, daily.AsOfDate, indexName, method)
 	if err == nil {
@@ -1582,6 +1600,8 @@ func (p *DB) AnalyzePaperLedger(ctx context.Context, asOfDate, indexName, method
 					}
 				case "AVOID_SHADOW":
 					item.FillNote = "Blocked (Shadow 1.0x)"
+				case "NEG_RS_SHADOW":
+					item.FillNote = "Shadow Diagnostic"
 				default:
 					item.FillNote = "Continue holding"
 				}
@@ -1601,6 +1621,8 @@ func (p *DB) AnalyzePaperLedger(ctx context.Context, asOfDate, indexName, method
 						remStr = fmt.Sprintf("Remaining %s", FormatINR(existing.Capital, false))
 					}
 					existing.Reason = fmt.Sprintf("%s | %s HELD: %s", existing.Reason, remStr, item.Reason)
+				} else if existing.Action == "BUY_SIGNAL" && item.Action == "NEG_RS_SHADOW" {
+					existing.Reason = fmt.Sprintf("%s | %s", existing.Reason, item.Reason)
 				}
 				continue
 			}

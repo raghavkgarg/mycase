@@ -7,6 +7,9 @@ import (
 	"strings"
 )
 
+// MaxStocksPerSector is the live paper-ledger sector slot cap (OPEN + OPEN_PENDING, excluding EXIT_PENDING).
+const MaxStocksPerSector = 3
+
 // CanonicalHolding represents a single open or pending T+1 position in the unified portfolio book.
 type CanonicalHolding struct {
 	Ticker            string
@@ -319,4 +322,36 @@ func ApplyCanonicalPortfolioState(state *CanonicalPortfolioState, execReport *Ex
 			}
 		}
 	}
+}
+
+// SectorActiveCount returns the number of OPEN and OPEN_PENDING positions in sector,
+// matching paper_ledger.go's sectorCount semantics (excluding EXIT_PENDING).
+func (s *CanonicalPortfolioState) SectorActiveCount(sector string) int {
+	if s == nil {
+		return 0
+	}
+	key := normalizeSectorKey(sector)
+	if key == "" {
+		key = "unknown"
+	}
+	count := 0
+	for _, h := range s.Holdings {
+		if h.Status != PaperStatusOpen && h.Status != PaperStatusOpenPending {
+			continue
+		}
+		hKey := normalizeSectorKey(h.Sector)
+		if hKey == "" {
+			hKey = "unknown"
+		}
+		if hKey == key {
+			count++
+		}
+	}
+	return count
+}
+
+// IsSectorCapped returns true when sector has reached MaxStocksPerSector (3)
+// under paper_ledger.go's exact sectorCount semantics (OPEN + OPEN_PENDING, excluding EXIT_PENDING).
+func (s *CanonicalPortfolioState) IsSectorCapped(sector string) bool {
+	return s.SectorActiveCount(sector) >= MaxStocksPerSector
 }

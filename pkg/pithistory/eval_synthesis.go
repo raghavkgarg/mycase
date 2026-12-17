@@ -1066,8 +1066,53 @@ func ReconcileSynthesisWithPortfolioWithDB(
 		}
 	}
 
-	// 3. Reconcile TopCandidate if it is already an OPEN position in the book
-	if existing, ok := state.ByTicker[facts.TopCandidate.Ticker]; ok && !existing.IsPending {
+	sectorByTicker := make(map[string]string)
+	for tkr, h := range state.ByTicker {
+		if h.Sector != "" {
+			sectorByTicker[tkr] = h.Sector
+		}
+	}
+	if launchpadReport != nil {
+		for _, c := range launchpadReport.Candidates {
+			if c.Sector != "" && sectorByTicker[c.Ticker] == "" {
+				sectorByTicker[c.Ticker] = c.Sector
+			}
+		}
+	}
+	sectorOfTicker := func(tkr string) string {
+		if tkr == "" {
+			return ""
+		}
+		if sec, ok := sectorByTicker[tkr]; ok {
+			return sec
+		}
+		var sec string
+		if p != nil && p.db != nil && asOfDate != "" {
+			var secPtr *string
+			if err := p.db.QueryRowContext(ctx, `
+				SELECT sector
+				FROM v_pit_candidate_scores
+				WHERE as_of_date = ? AND index_name = ? AND method = ? AND ticker = ?
+			`, asOfDate, indexName, method, tkr).Scan(&secPtr); err == nil && secPtr != nil {
+				sec = strings.TrimSpace(*secPtr)
+			}
+		}
+		sectorByTicker[tkr] = sec
+		return sec
+	}
+	isSectorCapped := func(tkr string) bool {
+		if topPending != nil && tkr == topPending.Ticker {
+			return false
+		}
+		sec := sectorOfTicker(tkr)
+		return sec != "" && state.IsSectorCapped(sec)
+	}
+
+	// 3. Reconcile TopCandidate if it is already an OPEN position in the book or blocked by sector cap
+	existingTop, inBookTop := state.ByTicker[facts.TopCandidate.Ticker]
+	topHeldOpen := inBookTop && !existingTop.IsPending
+	topCapped := isSectorCapped(facts.TopCandidate.Ticker)
+	if topHeldOpen || topCapped {
 		if topPending != nil {
 			facts.TopCandidate.Ticker = topPending.Ticker
 			facts.TopCandidate.SmoothedEffToday = math.Round(topPending.EffScore*10.0) / 10.0
@@ -1134,20 +1179,62 @@ func ReconcileSynthesisWithPortfolioWithDB(
 					}
 				}
 			}
+		} else if topCapped {
+			sec := sectorOfTicker(facts.TopCandidate.Ticker)
+			facts.TopCandidate.Disqualified = true
+			facts.TopCandidate.DisqualificationReason = fmt.Sprintf("DEFERRED FROM LIVE ENTRY (ALLOC BUFFER — Sector Cap %s %d/%d)", sec, state.SectorActiveCount(sec), MaxStocksPerSector)
 		} else {
 			facts.TopCandidate.Disqualified = false
 			facts.TopCandidate.DisqualificationReason = "HELD IN BOOK (ACTIVE POSITION)"
 		}
 	}
 
-	// 3b. Ensure NearestCandidate (§E8) is not already an active or pending holding in the book
-	if launchpadReport != nil {
-		if _, inBook := state.ByTicker[facts.NearestCandidate.Ticker]; inBook {
+	// 3b. Ensure NearestCandidate (§E8) is not already held or sector-capped, pivoting to topPending when queued
+	_, nearestInBook := state.ByTicker[facts.NearestCandidate.Ticker]
+	if nearestInBook || isSectorCapped(facts.NearestCandidate.Ticker) {
+		nearestUpdated := false
+		if topPending != nil {
+			if launchpadReport != nil {
+				for i := range launchpadReport.Candidates {
+					if launchpadReport.Candidates[i].Ticker == topPending.Ticker {
+						populateNearestCandidate(&facts.NearestCandidate, launchpadReport.Candidates[i], facts.Regime.REff)
+						nearestUpdated = true
+						break
+					}
+				}
+			}
+			if !nearestUpdated && p != nil && p.db != nil && asOfDate != "" {
+				var rawSc, smoothSc, delivDelta, vcpRatio float64
+				var verdictPtr *string
+				if err := p.db.QueryRowContext(ctx, `
+					SELECT raw_score, COALESCE(smoothed_score, raw_score), COALESCE(delivery_delta, 0), COALESCE(vcp_ratio, 0), mos_verdict
+					FROM v_pit_candidate_scores
+					WHERE as_of_date = ? AND index_name = ? AND method = ? AND ticker = ?
+				`, asOfDate, indexName, method, topPending.Ticker).Scan(&rawSc, &smoothSc, &delivDelta, &vcpRatio, &verdictPtr); err == nil {
+					verdict := ""
+					if verdictPtr != nil {
+						verdict = *verdictPtr
+					}
+					populateNearestCandidate(&facts.NearestCandidate, LaunchpadCandidate{
+						Ticker:         topPending.Ticker,
+						Sector:         topPending.Sector,
+						State:          "BASE-STRONG",
+						ST0:            rawSc,
+						EffectiveScore: smoothSc,
+						DeliveryDelta:  delivDelta,
+						VCPRatio:       vcpRatio,
+						Verdict:        verdict,
+					}, facts.Regime.REff)
+					nearestUpdated = true
+				}
+			}
+		}
+		if !nearestUpdated && launchpadReport != nil {
 			isTopDisqualified := facts.TopCandidate.LagPeakRisk || facts.TopCandidate.TrajectoryClass == "B_FRONT_LOADED_SURGE"
 			var bestCand *LaunchpadCandidate
 			for i := range launchpadReport.Candidates {
 				cand := &launchpadReport.Candidates[i]
-				if _, held := state.ByTicker[cand.Ticker]; held {
+				if _, held := state.ByTicker[cand.Ticker]; held || isSectorCapped(cand.Ticker) {
 					continue
 				}
 				if (!isTopDisqualified || cand.Ticker != facts.TopCandidate.Ticker) &&
@@ -1178,6 +1265,9 @@ func ReconcileSynthesisWithPortfolioWithDB(
 		hasTopPending := false
 		for _, q := range facts.CleanT21Queue {
 			if existing, ok := state.ByTicker[q.Ticker]; ok && !existing.IsPending {
+				continue
+			}
+			if isSectorCapped(q.Ticker) {
 				continue
 			}
 			if topPending != nil && q.Ticker == topPending.Ticker {

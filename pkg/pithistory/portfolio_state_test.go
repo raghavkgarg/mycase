@@ -236,3 +236,75 @@ func TestBuildCanonicalPortfolioState_CurrEffScoreNotOverwrittenByStaleAction(t 
 		t.Fatalf("expected CurrEffScore 36.8 to take precedence over TodayActions, got %.1f", h.EffScore)
 	}
 }
+
+func TestReconcileSynthesisWithPortfolio_SectorCapAndExitPending(t *testing.T) {
+	ledger := &PaperLedgerSummary{
+		AsOfDate:            "2026-12-16",
+		TotalEquity:         207335,
+		InvestedMarketValue: 128999,
+		CashBalance:         78336,
+		OpenPositions: []PaperPosition{
+			// 3 OPEN in Industrials -> sector capped (3/3)
+			{Ticker: "NSE:KMEW", Sector: "Industrials", Status: PaperStatusOpen, CurrPrice: 688.20, Shares: 13.8, EntryEffScore: 44.9},
+			{Ticker: "NSE:APOLLO", Sector: "Industrials", Status: PaperStatusOpen, CurrPrice: 416.65, Shares: 22.0, EntryEffScore: 30.8},
+			{Ticker: "NSE:UNIMECH", Sector: "Industrials", Status: PaperStatusOpen, CurrPrice: 1792.60, Shares: 5.5, EntryEffScore: 29.1},
+			// 2 OPEN + 1 EXIT_PENDING in Consumer Defensive -> NOT sector capped (2/3)
+			{Ticker: "NSE:HONASA", Sector: "Consumer Defensive", Status: PaperStatusOpen, CurrPrice: 527.85, Shares: 18.9, EntryEffScore: 37.1},
+			{Ticker: "NSE:UNITDSPR", Sector: "Consumer Defensive", Status: PaperStatusOpen, CurrPrice: 1420.00, Shares: 7.0, EntryEffScore: 30.1},
+			{Ticker: "NSE:GODREJAGRO", Sector: "Consumer Defensive", Status: PaperStatusExitPending, CurrPrice: 559.50, Shares: 17.3, EntryEffScore: 36.2},
+			// 1 OPEN_PENDING in Healthcare
+			{Ticker: "NSE:YATHARTH", Sector: "Healthcare", Status: PaperStatusOpenPending, AllocatedCapital: 10000, EntryEffScore: 30.3},
+		},
+	}
+
+	state := BuildCanonicalPortfolioState("2026-12-16", ledger, nil)
+	if !state.IsSectorCapped("Industrials") {
+		t.Fatalf("expected Industrials (3 OPEN) to be sector-capped")
+	}
+	if state.IsSectorCapped("Consumer Defensive") {
+		t.Fatalf("expected Consumer Defensive (2 OPEN + 1 EXIT_PENDING) NOT to be sector-capped; active=%d", state.SectorActiveCount("Consumer Defensive"))
+	}
+
+	facts := &SynthesisPayload{
+		DeploymentStatus: "DEPLOYMENT_READY",
+		TopCandidate: SynthesisTopCandidate{
+			Ticker:         "NSE:SHREEJISPG",
+			DeploymentGate: 30.0,
+		},
+		NearestCandidate: SynthesisNearestCandidate{
+			Ticker: "NSE:SHREEJISPG",
+		},
+		CleanT21Queue: []CleanQueueEntry{
+			{Ticker: "NSE:SHREEJISPG", Grade: "C", Score: 52.9, EffectiveMult: 0.50},
+			{Ticker: "NSE:YATHARTH", Grade: "C", Score: 30.3, EffectiveMult: 0.50},
+			{Ticker: "NSE:DABUR", Grade: "C", Score: 31.0, EffectiveMult: 0.50},
+		},
+	}
+	lp := &LaunchpadRunwayReport{
+		Candidates: []LaunchpadCandidate{
+			{Ticker: "NSE:SHREEJISPG", Sector: "Industrials", State: "BASE-STRONG", ST0: 35.8, EffectiveScore: 52.9, VCPRatio: 0.67},
+			{Ticker: "NSE:YATHARTH", Sector: "Healthcare", State: "BASE-STRONG", ST0: 32.0, EffectiveScore: 30.3, VCPRatio: 0.58},
+			{Ticker: "NSE:DABUR", Sector: "Consumer Defensive", State: "BASE-STRONG", ST0: 31.0, EffectiveScore: 31.0, VCPRatio: 0.55},
+		},
+	}
+
+	ReconcileSynthesisWithPortfolio(facts, state, lp)
+
+	if facts.TopCandidate.Ticker != "NSE:YATHARTH" {
+		t.Fatalf("expected sector-capped NSE:SHREEJISPG replaced by NSE:YATHARTH, got %s", facts.TopCandidate.Ticker)
+	}
+	if facts.NearestCandidate.Ticker != "NSE:YATHARTH" {
+		t.Fatalf("expected NearestCandidate pivoted to NSE:YATHARTH, got %s", facts.NearestCandidate.Ticker)
+	}
+	if len(facts.CleanT21Queue) != 2 {
+		t.Fatalf("expected 2 entries in CleanT21Queue (NSE:YATHARTH + NSE:DABUR), got %+v", facts.CleanT21Queue)
+	}
+	for _, q := range facts.CleanT21Queue {
+		if q.Ticker == "NSE:SHREEJISPG" {
+			t.Fatalf("expected sector-capped NSE:SHREEJISPG excluded from CleanT21Queue")
+		}
+	}
+	if facts.CleanT21Queue[0].Ticker != "NSE:YATHARTH" || facts.CleanT21Queue[1].Ticker != "NSE:DABUR" {
+		t.Fatalf("unexpected CleanT21Queue order/contents: %+v", facts.CleanT21Queue)
+	}
+}

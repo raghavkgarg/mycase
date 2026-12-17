@@ -2070,6 +2070,10 @@ func RenderCapitalDeploymentAuditSynced(
 			actionByTicker[a.Ticker] = a
 		}
 	}
+	var portfolioState *CanonicalPortfolioState
+	if paperLedger != nil && paperLedger.TotalEquity > 0 {
+		portfolioState = BuildCanonicalPortfolioState("", paperLedger, execReport)
+	}
 
 	// 1. Top Box: Allocated / Held / Queued Book
 	if paperLedger != nil && paperLedger.TotalEquity > 0 {
@@ -2274,6 +2278,8 @@ func RenderCapitalDeploymentAuditSynced(
 		dec := "Deferred (Portfolio sizing / rank cutoff)"
 		if rejReason != "" {
 			dec = rejReason
+		} else if portfolioState != nil && portfolioState.IsSectorCapped(sec) {
+			dec = fmt.Sprintf("Sector Cap (%s %d/%d)", sec, portfolioState.SectorActiveCount(sec), MaxStocksPerSector)
 		}
 		notPickedRows = append(notPickedRows, auditRow{
 			ticker:   ticker,

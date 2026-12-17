@@ -186,3 +186,79 @@ func TestFIX07_DirtyGuardStampsDirtyCaptureMode(t *testing.T) {
 		t.Fatalf("expected capture_mode=DIRTY when +dirty commit, got %s", mode)
 	}
 }
+
+func TestNegRSShadow_DoesNotBlockBuySignal(t *testing.T) {
+	db := setupPaperLedgerTestDB(t)
+	ctx := context.Background()
+
+	_, err := db.db.ExecContext(ctx, `
+		INSERT INTO pit_runs (as_of_date, index_name, method, regime_multiplier, total_constituents, stage1_survivors, selected_count, hurdle_raw_pts, created_at) VALUES
+		('2026-12-17', 'niftytotalmarket', 'earlymb', 1.00, 100, 10, 2, 30.0, CURRENT_TIMESTAMP);
+		INSERT INTO prices (ticker, date, close) VALUES
+		('NSE:AFFLE', '2026-12-17', 1617.60),
+		('NSE:LEADER', '2026-12-17', 500.00),
+		('NSE:OTHER1', '2026-12-17', 100.00),
+		('NSE:OTHER2', '2026-12-17', 100.00);
+		INSERT INTO pit_candidate_scores (as_of_date, index_name, method, ticker, sector, passed_stage1, raw_score, effective_score, vcp_ratio, delivery_delta, composite_rs, score_accel, selected) VALUES
+		('2026-12-17', 'niftytotalmarket', 'earlymb', 'NSE:AFFLE', 'Communication Services', true, 44.9, 39.7, 0.49, 0.03, -0.0227, 0.20, true),
+		('2026-12-17', 'niftytotalmarket', 'earlymb', 'NSE:LEADER', 'Industrials', true, 42.0, 38.0, 0.50, 0.05, 0.1200, 0.15, true),
+		('2026-12-17', 'niftytotalmarket', 'earlymb', 'NSE:OTHER1', 'Tech', true, 31.0, 28.0, 0.60, 0.02, 0.0500, 0.30, false),
+		('2026-12-17', 'niftytotalmarket', 'earlymb', 'NSE:OTHER2', 'Tech', true, 30.5, 27.0, 0.60, 0.02, 0.0100, 0.40, false);
+	`)
+	if err != nil {
+		t.Fatalf("seed db: %v", err)
+	}
+
+	cfg := DefaultPaperLedgerConfig()
+	if err := db.BackfillPaperLedger(ctx, "niftytotalmarket", "earlymb", cfg); err != nil {
+		t.Fatalf("backfill failed: %v", err)
+	}
+	summary, err := db.AnalyzePaperLedger(ctx, "2026-12-17", "niftytotalmarket", "earlymb")
+	if err != nil {
+		t.Fatalf("analyze failed: %v", err)
+	}
+
+	// Both NSE:AFFLE and NSE:LEADER must still be queued as OPEN_PENDING (shadow-only, no blocking)
+	if len(summary.OpenPositions) != 2 {
+		t.Fatalf("expected 2 OPEN_PENDING positions, got %d: %+v", len(summary.OpenPositions), summary.OpenPositions)
+	}
+
+	// Verify NEG_RS_SHADOW event logged in DB for NSE:AFFLE only
+	var shadowCount int
+	var shadowReason string
+	if err := db.db.QueryRowContext(ctx, `
+		SELECT COUNT(*), COALESCE(MAX(reason), '')
+		FROM paper_ledger_events
+		WHERE as_of_date = '2026-12-17' AND action = 'NEG_RS_SHADOW' AND ticker = 'NSE:AFFLE'
+	`).Scan(&shadowCount, &shadowReason); err != nil {
+		t.Fatalf("query NEG_RS_SHADOW: %v", err)
+	}
+	if shadowCount != 1 || !strings.Contains(shadowReason, "-2.27%") {
+		t.Fatalf("expected 1 NEG_RS_SHADOW event with -2.27%%, got count=%d reason=%q", shadowCount, shadowReason)
+	}
+
+	var leaderShadowCount int
+	if err := db.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM paper_ledger_events
+		WHERE as_of_date = '2026-12-17' AND action = 'NEG_RS_SHADOW' AND ticker = 'NSE:LEADER'
+	`).Scan(&leaderShadowCount); err != nil {
+		t.Fatalf("query leader NEG_RS_SHADOW: %v", err)
+	}
+	if leaderShadowCount != 0 {
+		t.Fatalf("expected 0 NEG_RS_SHADOW events for positive CompRS NSE:LEADER, got %d", leaderShadowCount)
+	}
+
+	// Verify TodayActions keeps BUY_SIGNAL for NSE:AFFLE and surfaces NEG_RS_SHADOW in Reason
+	var foundAffleBuy bool
+	for _, a := range summary.TodayActions {
+		if a.Ticker == "NSE:AFFLE" {
+			if a.Action != "BUY_SIGNAL" || !strings.Contains(a.Reason, "NEG_RS_SHADOW") {
+				t.Fatalf("expected NSE:AFFLE BUY_SIGNAL annotated with NEG_RS_SHADOW, got %+v", a)
+			}
+			foundAffleBuy = true
+		}
+	}
+	if !foundAffleBuy {
+		t.Fatalf("expected NSE:AFFLE BUY_SIGNAL in TodayActions: %+v", summary.TodayActions)
+	}
+}
