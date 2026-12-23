@@ -19,6 +19,7 @@ import (
 	"github.com/raghavkgarg/mycase/pkg/csvloader"
 	"github.com/raghavkgarg/mycase/pkg/datafetcher"
 	"github.com/raghavkgarg/mycase/pkg/executor"
+	"github.com/raghavkgarg/mycase/pkg/kitecli"
 	"github.com/raghavkgarg/mycase/pkg/optimizer"
 	"github.com/raghavkgarg/mycase/pkg/printer"
 	"github.com/raghavkgarg/mycase/pkg/render"
@@ -374,8 +375,55 @@ func applyTransactionFilters(
 
 	printCostSummary(kept, quotes, costModel, mktCfg)
 	printTaxWarnings(kept, b, mktCfg)
+	printPreTradeLiquidityWarnings(context.Background(), kept)
 
 	return kept
+}
+
+// printPreTradeLiquidityWarnings uses optional kite-cli 5-level depth + circuit
+// limits to emit non-blocking warnings for Indian equity orders before execution.
+// Silently skipped for US brokers or when kite-cli is unavailable/logged out.
+func printPreTradeLiquidityWarnings(ctx context.Context, orders []broker.Order) {
+	if len(orders) == 0 || broker.IsUSBroker(broker.BrokerName()) {
+		return
+	}
+	cli := kitecli.NewClient()
+	if !cli.Available() {
+		return
+	}
+
+	seen := make(map[string]bool, len(orders))
+	keys := make([]string, 0, len(orders))
+	for _, o := range orders {
+		k := o.Exchange + ":" + o.TradingSymbol
+		if !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+
+	quotes, err := cli.Quote(ctx, keys)
+	if err != nil {
+		return
+	}
+
+	var lines []string
+	for _, o := range orders {
+		k := o.Exchange + ":" + o.TradingSymbol
+		q, ok := quotes[k]
+		if !ok {
+			continue
+		}
+		for _, w := range kitecli.CheckOrderLiquidity(o.TransactionType, o.Quantity, q) {
+			lines = append(lines, fmt.Sprintf("  ⚠ %s: %s", k, w))
+		}
+	}
+	if len(lines) > 0 {
+		fmt.Println("\n--- Pre-Trade Depth / Circuit Warnings (kite-cli) ---")
+		for _, line := range lines {
+			fmt.Println(line)
+		}
+	}
 }
 
 // printCostSummary shows estimated transaction costs for the orders that will execute.

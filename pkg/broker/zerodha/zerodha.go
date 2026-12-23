@@ -1,6 +1,7 @@
 package zerodha
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/raghavkgarg/mycase/pkg/broker"
 	"github.com/raghavkgarg/mycase/pkg/config"
+	"github.com/raghavkgarg/mycase/pkg/kitecli"
 	"github.com/raghavkgarg/mycase/pkg/portfolio"
 )
 
@@ -38,7 +40,9 @@ func enrichIPError(err error) error {
 
 // ZerodhaBroker is a live Kite Connect implementation of broker.Broker.
 type ZerodhaBroker struct {
-	client *kiteconnect.Client
+	client      *kiteconnect.Client
+	cliLTP      func(ctx context.Context, keys []string) (map[string]float64, error)
+	sdkGetQuote func(keys []string) (map[string]float64, error)
 }
 
 // New returns a Broker. Falls back to MockBroker when liveMode is false or
@@ -65,33 +69,70 @@ func New(liveMode bool, configPath string) broker.Broker {
 			})
 		}
 	}
-	return &ZerodhaBroker{client: c}
+	return &ZerodhaBroker{
+		client: c,
+		cliLTP: kitecli.NewClient().LTP,
+	}
 }
 
 func (z *ZerodhaBroker) IsMock() bool { return false }
 
 func (z *ZerodhaBroker) GetQuotes(keys []string) (map[string]float64, error) {
-	kiteQuote, err := z.client.GetQuote(keys...)
-	if err == nil {
-		result := make(map[string]float64, len(keys))
-		for _, k := range keys {
-			result[k] = kiteQuote[k].LastPrice
+	if len(keys) == 0 {
+		return map[string]float64{}, nil
+	}
+
+	var err error
+	if z.sdkGetQuote != nil {
+		var result map[string]float64
+		result, err = z.sdkGetQuote(keys)
+		if err == nil {
+			return result, nil
 		}
+	} else {
+		kiteQuote, qErr := z.client.GetQuote(keys...)
+		err = qErr
+		if err == nil {
+			result := make(map[string]float64, len(keys))
+			for _, k := range keys {
+				result[k] = kiteQuote[k].LastPrice
+			}
+			return result, nil
+		}
+	}
+
+	// Fallback 1: optional kite-cli LTP (no paid Quote API addon required).
+	// Best-effort: if kite is missing, logged out, or fails, continue to holdings fallback.
+	result := make(map[string]float64)
+	if z.cliLTP != nil {
+		if cliPrices, cliErr := z.cliLTP(context.Background(), keys); cliErr == nil {
+			for k, p := range cliPrices {
+				if p > 0 {
+					result[k] = p
+				}
+			}
+		}
+	}
+	if len(result) == len(keys) {
 		return result, nil
 	}
 
-	// Fallback: try retrieving prices from holdings if Zerodha GetQuote fails (e.g. Insufficient permission)
-	result := make(map[string]float64)
-	if holdings, hErr := z.GetHoldings(); hErr == nil {
-		for _, h := range holdings {
-			sym := h.TradingSymbol
-			baseSym := portfolio.StripSeriesSuffix(sym)
-			for _, k := range keys {
-				cleanK := strings.TrimPrefix(k, "NSE:")
-				cleanK = strings.TrimPrefix(cleanK, "BSE:")
-				cleanKBase := portfolio.StripSeriesSuffix(cleanK)
-				if (cleanK == sym || cleanK == baseSym || cleanKBase == baseSym || k == sym) && h.LastPrice > 0 {
-					result[k] = h.LastPrice
+	// Fallback 2: try retrieving remaining prices from holdings if Zerodha GetQuote fails (e.g. Insufficient permission)
+	if z.client != nil {
+		if holdings, hErr := z.GetHoldings(); hErr == nil {
+			for _, h := range holdings {
+				sym := h.TradingSymbol
+				baseSym := portfolio.StripSeriesSuffix(sym)
+				for _, k := range keys {
+					if _, already := result[k]; already {
+						continue
+					}
+					cleanK := strings.TrimPrefix(k, "NSE:")
+					cleanK = strings.TrimPrefix(cleanK, "BSE:")
+					cleanKBase := portfolio.StripSeriesSuffix(cleanK)
+					if (cleanK == sym || cleanK == baseSym || cleanKBase == baseSym || k == sym) && h.LastPrice > 0 {
+						result[k] = h.LastPrice
+					}
 				}
 			}
 		}
@@ -109,7 +150,7 @@ func (z *ZerodhaBroker) GetQuotes(keys []string) (map[string]float64, error) {
 	}
 
 	if len(result) > 0 {
-		fmt.Printf("Warning: Zerodha GetQuote failed (%v), but retrieved %d/%d prices from holdings.\n", enrichedErr, len(result), len(keys))
+		fmt.Printf("Warning: Zerodha GetQuote failed (%v), but retrieved %d/%d prices from kite-cli/holdings.\n", enrichedErr, len(result), len(keys))
 		return result, nil
 	}
 
@@ -197,6 +238,24 @@ func (z *ZerodhaBroker) PlaceOrder(variety string, order broker.Order) (broker.O
 		TransactionType: order.TransactionType,
 		Quantity:        order.Quantity,
 		Price:           execPrice,
+	})
+	if err != nil {
+		return broker.OrderResult{}, enrichIPError(err)
+	}
+	return broker.OrderResult{OrderID: resp.OrderID}, nil
+}
+
+// ModifyOrder updates an existing OPEN limit order in place (avoiding
+// cancel+replace duplicate-fill risk). Used by executor's optional Chase Once.
+func (z *ZerodhaBroker) ModifyOrder(variety, orderID string, order broker.Order) (broker.OrderResult, error) {
+	resp, err := z.client.ModifyOrder(variety, orderID, kiteconnect.OrderParams{
+		Exchange:        order.Exchange,
+		Tradingsymbol:   order.TradingSymbol,
+		Product:         order.Product,
+		OrderType:       "LIMIT",
+		TransactionType: order.TransactionType,
+		Quantity:        order.Quantity,
+		Price:           order.Price,
 	})
 	if err != nil {
 		return broker.OrderResult{}, enrichIPError(err)

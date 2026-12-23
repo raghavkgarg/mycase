@@ -1,11 +1,14 @@
 package zerodha
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/raghavkgarg/mycase/pkg/kitecli"
 )
 
 func TestEnrichIPError_Nil(t *testing.T) {
@@ -64,5 +67,100 @@ func TestNew_ValidConfig(t *testing.T) {
 	b := New(true, cfgPath)
 	if b.IsMock() {
 		t.Errorf("expected live ZerodhaBroker, got mock")
+	}
+}
+
+func TestGetQuotes_SDKSuccessSkipsCLI(t *testing.T) {
+	cliCalled := false
+	z := &ZerodhaBroker{
+		sdkGetQuote: func(keys []string) (map[string]float64, error) {
+			return map[string]float64{"NSE:INFY": 1105.3}, nil
+		},
+		cliLTP: func(ctx context.Context, keys []string) (map[string]float64, error) {
+			cliCalled = true
+			return map[string]float64{"NSE:INFY": 999.0}, nil
+		},
+	}
+
+	got, err := z.GetQuotes([]string{"NSE:INFY"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cliCalled {
+		t.Fatal("expected kite-cli fallback NOT to be called when SDK succeeds")
+	}
+	if got["NSE:INFY"] != 1105.3 {
+		t.Fatalf("got %v, want 1105.3", got["NSE:INFY"])
+	}
+}
+
+func TestGetQuotes_FallbackToKiteCLIOnInsufficientPermission(t *testing.T) {
+	z := &ZerodhaBroker{
+		sdkGetQuote: func(keys []string) (map[string]float64, error) {
+			return nil, errors.New("Insufficient permission for that call")
+		},
+		cliLTP: func(ctx context.Context, keys []string) (map[string]float64, error) {
+			return map[string]float64{
+				"NSE:INFY":       1105.3,
+				"NSE:LIQUIDCASE": 117.58,
+			}, nil
+		},
+	}
+
+	got, err := z.GetQuotes([]string{"NSE:INFY", "NSE:LIQUIDCASE"})
+	if err != nil {
+		t.Fatalf("expected kite-cli fallback to succeed, got error: %v", err)
+	}
+	if got["NSE:INFY"] != 1105.3 || got["NSE:LIQUIDCASE"] != 117.58 {
+		t.Fatalf("unexpected prices: %v", got)
+	}
+}
+
+func TestGetQuotes_PartialCLIResultReturnsWarningPrices(t *testing.T) {
+	z := &ZerodhaBroker{
+		sdkGetQuote: func(keys []string) (map[string]float64, error) {
+			return nil, errors.New("Insufficient permission")
+		},
+		cliLTP: func(ctx context.Context, keys []string) (map[string]float64, error) {
+			return map[string]float64{"NSE:INFY": 1105.3}, nil
+		},
+	}
+
+	got, err := z.GetQuotes([]string{"NSE:INFY", "NSE:MISSING"})
+	if err != nil {
+		t.Fatalf("expected partial prices with nil error, got err=%v", err)
+	}
+	if got["NSE:INFY"] != 1105.3 || len(got) != 1 {
+		t.Fatalf("unexpected partial prices: %v", got)
+	}
+}
+
+func TestGetQuotes_CLIUnavailablePreservesEnrichedError(t *testing.T) {
+	z := &ZerodhaBroker{
+		sdkGetQuote: func(keys []string) (map[string]float64, error) {
+			return nil, errors.New("Insufficient permission for that call")
+		},
+		cliLTP: func(ctx context.Context, keys []string) (map[string]float64, error) {
+			return nil, kitecli.ErrUnavailable
+		},
+	}
+
+	_, err := z.GetQuotes([]string{"NSE:INFY"})
+	if err == nil {
+		t.Fatal("expected error when both SDK and kite-cli fail")
+	}
+	if !strings.Contains(err.Error(), "Quote API subscription addon") {
+		t.Fatalf("expected enriched permission error, got: %v", err)
+	}
+}
+
+func TestGetQuotes_EmptyKeys(t *testing.T) {
+	z := &ZerodhaBroker{}
+	got, err := z.GetQuotes(nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("expected empty map, got %v", got)
 	}
 }

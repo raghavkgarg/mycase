@@ -16,6 +16,7 @@ import (
 	"github.com/raghavkgarg/mycase/pkg/broker"
 	"github.com/raghavkgarg/mycase/pkg/config"
 	"github.com/raghavkgarg/mycase/pkg/datafetcher"
+	"github.com/raghavkgarg/mycase/pkg/kitecli"
 	"github.com/raghavkgarg/mycase/pkg/market"
 	"github.com/raghavkgarg/mycase/pkg/printer"
 	"github.com/raghavkgarg/mycase/pkg/render"
@@ -171,12 +172,47 @@ func ExecuteBasketOrders(
 	var successLines []string
 	var failedLines []string
 	var failedSpecs []FailedOrderSpec
+	var placedOrderIDs []string
+	var sellOrderIDs []string
+	placedOrdersByID := make(map[string]broker.Order, len(basketOrders))
 
+	// For live regular orders during Indian market hours, refresh live top-of-book
+	// depth + circuit limits via optional kite-cli so marketable LIMIT orders fill
+	// reliably instead of sitting unfilled at stale LTP.
+	var liveQuotes map[string]kitecli.Quote
+	var kiteCLI *kitecli.Client
+	useMarketableLimits := !isGTT && isMarketHours && !broker.IsUSBroker(broker.BrokerName())
+	if useMarketableLimits {
+		kiteCLI = kitecli.NewClient()
+		if kiteCLI.Available() {
+			qCtx, qCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			liveQuotes = fetchFreshKiteQuotes(qCtx, kiteCLI, basketOrders)
+			qCancel()
+			if len(liveQuotes) > 0 {
+				fmt.Printf("\nRefreshed live depth/circuit quotes for %d symbol(s) via kite-cli (marketable limit buffer: %.2f%%).\n",
+					len(liveQuotes), kitecli.DefaultMarketableBufferPct*100)
+			}
+		}
+	}
+
+	buyWaitDone := false
 	for i, order := range basketOrders {
-		if i > 0 {
+		isSell := strings.EqualFold(order.TransactionType, "SELL")
+		if useMarketableLimits && !isSell && len(sellOrderIDs) > 0 && !buyWaitDone {
+			buyWaitDone = true
+			// Give SELL orders a brief window to fill and release capital before firing BUYs.
+			time.Sleep(2 * time.Second)
+			if kiteCLI != nil && kiteCLI.Available() {
+				sCtx, sCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				warnUnfilledSells(sCtx, kiteCLI, sellOrderIDs)
+				sCancel()
+			}
+		} else if i > 0 {
 			time.Sleep(200 * time.Millisecond) // Rate limit throttle (max 10 req/s)
 		}
-		ltp := quoteData[order.Exchange+":"+order.TradingSymbol]
+
+		key := order.Exchange + ":" + order.TradingSymbol
+		ltp := quoteData[key]
 		if ltp == 0 {
 			ltp = order.Ltp
 		}
@@ -213,6 +249,16 @@ func ExecuteBasketOrders(
 			}
 		} else {
 			execPrice := math.Round(ltp*10.0) / 10.0
+			priceTag := ""
+			if useMarketableLimits {
+				var qPtr *kitecli.Quote
+				if q, ok := liveQuotes[key]; ok {
+					qCopy := q
+					qPtr = &qCopy
+				}
+				execPrice = kitecli.MarketableLimitPrice(order.TransactionType, ltp, qPtr, 0, kitecli.DefaultMarketableBufferPct)
+				priceTag = fmt.Sprintf(" [mkt-limit %.2f%%]", kitecli.DefaultMarketableBufferPct*100)
+			}
 			regOrder := order
 			regOrder.Price = execPrice
 			regOrder.Ltp = ltp
@@ -234,12 +280,38 @@ func ExecuteBasketOrders(
 				})
 				fmt.Printf("Error placing %s %s order for %s: %v\n", strings.ToUpper(orderVariety), strings.ToUpper(order.TransactionType), order.TradingSymbol, errMsg)
 			} else {
-				line := fmt.Sprintf("Placed %s %s order %s for %d shares of %s @ %s%.2f at %s",
-					strings.ToUpper(orderVariety), strings.ToUpper(order.TransactionType), result.OrderID, order.Quantity, order.TradingSymbol, mktCfg.Currency, execPrice, orderNow)
+				placedOrderIDs = append(placedOrderIDs, result.OrderID)
+				placedOrdersByID[result.OrderID] = regOrder
+				if isSell {
+					sellOrderIDs = append(sellOrderIDs, result.OrderID)
+				}
+				line := fmt.Sprintf("Placed %s %s order %s for %d shares of %s @ %s%.2f%s at %s",
+					strings.ToUpper(orderVariety), strings.ToUpper(order.TransactionType), result.OrderID, order.Quantity, order.TradingSymbol, mktCfg.Currency, execPrice, priceTag, orderNow)
 				successLines = append(successLines, line)
 				fmt.Println(line)
 			}
 		}
+	}
+
+	// 0. Post-execution fill verification (read-only via optional kite-cli)
+	//    + optional interactive "Chase Once" ModifyOrder for unfilled OPEN orders.
+	if useMarketableLimits && len(placedOrderIDs) > 0 && kiteCLI != nil && kiteCLI.Available() {
+		time.Sleep(3 * time.Second)
+		fCtx, fCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if orders, err := kiteCLI.Orders(fCtx); err == nil {
+			summary := formatFillSummary(placedOrderIDs, orders, mktCfg.Currency)
+			if summary != "" {
+				fmt.Print(summary)
+				successLines = append(successLines, strings.TrimRight(summary, "\n"))
+			}
+			if reader != nil {
+				if mod, ok := b.(orderModifier); ok {
+					modifiedLines := promptAndModifyOpenOrders(fCtx, kiteCLI, mod, orderVariety, placedOrdersByID, orders, reader, mktCfg.Currency)
+					successLines = append(successLines, modifiedLines...)
+				}
+			}
+		}
+		fCancel()
 	}
 
 	// 1. Write successful orders log if any succeeded
@@ -261,6 +333,284 @@ func ExecuteBasketOrders(
 		}
 	}
 	return len(successLines) > 0
+}
+
+func fetchFreshKiteQuotes(ctx context.Context, cli *kitecli.Client, orders []broker.Order) map[string]kitecli.Quote {
+	seen := make(map[string]bool, len(orders))
+	keys := make([]string, 0, len(orders))
+	for _, o := range orders {
+		k := o.Exchange + ":" + o.TradingSymbol
+		if !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	quotes, err := cli.Quote(ctx, keys)
+	if err != nil {
+		return nil
+	}
+	return quotes
+}
+
+func warnUnfilledSells(ctx context.Context, cli *kitecli.Client, sellOrderIDs []string) {
+	orders, err := cli.Orders(ctx)
+	if err != nil {
+		return
+	}
+	byID := make(map[string]kitecli.OrderStatus, len(orders))
+	for _, o := range orders {
+		byID[o.OrderID] = o
+	}
+	for _, id := range sellOrderIDs {
+		st, ok := byID[id]
+		if !ok || strings.EqualFold(st.Status, "COMPLETE") {
+			continue
+		}
+		fmt.Printf("  ⚠ SELL %s (%s) is still %s (%d/%d filled) — subsequent BUYs may need extra cash.\n",
+			st.Tradingsymbol, id, st.Status, st.FilledQuantity, st.Quantity)
+	}
+}
+
+// formatFillSummary builds a human-readable post-placement fill report for the
+// given order IDs, including cancel hints for any orders left OPEN.
+func formatFillSummary(placedIDs []string, statuses []kitecli.OrderStatus, currency string) string {
+	if len(placedIDs) == 0 || len(statuses) == 0 {
+		return ""
+	}
+	byID := make(map[string]kitecli.OrderStatus, len(statuses))
+	for _, s := range statuses {
+		byID[s.OrderID] = s
+	}
+
+	var b strings.Builder
+	b.WriteString("\n═══ POST-EXECUTION FILL CHECK (kite-cli) ═══\n")
+	var completeCount, openCount, rejectedCount int
+	var cancelHints []string
+
+	for _, id := range placedIDs {
+		s, ok := byID[id]
+		if !ok {
+			continue
+		}
+		switch strings.ToUpper(s.Status) {
+		case "COMPLETE":
+			completeCount++
+			b.WriteString(fmt.Sprintf("  ✓ COMPLETE  %s %s (%s): %d/%d @ avg %s%.2f\n",
+				s.TransactionType, s.Tradingsymbol, id, s.FilledQuantity, s.Quantity, currency, s.AveragePrice))
+		case "REJECTED", "CANCELLED":
+			rejectedCount++
+			reason := s.StatusMessage
+			if reason == "" {
+				reason = "no reason provided"
+			}
+			b.WriteString(fmt.Sprintf("  ✗ %-9s %s %s (%s): %s\n",
+				strings.ToUpper(s.Status), s.TransactionType, s.Tradingsymbol, id, reason))
+		default:
+			openCount++
+			b.WriteString(fmt.Sprintf("  ⏳ %-9s %s %s (%s): %d/%d filled (limit %s%.2f)\n",
+				strings.ToUpper(s.Status), s.TransactionType, s.Tradingsymbol, id, s.FilledQuantity, s.Quantity, currency, s.Price))
+			cancelHints = append(cancelHints, fmt.Sprintf("kite orders cancel --variety regular %s", id))
+		}
+	}
+
+	b.WriteString(fmt.Sprintf("Summary: %d complete, %d open/pending, %d rejected/cancelled\n",
+		completeCount, openCount, rejectedCount))
+	if len(cancelHints) > 0 {
+		b.WriteString("Unfilled order cancel commands (dry-run by default):\n")
+		for _, h := range cancelHints {
+			b.WriteString("  " + h + "\n")
+		}
+	}
+	return b.String()
+}
+
+// MaxChasePct caps how far an interactive "Chase Once" ModifyOrder may move
+// from the order's original intended LTP (1.5%).
+const MaxChasePct = 0.015
+
+// orderModifier is an optional broker capability for modifying an OPEN order
+// in place (avoiding cancel+replace duplicate-fill risk).
+type orderModifier interface {
+	ModifyOrder(variety, orderID string, order broker.Order) (broker.OrderResult, error)
+}
+
+type chaseCandidate struct {
+	OrderID      string
+	Order        broker.Order
+	CurrentLimit float64
+	LiveTopPrice float64
+	NewLimit     float64
+	ChasePct     float64 // signed move from original LTP (BUY +, SELL -)
+	FilledQty    int
+	Capped       bool
+}
+
+// planOpenOrderChase inspects OPEN orders against fresh quotes and builds
+// collar-capped ModifyOrder candidates. Circuit-locked symbols (zero visible
+// opposite-side depth) are skipped so we preserve queue priority instead of
+// chasing into an empty book.
+func planOpenOrderChase(
+	placedByID map[string]broker.Order,
+	statuses []kitecli.OrderStatus,
+	freshQuotes map[string]kitecli.Quote,
+	maxChasePct float64,
+) []chaseCandidate {
+	if maxChasePct <= 0 {
+		maxChasePct = MaxChasePct
+	}
+	var out []chaseCandidate
+	for _, s := range statuses {
+		if !strings.EqualFold(s.Status, "OPEN") {
+			continue
+		}
+		orig, ok := placedByID[s.OrderID]
+		if !ok || orig.Ltp <= 0 {
+			continue
+		}
+		key := orig.Exchange + ":" + orig.TradingSymbol
+		q, ok := freshQuotes[key]
+		if !ok {
+			continue
+		}
+
+		isBuy := strings.EqualFold(orig.TransactionType, "BUY")
+		side := q.Depth.Buy
+		var liveTop float64
+		if isBuy {
+			side = q.Depth.Sell
+		}
+		if len(side) > 0 {
+			var visQty int64
+			for _, lvl := range side {
+				if lvl.Price > 0 && lvl.Quantity > 0 {
+					visQty += lvl.Quantity
+				}
+			}
+			if visQty == 0 {
+				// Circuit-locked / empty book: do not chase.
+				continue
+			}
+			liveTop = side[0].Price
+		}
+		if liveTop <= 0 {
+			liveTop = q.LastPrice
+		}
+
+		qCopy := q
+		proposed := kitecli.MarketableLimitPrice(orig.TransactionType, orig.Ltp, &qCopy, 0, kitecli.DefaultMarketableBufferPct)
+		if proposed <= 0 {
+			continue
+		}
+
+		capped := false
+		if isBuy {
+			maxAllowed := math.Floor(orig.Ltp*(1.0+maxChasePct)*10.0+1e-9) / 10.0
+			if proposed > maxAllowed {
+				proposed = maxAllowed
+				capped = true
+			}
+			if proposed <= s.Price {
+				// Current limit is already at or above proposed marketable limit.
+				continue
+			}
+		} else {
+			minAllowed := math.Ceil(orig.Ltp*(1.0-maxChasePct)*10.0-1e-9) / 10.0
+			if proposed < minAllowed {
+				proposed = minAllowed
+				capped = true
+			}
+			if proposed >= s.Price {
+				continue
+			}
+		}
+
+		chasePct := (proposed - orig.Ltp) / orig.Ltp * 100
+		out = append(out, chaseCandidate{
+			OrderID:      s.OrderID,
+			Order:        orig,
+			CurrentLimit: s.Price,
+			LiveTopPrice: liveTop,
+			NewLimit:     proposed,
+			ChasePct:     chasePct,
+			FilledQty:    s.FilledQuantity,
+			Capped:       capped,
+		})
+	}
+	return out
+}
+
+func promptAndModifyOpenOrders(
+	ctx context.Context,
+	cli *kitecli.Client,
+	mod orderModifier,
+	variety string,
+	placedByID map[string]broker.Order,
+	statuses []kitecli.OrderStatus,
+	reader *bufio.Reader,
+	currency string,
+) []string {
+	var openOrders []broker.Order
+	for _, s := range statuses {
+		if strings.EqualFold(s.Status, "OPEN") {
+			if orig, ok := placedByID[s.OrderID]; ok {
+				openOrders = append(openOrders, orig)
+			}
+		}
+	}
+	if len(openOrders) == 0 {
+		return nil
+	}
+
+	freshQuotes := fetchFreshKiteQuotes(ctx, cli, openOrders)
+	if len(freshQuotes) == 0 {
+		return nil
+	}
+	candidates := planOpenOrderChase(placedByID, statuses, freshQuotes, MaxChasePct)
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	fmt.Printf("\n--- Chase Once: Unfilled OPEN Order(s) (max collar %.2f%% from original LTP) ---\n", MaxChasePct*100)
+	for _, c := range candidates {
+		capTag := ""
+		if c.Capped {
+			capTag = " [CAPPED]"
+		}
+		sideLabel := "bid"
+		if strings.EqualFold(c.Order.TransactionType, "BUY") {
+			sideLabel = "ask"
+		}
+		fmt.Printf("  • %s %s (%s, %d/%d filled): limit %s%.2f → %s%.2f (live %s %s%.2f, %+.2f%% vs LTP)%s\n",
+			strings.ToUpper(c.Order.TransactionType), c.Order.TradingSymbol, c.OrderID,
+			c.FilledQty, c.Order.Quantity,
+			currency, c.CurrentLimit, currency, c.NewLimit,
+			sideLabel, currency, c.LiveTopPrice, c.ChasePct, capTag)
+	}
+	fmt.Printf("Modify %d open order(s) in place to chase fresh marketable limit? (y/n): ", len(candidates))
+	input, _ := reader.ReadString('\n')
+	if strings.ToLower(strings.TrimSpace(input)) != "y" {
+		fmt.Println("Left open order(s) unchanged.")
+		return nil
+	}
+
+	var logLines []string
+	for _, c := range candidates {
+		updated := c.Order
+		updated.Price = c.NewLimit
+		if _, err := mod.ModifyOrder(variety, c.OrderID, updated); err != nil {
+			line := fmt.Sprintf("Error modifying OPEN %s order %s (%s): %v",
+				strings.ToUpper(c.Order.TransactionType), c.OrderID, c.Order.TradingSymbol, err)
+			fmt.Println(line)
+			logLines = append(logLines, line)
+		} else {
+			line := fmt.Sprintf("Modified %s %s order %s for %s: %s%.2f → %s%.2f",
+				strings.ToUpper(variety), strings.ToUpper(c.Order.TransactionType), c.OrderID,
+				c.Order.TradingSymbol, currency, c.CurrentLimit, currency, c.NewLimit)
+			fmt.Println(line)
+			logLines = append(logLines, line)
+		}
+	}
+	return logLines
 }
 
 func marketPath() string {

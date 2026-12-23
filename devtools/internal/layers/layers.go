@@ -46,6 +46,7 @@ var Layers = map[string]int{
 	"excel":            0,
 	"golden":           0,
 	"kiteauth":         0, // (India-Path) Kite auto-login/TOTP — zero internal imports; dormant, wired only via cmd
+	"kitecli":          0, // (India-Path) Optional Zerodha kite-cli subprocess wrapper — zero internal imports
 	"logging":          0,
 	"market":           0,
 	"marketdata":       0,

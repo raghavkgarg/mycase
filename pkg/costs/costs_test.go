@@ -10,36 +10,64 @@ import (
 
 func TestCalculate_BuyComponents(t *testing.T) {
 	// 100 shares × ₹500 = ₹50,000 buy
-	// STT     = 0.1%  × 50000 = 50.00
-	// Stamp   = 0.015% × 50000 =  7.50
-	// SEBI    = 0.0001% × 50000 =  0.05
-	// DP      = 0 (buy)
-	// Brokerage = 0
-	// Total   = 57.55
+	// STT      = 0.1%      × 50000 = 50.00
+	// Stamp    = 0.015%    × 50000 =  7.50
+	// Exchange = 0.00307%  × 50000 =  1.535
+	// SEBI     = 0.0001%   × 50000 =  0.05
+	// GST      = 18% × (0 + 1.535 + 0.05) = 0.2853
+	// DP       = 0 (buy)
+	// Total    = 59.3703
 	bd := DefaultZerodha.Calculate("BUY", 100, 500)
+	wantExchange := ExchangeTurnoverRate * 50000
+	wantSEBI := SEBIRate * 50000
+	wantGST := GSTRate * (wantExchange + wantSEBI)
+	wantTotal := 50.00 + 7.50 + wantExchange + wantSEBI + wantGST
+
 	assertClose(t, "TradeValue", bd.TradeValue, 50000)
 	assertClose(t, "STT", bd.STT, 50.00)
 	assertClose(t, "StampDuty", bd.StampDuty, 7.50)
-	assertClose(t, "SEBI", bd.SEBI, 0.05)
+	assertClose(t, "Exchange", bd.Exchange, wantExchange)
+	assertClose(t, "SEBI", bd.SEBI, wantSEBI)
+	assertClose(t, "GST", bd.GST, wantGST)
 	assertClose(t, "DP", bd.DP, 0)
-	assertClose(t, "Total", bd.Total, 57.55)
-	assertClose(t, "CostRatio", bd.CostRatio, 57.55/50000)
+	assertClose(t, "Total", bd.Total, wantTotal)
+	assertClose(t, "CostRatio", bd.CostRatio, wantTotal/50000)
 }
 
 func TestCalculate_SellComponents(t *testing.T) {
 	// 50 shares × ₹1000 = ₹50,000 sell
-	// STT   = 0.1% × 50000 = 50.00
-	// Stamp = 0 (sell)
-	// SEBI  = 0.0001% × 50000 = 0.05
-	// DP    = 15.05 (flat per ISIN)
-	// Total = 65.10
+	// STT      = 0.1%     × 50000 = 50.00
+	// Stamp    = 0 (sell)
+	// Exchange = 0.00307% × 50000 =  1.535
+	// SEBI     = 0.0001%  × 50000 =  0.05
+	// GST      = 18% × (0 + 1.535 + 0.05) = 0.2853
+	// DP       = 15.05 (flat per ISIN)
 	bd := DefaultZerodha.Calculate("SELL", 50, 1000)
+	wantExchange := ExchangeTurnoverRate * 50000
+	wantSEBI := SEBIRate * 50000
+	wantGST := GSTRate * (wantExchange + wantSEBI)
+	wantTotal := 50.00 + wantExchange + DPChargePerISIN + wantSEBI + wantGST
+
 	assertClose(t, "TradeValue", bd.TradeValue, 50000)
 	assertClose(t, "STT", bd.STT, 50.00)
 	assertClose(t, "StampDuty", bd.StampDuty, 0)
+	assertClose(t, "Exchange", bd.Exchange, wantExchange)
 	assertClose(t, "DP", bd.DP, DPChargePerISIN)
-	assertClose(t, "SEBI", bd.SEBI, 0.05)
-	assertClose(t, "Total", bd.Total, 50.00+DPChargePerISIN+0.05)
+	assertClose(t, "SEBI", bd.SEBI, wantSEBI)
+	assertClose(t, "GST", bd.GST, wantGST)
+	assertClose(t, "Total", bd.Total, wantTotal)
+}
+
+// Verifies exact parity with live `kite margins charges` output captured on 2026-12-23
+// for SELL 10 × INFY @ ₹1,105.40 (plus CDSL DP charge billed separately).
+func TestCalculate_MatchesLiveKiteCLICharges(t *testing.T) {
+	bd := DefaultZerodha.Calculate("SELL", 10, 1105.4)
+	assertClose(t, "STT", bd.STT, 11.054)
+	assertClose(t, "Exchange", bd.Exchange, 0.3393578)
+	assertClose(t, "SEBI", bd.SEBI, 0.011054)
+	assertClose(t, "GST", bd.GST, 0.063074124)
+	assertClose(t, "StatutoryWithoutDP", bd.Total-bd.DP, 11.467485924)
+	assertClose(t, "DP", bd.DP, DPChargePerISIN)
 }
 
 func TestCalculate_ZeroQtyReturnsEmpty(t *testing.T) {

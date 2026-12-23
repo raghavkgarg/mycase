@@ -14,7 +14,65 @@ import (
 	"github.com/raghavkgarg/mycase/pkg/broker"
 	"github.com/raghavkgarg/mycase/pkg/config"
 	"github.com/raghavkgarg/mycase/pkg/csvloader"
+	"github.com/raghavkgarg/mycase/pkg/kitecli"
 )
+
+// FormatProposalKiteAlerts returns safe, dry-run-only `kite alerts create ...`
+// commands (never containing `--confirm`) for proposal entries and exits that
+// have a positive price in quotes. Callers can print these for human review.
+func FormatProposalKiteAlerts(p *Proposal, quotes map[string]float64) []string {
+	if p == nil || len(quotes) == 0 {
+		return nil
+	}
+	var cmds []string
+	for _, e := range p.Entries {
+		price := lookupProposalQuote(quotes, e.Ticker)
+		if price <= 0 {
+			continue
+		}
+		lhs := normalizeKiteSymbol(e.Ticker)
+		name := fmt.Sprintf("mycase entry %s", e.Ticker)
+		cmds = append(cmds, kitecli.AlertsCreateDryRun(lhs, "<=", price, "", name))
+	}
+	for _, e := range p.Exits {
+		price := lookupProposalQuote(quotes, e.Ticker)
+		if price <= 0 {
+			continue
+		}
+		lhs := normalizeKiteSymbol(e.Ticker)
+		name := fmt.Sprintf("mycase exit %s", e.Ticker)
+		cmds = append(cmds, kitecli.AlertsCreateDryRun(lhs, "<=", price, "", name))
+	}
+	return cmds
+}
+
+// FormatRegimeKiteAlert builds a dry-run-only index-vs-index comparison alert
+// command (e.g. "NSE:NIFTY 50" > "NSE:NIFTY NEXT 50").
+func FormatRegimeKiteAlert(lhs, op, rhs, name string) string {
+	return kitecli.AlertsCreateDryRun(lhs, op, 0, rhs, name)
+}
+
+func lookupProposalQuote(quotes map[string]float64, ticker string) float64 {
+	if v, ok := quotes[ticker]; ok && v > 0 {
+		return v
+	}
+	if !strings.Contains(ticker, ":") {
+		if v, ok := quotes["NSE:"+ticker]; ok && v > 0 {
+			return v
+		}
+		if v, ok := quotes["BSE:"+ticker]; ok && v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func normalizeKiteSymbol(ticker string) string {
+	if strings.Contains(ticker, ":") {
+		return ticker
+	}
+	return "NSE:" + ticker
+}
 
 // FormatProposalAlert builds a rich alert message summarizing the autopilot proposal.
 func FormatProposalAlert(p *Proposal) alert.Alert {
