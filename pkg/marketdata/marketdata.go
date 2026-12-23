@@ -132,6 +132,9 @@ type Fundamentals struct {
 	AnnualInterestExpense    []AnnualMetric
 	AnnualOperatingCashFlow  []AnnualMetric
 	AnnualFreeCashFlow       []AnnualMetric
+	// CarriedForwardSeries records annual slice names retained from the prior
+	// cached record after a partial/failed upstream timeseries fetch.
+	CarriedForwardSeries     []string `json:"CarriedForwardSeries,omitempty"`
 	PEGRatio                 float64
 	ROE                      float64
 	ForwardPE                float64

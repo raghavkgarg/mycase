@@ -1146,7 +1146,9 @@ func isMissingFundamentalOrFetchFail(c paperCandScore) bool {
 		return true
 	}
 	r := strings.ToLower(strings.TrimSpace(c.RejectionReason))
-	return strings.HasPrefix(r, "data_fetch_failed") || strings.Contains(r, "missing fundamental")
+	return strings.HasPrefix(r, "data_fetch_failed") ||
+		strings.Contains(r, "missing fundamental") ||
+		strings.Contains(r, "missing roce data")
 }
 
 func (p *DB) loadClosePricesForDate(ctx context.Context, asOfDate string) (map[string]float64, error) {

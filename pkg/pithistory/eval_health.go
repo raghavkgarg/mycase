@@ -40,6 +40,8 @@ type DataHealthReport struct {
 	ZeroCFOCount             int                        `json:"zero_cfo_count"`
 	ZeroPATCount             int                        `json:"zero_pat_count"`
 	NullDECount              int                        `json:"null_de_count"`
+	MissingDSORevCount       int                        `json:"missing_dso_rev_count"`
+	CarriedForwardCount      int                        `json:"carried_forward_count"`
 	DroppedHoldingsCount     int                        `json:"dropped_holdings_count"`
 	DroppedHoldingTickers    []string                   `json:"dropped_holding_tickers"`
 	PriceSpikeCount          int                        `json:"price_spike_count"`
@@ -126,7 +128,7 @@ FROM t_prices;
 		SELECT COUNT(*)
 		FROM v_pit_candidate_scores
 		WHERE as_of_date = ? AND index_name = ? AND method = ? 
-		  AND (data_fetch_failed = true OR rejection_reason LIKE 'DATA_FETCH_FAILED%' OR rejection_reason LIKE '%Missing fundamental%')
+		  AND (data_fetch_failed = true OR rejection_reason LIKE 'DATA_FETCH_FAILED%' OR rejection_reason LIKE '%Missing fundamental%' OR rejection_reason LIKE '%Missing ROCE Data%')
 		  AND ticker NOT IN (`+DataHealthExemptionsSQL+`);
 	`, asOfDate, indexName, method).Scan(&rep.MissingDataCount)
 
@@ -205,6 +207,27 @@ WHERE c.as_of_date = ? AND c.index_name = ? AND c.method = ?;
 		&rep.ZeroPATCount,
 		&rep.NullDECount,
 	)
+
+	// 4b. DSO revenue coverage & carry-forward telemetry (non-schema-breaking)
+	_ = p.db.QueryRowContext(ctx, `
+SELECT 
+    count(CASE 
+        WHEN COALESCE(json_array_length(json_extract(f.raw_json, '$.AnnualAccountsReceivable')), 0) >= 2
+         AND COALESCE(json_array_length(json_extract(f.raw_json, '$.AnnualRevenue')), 0) < 2
+        THEN 1 END) AS missing_dso_rev,
+    count(CASE 
+        WHEN COALESCE(json_array_length(json_extract(f.raw_json, '$.CarriedForwardSeries')), 0) > 0
+        THEN 1 END) AS carried_forward
+FROM v_pit_candidate_scores c
+LEFT JOIN fundamentals f ON c.ticker = f.ticker
+WHERE c.as_of_date = ? AND c.index_name = ? AND c.method = ?;
+`, asOfDate, indexName, method).Scan(&rep.MissingDSORevCount, &rep.CarriedForwardCount)
+	if rep.MissingDSORevCount > 0 {
+		slog.WarnContext(ctx, "data_health.missing_dso_revenue", "as_of_date", asOfDate, "count", rep.MissingDSORevCount)
+	}
+	if rep.CarriedForwardCount > 0 {
+		slog.WarnContext(ctx, "data_health.annual_series_carried_forward", "as_of_date", asOfDate, "count", rep.CarriedForwardCount)
+	}
 
 	// 5. Silent drops of active holdings
 	if prevDate != "" {

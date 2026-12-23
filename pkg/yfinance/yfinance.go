@@ -481,10 +481,27 @@ func FetchFundamentals(ctx context.Context, tickers []string) (map[string]Fundam
 
 	for res := range results {
 		if res.err == nil {
-			fundamentals[res.ticker] = res.fund
 			fund := res.fund
+			if prior := loadCachedFundamentalsAnyAge(ctx, res.ticker); prior != nil {
+				if carried := mergeAnnualSeriesCarryForward(&fund, prior); len(carried) > 0 {
+					fund.CarriedForwardSeries = carried
+					slog.WarnContext(ctx, "fundamentals.series_carried_forward", "ticker", res.ticker, "series", carried)
+				}
+			}
+			if len(fund.AnnualRevenue) < 2 && len(fund.EarningsHistory) >= 2 {
+				if backfilled := backfillAnnualRevenueFromEarnings(
+					res.ticker,
+					fund.EarningsHistory,
+					fund.AnnualAccountsReceivable,
+					fund.AnnualOperatingIncome,
+					fund.AnnualTotalAssets,
+				); len(backfilled) >= 2 {
+					fund.AnnualRevenue = backfilled
+				}
+			}
+			fundamentals[res.ticker] = fund
 			storeFundamentalsCache(ctx, res.ticker, &fund)
-			saveToCache("fundamentals", res.ticker, res.fund)
+			saveToCache("fundamentals", res.ticker, fund)
 		} else {
 			// Skip this ticker but don't fail the whole execution (API discipline: fail gracefully).
 			if IsStructuralREITExemption(res.ticker) {

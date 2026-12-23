@@ -351,6 +351,38 @@ func CalculateDSO(f *Fundamentals) (bool, float64, float64) {
 			arCommonDates = append(arCommonDates, d)
 		}
 	}
+	if len(arCommonDates) < 2 {
+		// Fallback: align by 4-digit fiscal year (latest date per year) for
+		// records whose AnnualRevenue used year-only dates (e.g. "2026" vs "2026-03-31").
+		revByYear := make(map[string]AnnualMetric)
+		for _, r := range f.AnnualRevenue {
+			if len(r.Date) < 4 || r.Value <= 0 {
+				continue
+			}
+			yr := r.Date[:4]
+			if prev, ok := revByYear[yr]; !ok || r.Date > prev.Date {
+				revByYear[yr] = r
+			}
+		}
+		arByYear := make(map[string]AnnualMetric)
+		for _, ar := range f.AnnualAccountsReceivable {
+			if len(ar.Date) < 4 || ar.Value <= 0 {
+				continue
+			}
+			yr := ar.Date[:4]
+			if prev, ok := arByYear[yr]; !ok || ar.Date > prev.Date {
+				arByYear[yr] = ar
+			}
+		}
+		arDateMap = make(map[string]*arRev)
+		arCommonDates = nil
+		for yr, r := range revByYear {
+			if ar, ok := arByYear[yr]; ok {
+				arDateMap[ar.Date] = &arRev{rev: r.Value, ar: ar.Value}
+				arCommonDates = append(arCommonDates, ar.Date)
+			}
+		}
+	}
 	sort.Strings(arCommonDates)
 	if len(arCommonDates) < 2 {
 		return false, 0.0, 0.0

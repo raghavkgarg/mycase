@@ -693,6 +693,11 @@ func isEligible(
 				lagDays = hardFilters.FundamentalsLagDays
 			}
 
+			if len(f.AnnualOperatingIncome) == 0 || len(f.AnnualTotalAssets) == 0 || len(f.AnnualCurrentLiabilities) == 0 {
+				stats.EliminatedROCE++
+				return false, "Missing ROCE Data (fetch gap)"
+			}
+
 			if !checkROCE(&f, roceFloor, asOf, lagDays) {
 				stats.EliminatedROCE++
 				return false, fmt.Sprintf("Low Capital Efficiency (ROCE < %.1f%%)", roceFloor*100.0)

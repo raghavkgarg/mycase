@@ -129,6 +129,22 @@ func checkFundamentalsCache(ctx context.Context, ticker string) (*Fundamentals, 
 	return &f, fetchedAt, true
 }
 
+func loadCachedFundamentalsAnyAge(ctx context.Context, ticker string) *Fundamentals {
+	c := getCache()
+	if c == nil {
+		return nil
+	}
+	data, _, _, err := c.GetFundamentalsJSONWithTime(ctx, ticker)
+	if err != nil || len(data) == 0 {
+		return nil
+	}
+	var f Fundamentals
+	if json.Unmarshal(data, &f) != nil {
+		return nil
+	}
+	return &f
+}
+
 func storeFundamentalsCache(ctx context.Context, ticker string, f *Fundamentals) {
 	c := getCache()
 	if c == nil || f == nil {
