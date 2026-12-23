@@ -3,6 +3,8 @@ package cmd
 import (
 	"bufio"
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -164,6 +166,31 @@ func TestReconcileSharedHoldings_FlagOverride(t *testing.T) {
 
 func TestReconcileSharedHoldings_ExitProtection_Netweb(t *testing.T) {
 	ctx := context.Background()
+
+	// Use isolated temp fixtures so rotating live data/*.csv holdings never break this test.
+	tmp := t.TempDir()
+	themesDir := filepath.Join(tmp, "config", "reference", "india")
+	dataDir := filepath.Join(tmp, "data")
+	if err := os.MkdirAll(themesDir, 0o755); err != nil {
+		t.Fatalf("mkdir themesDir: %v", err)
+	}
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatalf("mkdir dataDir: %v", err)
+	}
+	themesJSON := `[
+  {"name": "Theme AI Advice", "prefix": "My AI", "csv_path": "data/aitheme.csv", "target_weight": 0.5},
+  {"name": "Theme Microsmall", "prefix": "My MicroSmall", "csv_path": "data/microsmall.csv", "target_weight": 0.5}
+]`
+	if err := os.WriteFile(filepath.Join(themesDir, "themes.json"), []byte(themesJSON), 0o644); err != nil {
+		t.Fatalf("write themes.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "aitheme.csv"), []byte("ticker,weight\nNSE:KAYNES,0.05\n"), 0o644); err != nil {
+		t.Fatalf("write aitheme.csv: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "microsmall.csv"), []byte("ticker,weight\nNSE:NETWEB,0.051\n"), 0o644); err != nil {
+		t.Fatalf("write microsmall.csv: %v", err)
+	}
+	t.Chdir(tmp)
 
 	basketFilename := "data/aitheme.csv"
 	// NETWEB has target weight 0.00 (exit), while in microsmall it has 5.1%

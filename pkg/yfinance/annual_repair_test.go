@@ -123,3 +123,39 @@ func TestMergeAnnualSeriesCarryForward(t *testing.T) {
 		t.Fatalf("expected cached AnnualFreeCashFlow carried forward, got %+v", fresh.AnnualFreeCashFlow)
 	}
 }
+
+func TestCalculateDSO_NearZeroBaseFloor(t *testing.T) {
+	// Near-zero base-year DSO (~0.2 days, like ANANDRATHI) must be skipped cleanly.
+	nearZero := &Fundamentals{
+		AnnualRevenue: []AnnualMetric{
+			{Date: "2025-03-31", Value: 10000},
+			{Date: "2026-03-31", Value: 10000},
+		},
+		AnnualAccountsReceivable: []AnnualMetric{
+			{Date: "2025-03-31", Value: 5.5}, // ~0.20 days DSO
+			{Date: "2026-03-31", Value: 2700},
+		},
+	}
+	if passed, dsoPrev, dsoLatest := CalculateDSO(nearZero); passed || dsoPrev != 0 || dsoLatest != 0 {
+		t.Fatalf("expected near-zero base DSO skipped (false, 0, 0), got (%v, %.2f, %.2f)", passed, dsoPrev, dsoLatest)
+	}
+
+	// Normal base-year DSO (~23.4 days, like HONASA) must still be evaluated.
+	normal := &Fundamentals{
+		AnnualRevenue: []AnnualMetric{
+			{Date: "2025-03-31", Value: 10000},
+			{Date: "2026-03-31", Value: 10000},
+		},
+		AnnualAccountsReceivable: []AnnualMetric{
+			{Date: "2025-03-31", Value: 640}, // ~23.36 days DSO
+			{Date: "2026-03-31", Value: 829}, // ~30.26 days DSO (+29.5%)
+		},
+	}
+	passed, dsoPrev, dsoLatest := CalculateDSO(normal)
+	if passed {
+		t.Fatalf("expected HONASA-style DSO spike to return passed=false")
+	}
+	if dsoPrev < 20.0 || dsoLatest <= dsoPrev {
+		t.Fatalf("unexpected normal DSO values: prev=%.2f latest=%.2f", dsoPrev, dsoLatest)
+	}
+}

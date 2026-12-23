@@ -394,6 +394,12 @@ func CalculateDSO(f *Fundamentals) (bool, float64, float64) {
 	dsoLatest := (arDateMap[latestArDate].ar / arDateMap[latestArDate].rev) * 365.0
 	dsoPrev := (arDateMap[prevArDate].ar / arDateMap[prevArDate].rev) * 365.0
 
+	// Guard against near-zero base-year receivables (e.g. ANANDRATHI +49,171.5%)
+	// producing artificial YoY percentage blowups.
+	if dsoPrev < 5.0 {
+		return false, 0.0, 0.0
+	}
+
 	dsoTarget := dsoPrev
 	if len(arCommonDates) >= 3 {
 		twoAgoArDate := arCommonDates[len(arCommonDates)-3]

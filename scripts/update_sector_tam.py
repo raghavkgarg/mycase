@@ -78,16 +78,19 @@ def fetch_latest_cagr(sector):
     return None
 
 def main():
-    config_path = os.path.join("config", "reference", "india", "sector_tam.json")
-    if not os.path.exists(config_path):
-        config_path = os.path.join("config", "sector_tam.json")
-    if not os.path.exists(config_path):
-        print(f"Error: {config_path} not found.", file=sys.stderr)
+    seed_path = os.path.join("config", "reference", "india", "sector_tam.json")
+    if not os.path.exists(seed_path):
+        seed_path = os.path.join("config", "sector_tam.json")
+    runtime_path = os.path.join("data", "sector_tam_runtime.json")
+
+    read_path = runtime_path if os.path.exists(runtime_path) else seed_path
+    if not os.path.exists(read_path):
+        print(f"Error: {seed_path} not found.", file=sys.stderr)
         sys.exit(1)
-        
-    with open(config_path, "r") as f:
+
+    with open(read_path, "r") as f:
         tam_db = json.load(f)
-        
+
     updated = False
     for sector in list(tam_db.keys()):
         print(f"Updating CAGR forecast for sector: {sector}...")
@@ -96,11 +99,12 @@ def main():
             tam_db[sector] = res
             updated = True
             print(f"  Result: {res}")
-            
+
     if updated:
-        with open(config_path, "w") as f:
+        os.makedirs(os.path.dirname(runtime_path), exist_ok=True)
+        with open(runtime_path, "w") as f:
             json.dump(tam_db, f, indent=2)
-        print("Successfully updated sector_tam.json with latest CAGR forecasts.")
+        print(f"Successfully updated {runtime_path} with latest CAGR forecasts.")
     else:
         print("No updates made.")
 
