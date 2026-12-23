@@ -208,7 +208,7 @@ WHERE c.as_of_date = ? AND c.index_name = ? AND c.method = ?;
 		&rep.NullDECount,
 	)
 
-	// 4b. DSO revenue coverage & carry-forward telemetry (non-schema-breaking)
+	// 4b. DSO revenue coverage & carry-forward telemetry (non-schema-breaking, surfaced in §D1)
 	_ = p.db.QueryRowContext(ctx, `
 SELECT 
     count(CASE 
@@ -222,12 +222,6 @@ FROM v_pit_candidate_scores c
 LEFT JOIN fundamentals f ON c.ticker = f.ticker
 WHERE c.as_of_date = ? AND c.index_name = ? AND c.method = ?;
 `, asOfDate, indexName, method).Scan(&rep.MissingDSORevCount, &rep.CarriedForwardCount)
-	if rep.MissingDSORevCount > 0 {
-		slog.WarnContext(ctx, "data_health.missing_dso_revenue", "as_of_date", asOfDate, "count", rep.MissingDSORevCount)
-	}
-	if rep.CarriedForwardCount > 0 {
-		slog.WarnContext(ctx, "data_health.annual_series_carried_forward", "as_of_date", asOfDate, "count", rep.CarriedForwardCount)
-	}
 
 	// 5. Silent drops of active holdings
 	if prevDate != "" {
@@ -557,7 +551,7 @@ func RenderDataHealthSectionD1(w io.Writer, healthRep *DataHealthReport, latestR
 		ageDays := int((maxFetch - minFetch) / 86400)
 		stalenessStr = fmt.Sprintf(" | Sync Window: %d days (latest %s)", ageDays, maxT)
 	}
-	fmt.Fprintf(w, "  • Fundamental Coverage  : CFO (%.1f%%), PAT (%.1f%%), D/E (%.1f%%)%s\n", cfoPct, patPct, dePct, stalenessStr)
+	fmt.Fprintf(w, "  • Fundamental Coverage  : CFO (%.1f%%), PAT (%.1f%%), D/E (%.1f%%)%s | Missing DSO Rev: %d | Carried Fwd: %d\n", cfoPct, patPct, dePct, stalenessStr, healthRep.MissingDSORevCount, healthRep.CarriedForwardCount)
 
 	// 5. Price Spike & Manual Check
 	spikeStr := "[OK] 0 bars with |1D return| > 40% in trailing 1Y 🟢"
@@ -690,7 +684,7 @@ func RenderDataHealthReport(w io.Writer, healthRep *DataHealthReport, latestRun,
 		ageDays := int((maxFetch - minFetch) / 86400)
 		stalenessStr = fmt.Sprintf(" | Sync Window: %d days (latest %s)", ageDays, maxT)
 	}
-	fmt.Fprintf(w, "  • Fundamental Coverage  : CFO (%.1f%%), PAT (%.1f%%), D/E (%.1f%%)%s\n", cfoPct, patPct, dePct, stalenessStr)
+	fmt.Fprintf(w, "  • Fundamental Coverage  : CFO (%.1f%%), PAT (%.1f%%), D/E (%.1f%%)%s | Missing DSO Rev: %d | Carried Fwd: %d\n", cfoPct, patPct, dePct, stalenessStr, healthRep.MissingDSORevCount, healthRep.CarriedForwardCount)
 
 	// 4b. Price Spike Integrity Sentry (|1D return| > 40%)
 	if healthRep.PriceSpikeCount > 0 {
