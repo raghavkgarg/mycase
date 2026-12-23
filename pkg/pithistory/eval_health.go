@@ -42,6 +42,21 @@ type DataHealthReport struct {
 	NullDECount              int                        `json:"null_de_count"`
 	MissingDSORevCount       int                        `json:"missing_dso_rev_count"`
 	CarriedForwardCount      int                        `json:"carried_forward_count"`
+	// D1.1 Blast-Radius & Fail-Open Leak Sentry (Stage-1 survivors + active/queued book)
+	SurvivorCount         int      `json:"survivor_count,omitempty"`
+	ActiveBookCount       int      `json:"active_book_count,omitempty"`
+	SurvNullLeakCount     int      `json:"surv_null_leak_count"`
+	SurvNullLeakDetails   []string `json:"surv_null_leak_details,omitempty"`
+	SurvDSOBypassTickers  []string `json:"surv_dso_bypass_tickers,omitempty"`
+	SurvCarriedFwdTickers []string `json:"surv_carried_fwd_tickers,omitempty"`
+	SurvAnnOCFDivNonFin   []string `json:"surv_ann_ocf_div_non_fin,omitempty"`
+	SurvAnnOCFDivFinServ  []string `json:"surv_ann_ocf_div_fin_serv,omitempty"`
+	// D1.2 Layer-2 Pool Drift Sentry
+	PrevSurvivorCount   int     `json:"prev_survivor_count,omitempty"`
+	SurvivorDriftDelta  int     `json:"survivor_drift_delta,omitempty"`
+	SurvivorDriftPct    float64 `json:"survivor_drift_pct,omitempty"`
+	SurvivorDriftStatus string  `json:"survivor_drift_status,omitempty"`
+	SurvivorDriftDriver string  `json:"survivor_drift_driver,omitempty"`
 	DroppedHoldingsCount     int                        `json:"dropped_holdings_count"`
 	DroppedHoldingTickers    []string                   `json:"dropped_holding_tickers"`
 	PriceSpikeCount          int                        `json:"price_spike_count"`
@@ -222,6 +237,12 @@ FROM v_pit_candidate_scores c
 LEFT JOIN fundamentals f ON c.ticker = f.ticker
 WHERE c.as_of_date = ? AND c.index_name = ? AND c.method = ?;
 `, asOfDate, indexName, method).Scan(&rep.MissingDSORevCount, &rep.CarriedForwardCount)
+
+	// 4c. D1.1 Blast-Radius & Fail-Open Leak Sentry (Stage-1 survivors union active/queued book)
+	p.populateBlastRadiusTelemetry(ctx, rep, asOfDate, indexName, method)
+
+	// 4d. D1.2 Layer-2 Pool Drift Sentry (session-over-session survivor shift + gate attribution)
+	p.populateLayer2DriftTelemetry(ctx, rep, asOfDate, prevDate, indexName, method)
 
 	// 5. Silent drops of active holdings
 	if prevDate != "" {
@@ -447,45 +468,325 @@ ON CONFLICT (as_of_date, index_name, method) DO UPDATE SET
 }
 
 // RenderDataHealthSectionD1 renders Section D1 in the new compacted layout.
+// populateBlastRadiusTelemetry populates D1.1 metrics scoped strictly to Stage-1
+// survivors (passed_stage1 = true) unioned with active/queued paper_ledger_positions.
+func (p *DB) populateBlastRadiusTelemetry(ctx context.Context, rep *DataHealthReport, asOfDate, indexName, method string) {
+	heldSet := make(map[string]bool)
+	if hRows, err := p.db.QueryContext(ctx, `
+		SELECT DISTINCT ticker
+		FROM paper_ledger_positions
+		WHERE index_name = ? AND method = ?
+		  AND status IN ('OPEN', 'OPEN_PENDING', 'EXIT_PENDING');
+	`, indexName, method); err == nil {
+		for hRows.Next() {
+			var t string
+			if err := hRows.Scan(&t); err == nil && t != "" {
+				heldSet[t] = true
+			}
+		}
+		hRows.Close()
+	}
+	rep.ActiveBookCount = len(heldSet)
+
+	// Count Stage-1 survivors.
+	_ = p.db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM v_pit_candidate_scores
+		WHERE as_of_date = ? AND index_name = ? AND method = ?
+		  AND passed_stage1 = true AND NOT COALESCE(data_fetch_failed, false);
+	`, asOfDate, indexName, method).Scan(&rep.SurvivorCount)
+
+	tag := func(ticker string) string {
+		s := strings.TrimPrefix(ticker, "NSE:")
+		if heldSet[ticker] {
+			return s + " [HELD]"
+		}
+		return s
+	}
+
+	rows, err := p.db.QueryContext(ctx, `
+		WITH target AS (
+			SELECT ticker, sector
+			FROM v_pit_candidate_scores
+			WHERE as_of_date = ? AND index_name = ? AND method = ?
+			  AND passed_stage1 = true AND NOT COALESCE(data_fetch_failed, false)
+			UNION
+			SELECT ticker, sector
+			FROM paper_ledger_positions
+			WHERE index_name = ? AND method = ?
+			  AND status IN ('OPEN', 'OPEN_PENDING', 'EXIT_PENDING')
+		)
+		SELECT
+			t.ticker,
+			COALESCE(t.sector, ''),
+			COALESCE(CAST(json_extract(f.raw_json, '$.MarketCap') AS DOUBLE), 0),
+			COALESCE(CAST(json_extract(f.raw_json, '$.OperatingCashflow') AS DOUBLE), 0),
+			COALESCE(CAST(json_extract(f.raw_json, '$.NetIncome') AS DOUBLE), 0),
+			CASE WHEN json_extract(f.raw_json, '$.DebtToEquity') IS NULL THEN 1 ELSE 0 END,
+			COALESCE(CAST(json_extract(f.raw_json, '$.InsidersPercent') AS DOUBLE), 0),
+			COALESCE(json_array_length(json_extract(f.raw_json, '$.AnnualInterestExpense')), 0),
+			COALESCE(json_extract_string(f.raw_json, '$.DeliveryDate'), ''),
+			COALESCE(json_array_length(json_extract(f.raw_json, '$.AnnualAccountsReceivable')), 0),
+			COALESCE(json_array_length(json_extract(f.raw_json, '$.AnnualRevenue')), 0),
+			COALESCE(json_array_length(json_extract(f.raw_json, '$.CarriedForwardSeries')), 0),
+			COALESCE(json_array_length(json_extract(f.raw_json, '$.AnnualOperatingCashFlow')), 0),
+			COALESCE(CAST(json_extract(f.raw_json, '$.AnnualOperatingCashFlow[-1].Value') AS DOUBLE), 0)
+		FROM target t
+		LEFT JOIN fundamentals f ON t.ticker = f.ticker
+		ORDER BY t.ticker;
+	`, asOfDate, indexName, method, indexName, method)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var ticker, sector, delivDate string
+		var mcap, cfo, pat, insiders, latestAnnOCF float64
+		var deNull, intExpLen, arLen, revLen, cfLen, annOCFLen int
+		if err := rows.Scan(&ticker, &sector, &mcap, &cfo, &pat, &deNull, &insiders, &intExpLen, &delivDate, &arLen, &revLen, &cfLen, &annOCFLen, &latestAnnOCF); err != nil {
+			continue
+		}
+
+		// Zero-tolerance unexpected null/zero leaks inside survivors / active book.
+		var leakFields []string
+		if mcap <= 0 {
+			leakFields = append(leakFields, "MCap")
+		}
+		if cfo == 0 {
+			leakFields = append(leakFields, "CFO")
+		}
+		if pat == 0 {
+			leakFields = append(leakFields, "PAT")
+		}
+		if deNull == 1 {
+			leakFields = append(leakFields, "D/E")
+		}
+		if insiders <= 0 {
+			leakFields = append(leakFields, "Insiders")
+		}
+		if intExpLen == 0 {
+			leakFields = append(leakFields, "IntCov")
+		}
+		if delivDate == "" || delivDate < asOfDate {
+			leakFields = append(leakFields, "DelivDate")
+		}
+		if len(leakFields) > 0 {
+			rep.SurvNullLeakCount++
+			rep.SurvNullLeakDetails = append(rep.SurvNullLeakDetails, fmt.Sprintf("%s(%s)", tag(ticker), strings.Join(leakFields, ",")))
+		}
+
+		// Fail-open DSO bypass (<2yr AnnualRevenue with >=2yr AnnualAccountsReceivable).
+		if arLen >= 2 && revLen < 2 {
+			rep.SurvDSOBypassTickers = append(rep.SurvDSOBypassTickers, tag(ticker))
+		}
+
+		// Carried-forward Yahoo timeseries slices.
+		if cfLen > 0 {
+			rep.SurvCarriedFwdTickers = append(rep.SurvCarriedFwdTickers, tag(ticker))
+		}
+
+		// TTM OCF > 0 with latest AnnualOperatingCashFlow < 0 (separate Financial Services).
+		if cfo > 0 && annOCFLen > 0 && latestAnnOCF < 0 {
+			if strings.Contains(strings.ToLower(sector), "financial") {
+				rep.SurvAnnOCFDivFinServ = append(rep.SurvAnnOCFDivFinServ, tag(ticker))
+			} else {
+				rep.SurvAnnOCFDivNonFin = append(rep.SurvAnnOCFDivNonFin, tag(ticker))
+			}
+		}
+	}
+}
+
+func classifyGateBucket(reason string) string {
+	r := strings.ToLower(reason)
+	switch {
+	case strings.Contains(r, "dso deterioration"):
+		return "DSO gate"
+	case strings.Contains(r, "roce") || strings.Contains(r, "capital efficiency") || strings.Contains(r, "financial roe"):
+		return "ROCE/ROE gate"
+	case strings.Contains(r, "200-day sma"):
+		return "SMA-200 gate"
+	case strings.Contains(r, "52-week high"):
+		return "52W-High gate"
+	case strings.Contains(r, "cash flow quality") || strings.Contains(r, "croic"):
+		return "CF-QUALITY gate"
+	case strings.Contains(r, "debt/equity"):
+		return "D/E gate"
+	case strings.Contains(r, "interest coverage"):
+		return "IntCov gate"
+	case strings.Contains(r, "promoter"):
+		return "Promoter gate"
+	case strings.Contains(r, "market cap"):
+		return "MCap gate"
+	default:
+		return "Other gate"
+	}
+}
+
+// populateLayer2DriftTelemetry computes session-over-session survivor shift and
+// identifies the largest single-gate elimination delta driving the change.
+func (p *DB) populateLayer2DriftTelemetry(ctx context.Context, rep *DataHealthReport, asOfDate, prevDate, indexName, method string) {
+	if prevDate == "" {
+		rep.SurvivorDriftStatus = "🟢 OK (single session)"
+		return
+	}
+	var prevSurv int
+	_ = p.db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM v_pit_candidate_scores
+		WHERE as_of_date = ? AND index_name = ? AND method = ?
+		  AND passed_stage1 = true AND NOT COALESCE(data_fetch_failed, false);
+	`, prevDate, indexName, method).Scan(&prevSurv)
+
+	rep.PrevSurvivorCount = prevSurv
+	delta := rep.SurvivorCount - prevSurv
+	rep.SurvivorDriftDelta = delta
+	if prevSurv > 0 {
+		rep.SurvivorDriftPct = float64(delta) / float64(prevSurv) * 100.0
+	}
+
+	absDelta := delta
+	if absDelta < 0 {
+		absDelta = -absDelta
+	}
+	absPct := rep.SurvivorDriftPct
+	if absPct < 0 {
+		absPct = -absPct
+	}
+
+	icon := "🟢"
+	if rep.SurvivorCount == 0 || rep.SurvivorDriftPct < -35.0 {
+		icon = "🔴"
+	} else if absDelta >= 15 || absPct >= 12.0 {
+		icon = "🟡"
+	}
+
+	// Gate elimination delta attribution.
+	countGates := func(dt string) map[string]int {
+		m := make(map[string]int)
+		rows, err := p.db.QueryContext(ctx, `
+			SELECT COALESCE(rejection_reason, '')
+			FROM v_pit_candidate_scores
+			WHERE as_of_date = ? AND index_name = ? AND method = ?
+			  AND passed_stage1 = false;
+		`, dt, indexName, method)
+		if err != nil {
+			return m
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var r string
+			if err := rows.Scan(&r); err == nil {
+				m[classifyGateBucket(r)]++
+			}
+		}
+		return m
+	}
+
+	currGates := countGates(asOfDate)
+	prevGates := countGates(prevDate)
+	seen := make(map[string]bool)
+	var topGate string
+	var topDiff int
+	for g := range currGates {
+		seen[g] = true
+	}
+	for g := range prevGates {
+		seen[g] = true
+	}
+	for g := range seen {
+		d := currGates[g] - prevGates[g]
+		ad := d
+		if ad < 0 {
+			ad = -ad
+		}
+		atd := topDiff
+		if atd < 0 {
+			atd = -atd
+		}
+		if ad > atd {
+			topGate = g
+			topDiff = d
+		}
+	}
+	if topGate != "" && topDiff != 0 {
+		rep.SurvivorDriftDriver = fmt.Sprintf("%s %+d elim", topGate, topDiff)
+	}
+	rep.SurvivorDriftStatus = fmt.Sprintf("%s Survivor shift %+d (%+.1f%%: %d -> %d)", icon, delta, rep.SurvivorDriftPct, prevSurv, rep.SurvivorCount)
+}
+
+func formatTickerList(items []string, maxShow int) string {
+	if len(items) == 0 {
+		return "none"
+	}
+	if maxShow <= 0 || len(items) <= maxShow {
+		return strings.Join(items, ", ")
+	}
+	return fmt.Sprintf("%s (+%d more)", strings.Join(items[:maxShow], ", "), len(items)-maxShow)
+}
+
+// RenderDataHealthSectionD1 renders the three-tier blast-radius-first D1 section.
 func RenderDataHealthSectionD1(w io.Writer, healthRep *DataHealthReport, latestRun, prevRun *RunSummaryRow, indexName string, minFetch, maxFetch int64) {
-	fmt.Fprintln(w, "\n--- D1. DATA INTEGRITY, TEMPORAL RECENCY & FREEZE ENTROPY SENTRY ---")
-	if healthRep == nil {
-		fmt.Fprintln(w, "  • Active Holding Drops  : [OK] 0 portfolio holdings dropped due to upstream failures.")
+	asOf := ""
+	if latestRun != nil {
+		asOf = latestRun.AsOfDate
+	}
+	fmt.Fprintf(w, "\n--- D1. DATA INTEGRITY, FAIL-OPEN LEAK & DRIFT SENTRY (As-Of: %s) ---\n", asOf)
+	if healthRep == nil || latestRun == nil {
+		fmt.Fprintln(w, "  [OK] Data health telemetry unavailable.")
 		return
 	}
 
-	// 1. Silent Drop Alerts & Provenance Mix (ENH-1.1)
-	if healthRep.ProvenanceMix != "" {
-		fmt.Fprintf(w, "  • Run Provenance & Mix  : %s\n", healthRep.ProvenanceMix)
-	}
-	if latestRun != nil {
-		univDelta := ""
-		if prevRun != nil && prevRun.TotalConstituents > 0 && latestRun.TotalConstituents != prevRun.TotalConstituents {
-			univDelta = fmt.Sprintf(" (Δ %+d vs %s; missing_data=%d)", latestRun.TotalConstituents-prevRun.TotalConstituents, prevRun.AsOfDate, healthRep.MissingDataCount)
-		}
-		note := healthRep.CohortStabilityNote
-		if note == "" {
-			note = fmt.Sprintf("Active universe=%d%s", latestRun.TotalConstituents, univDelta)
-		}
-		fmt.Fprintf(w, "  • Cohort Stability      : %s\n", note)
-	}
-	if latestRun != nil && prevRun != nil {
-		regimeStatus := healthRep.RegimeFreezeStatus
-		if regimeStatus == "" {
-			regimeStatus = EvaluateRegimeFreeze(latestRun, prevRun)
-		}
-		fmt.Fprintf(w, "  • Regime Input Sentry   : %s\n", regimeStatus)
-	}
-	if len(healthRep.DroppedHoldingTickers) > 0 {
-		for _, ticker := range healthRep.DroppedHoldingTickers {
-			fmt.Fprintf(w, "  [CRITICAL ALERT] %s was previously selected, but was silently dropped on %s\n", ticker, latestRun.AsOfDate)
-			fmt.Fprintf(w, "                   -> This is an upstream data fetch failure, NOT a genuine technical/fundamental breakdown!\n")
-		}
+	// [D1.1] BLAST-RADIUS & FAIL-OPEN LEAK SENTRY
+	fmt.Fprintf(w, "\n  [D1.1 BLAST-RADIUS & FAIL-OPEN LEAK SENTRY — Stage-1 Survivors (%d) & Active Book (%d)]\n",
+		healthRep.SurvivorCount, healthRep.ActiveBookCount)
+
+	if healthRep.SurvNullLeakCount == 0 {
+		fmt.Fprintf(w, "  • Unexpected Null Leaks : 0/%d surv 🟢 (MCap, CFO, PAT, D/E, Insiders, IntCov, DelivDate verified)\n", healthRep.SurvivorCount)
 	} else {
-		fmt.Fprintln(w, "  • Active Holding Drops  : [OK] 0 portfolio holdings dropped due to upstream failures.")
+		fmt.Fprintf(w, "  • Unexpected Null Leaks : %d/%d surv 🔴 CRITICAL — %s\n",
+			healthRep.SurvNullLeakCount, healthRep.SurvivorCount, formatTickerList(healthRep.SurvNullLeakDetails, 6))
 	}
 
-	// 2. Temporal Recency Check
+	if len(healthRep.SurvDSOBypassTickers) == 0 {
+		fmt.Fprintf(w, "  • Fail-Open Gate Skips  : 0/%d surv 🟢 (DSO check active; %d/%d univ <2yr Rev)\n",
+			healthRep.SurvivorCount, healthRep.MissingDSORevCount, healthRep.TotalCandidates)
+	} else {
+		fmt.Fprintf(w, "  • Fail-Open Gate Skips  : %d/%d surv 🟡 — DSO bypassed (<2yr Rev w/ >=2yr AR): %s (%d/%d univ)\n",
+			len(healthRep.SurvDSOBypassTickers), healthRep.SurvivorCount,
+			formatTickerList(healthRep.SurvDSOBypassTickers, 5),
+			healthRep.MissingDSORevCount, healthRep.TotalCandidates)
+	}
+
+	if len(healthRep.SurvCarriedFwdTickers) == 0 {
+		fmt.Fprintf(w, "  • Carried-Forward Cache : 0/%d surv 🟢 (%d/%d univ frozen on prior Yahoo timeseries)\n",
+			healthRep.SurvivorCount, healthRep.CarriedForwardCount, healthRep.TotalCandidates)
+	} else {
+		fmt.Fprintf(w, "  • Carried-Forward Cache : %d/%d surv 🟡 — %s (%d/%d univ)\n",
+			len(healthRep.SurvCarriedFwdTickers), healthRep.SurvivorCount,
+			formatTickerList(healthRep.SurvCarriedFwdTickers, 5),
+			healthRep.CarriedForwardCount, healthRep.TotalCandidates)
+	}
+
+	nonFinLen := len(healthRep.SurvAnnOCFDivNonFin)
+	finLen := len(healthRep.SurvAnnOCFDivFinServ)
+	if nonFinLen == 0 && finLen == 0 {
+		fmt.Fprintf(w, "  • TTM vs Annual OCF Gap : 0/%d surv 🟢 (all TTM OCF>0 aligned w/ AnnOCF>=0)\n", healthRep.SurvivorCount)
+	} else if nonFinLen == 0 {
+		fmt.Fprintf(w, "  • TTM vs Annual OCF Gap : 0 non-fin 🟢 | %d FinServ (expected): %s\n",
+			finLen, formatTickerList(healthRep.SurvAnnOCFDivFinServ, 4))
+	} else {
+		finSuffix := ""
+		if finLen > 0 {
+			finSuffix = fmt.Sprintf(" | %d FinServ (expected): %s", finLen, formatTickerList(healthRep.SurvAnnOCFDivFinServ, 3))
+		}
+		fmt.Fprintf(w, "  • TTM vs Annual OCF Gap : %d non-fin surv 🟡 — TTM OCF>0 w/ AnnOCF<0: %s%s\n",
+			nonFinLen, formatTickerList(healthRep.SurvAnnOCFDivNonFin, 5), finSuffix)
+	}
+
+	// [D1.2] TEMPORAL RECENCY, ENTROPY & LAYER-2 DRIFT SENTRY
+	fmt.Fprintln(w, "\n  [D1.2 TEMPORAL RECENCY, ENTROPY & LAYER-2 DRIFT SENTRY]")
+
 	benchBar := latestRun.BenchLastBar
 	if benchBar == "" {
 		benchBar = latestRun.AsOfDate
@@ -511,12 +812,10 @@ func RenderDataHealthSectionD1(w io.Writer, healthRep *DataHealthReport, latestR
 	if healthRep.DeliveryStaleCount > 0 {
 		staleText = fmt.Sprintf("%d OHLCV, %d Deliv stale", healthRep.PricesStaleCount, healthRep.DeliveryStaleCount)
 	}
-	fmt.Fprintf(w, "  • Temporal Recency Check: Benchmark (%s) 🟢 | Breadth (%s) 🟢 | OHLCV & Deliv (%d/%d aligned%s | %s) %s\n",
+	fmt.Fprintf(w, "  • Temporal Recency      : Benchmark (%s) 🟢 | Breadth (%s) 🟢 | OHLCV & Deliv (%d/%d aligned%s | %s) %s\n",
 		benchBar, breadthBar, activeCount-healthRep.PricesStaleCount, healthRep.TotalCandidates, dropNotice, staleText, temporalIcon)
 
-	// 3. Cross-Run Entropy (Freeze Sentry)
 	if healthRep.PairedCandidatesCount > 0 && prevRun != nil {
-		fmt.Fprintf(w, "  • Cross-Run Entropy (Freeze Sentry: %s -> %s):\n", prevRun.AsOfDate, latestRun.AsOfDate)
 		p1Pct := float64(healthRep.FrozenRSCount) / float64(healthRep.PairedCandidatesCount) * 100.0
 		p2Pct := float64(healthRep.FrozenVCPCount) / float64(healthRep.PairedCandidatesCount) * 100.0
 		p3Pct := float64(healthRep.FrozenRVOLCount) / float64(healthRep.PairedCandidatesCount) * 100.0
@@ -529,14 +828,44 @@ func RenderDataHealthSectionD1(w io.Writer, healthRep *DataHealthReport, latestR
 			}
 			return "🟢"
 		}
-		fmt.Fprintf(w, "    - Pillar 1 (Comp RS): %d/%d (%.1f%%) %s | Pillar 2 (VCP ATR): %d/%d (%.1f%%) %s | Pillar 3 (RVOL Z): %d/%d (%.1f%%) %s | Pillar 4 (Deliv Δ): %d/%d (%.1f%%) %s\n",
+		fmt.Fprintf(w, "  • Cross-Run Entropy     : P1 RS: %d/%d (%.1f%%) %s | P2 VCP: %d/%d (%.1f%%) %s | P3 RVOL: %d/%d (%.1f%%) %s | P4 Deliv: %d/%d (%.1f%%) %s\n",
 			healthRep.FrozenRSCount, healthRep.PairedCandidatesCount, p1Pct, pIcon(p1Pct),
 			healthRep.FrozenVCPCount, healthRep.PairedCandidatesCount, p2Pct, pIcon(p2Pct),
 			healthRep.FrozenRVOLCount, healthRep.PairedCandidatesCount, p3Pct, pIcon(p3Pct),
 			healthRep.FrozenDelivCount, healthRep.PairedCandidatesCount, p4Pct, pIcon(p4Pct))
 	}
 
-	// 4. Fundamental Coverage
+	driftLine := healthRep.SurvivorDriftStatus
+	if driftLine == "" {
+		driftLine = "🟢 OK"
+	}
+	if healthRep.SurvivorDriftDriver != "" {
+		driftLine += fmt.Sprintf(" | Primary driver: %s", healthRep.SurvivorDriftDriver)
+	}
+	fmt.Fprintf(w, "  • Layer-2 Pool Drift    : %s\n", driftLine)
+
+	rfStatus := healthRep.RegimeFreezeStatus
+	if rfStatus == "" {
+		rfStatus = EvaluateRegimeFreeze(latestRun, prevRun)
+	}
+	dropBadge := "0 🟢"
+	if healthRep.DroppedHoldingsCount > 0 {
+		dropBadge = fmt.Sprintf("%d 🔴 (%s)", healthRep.DroppedHoldingsCount, strings.Join(healthRep.DroppedHoldingTickers, ", "))
+	}
+	fmt.Fprintf(w, "  • Regime & Holding Drop : %s | Active Holding Drops: %s\n", rfStatus, dropBadge)
+
+	// [D1.3] PROVENANCE, UNIVERSE COVERAGE & MANUAL AUDIT
+	fmt.Fprintln(w, "\n  [D1.3 PROVENANCE, UNIVERSE COVERAGE & MANUAL AUDIT]")
+	provPart := ""
+	if healthRep.ProvenanceMix != "" {
+		provPart = fmt.Sprintf("%s | ConfigSHAs:%d | Clean-LIVE:%d | ", healthRep.ProvenanceMix, healthRep.DistinctConfigSHAs, healthRep.CleanLiveRuns)
+	}
+	cohortPart := healthRep.CohortStabilityNote
+	if cohortPart == "" {
+		cohortPart = fmt.Sprintf("Active universe=%d (missing_data=%d)", healthRep.TotalCandidates, healthRep.MissingDataCount)
+	}
+	fmt.Fprintf(w, "  • Provenance & Cohort   : %s%s\n", provPart, cohortPart)
+
 	cfoPct := 100.0
 	patPct := 100.0
 	dePct := 100.0
@@ -549,11 +878,10 @@ func RenderDataHealthSectionD1(w io.Writer, healthRep *DataHealthReport, latestR
 	if maxFetch > 0 {
 		maxT := time.Unix(maxFetch, 0).Format("2006-01-02")
 		ageDays := int((maxFetch - minFetch) / 86400)
-		stalenessStr = fmt.Sprintf(" | Sync Window: %d days (latest %s)", ageDays, maxT)
+		stalenessStr = fmt.Sprintf(" | Sync Window: %dd (latest %s) 🟢", ageDays, maxT)
 	}
-	fmt.Fprintf(w, "  • Fundamental Coverage  : CFO (%.1f%%), PAT (%.1f%%), D/E (%.1f%%)%s | Missing DSO Rev: %d | Carried Fwd: %d\n", cfoPct, patPct, dePct, stalenessStr, healthRep.MissingDSORevCount, healthRep.CarriedForwardCount)
+	fmt.Fprintf(w, "  • Universe Coverage     : CFO (%.1f%%) | PAT (%.1f%%) | D/E (%.1f%%)%s\n", cfoPct, patPct, dePct, stalenessStr)
 
-	// 5. Price Spike & Manual Check
 	spikeStr := "[OK] 0 bars with |1D return| > 40% in trailing 1Y 🟢"
 	if healthRep.PriceSpikeCount > 0 {
 		if healthRep.PriceSpikeExceptionCount > 0 {
@@ -739,7 +1067,12 @@ func (p *DB) PrintDataHealthSection(ctx context.Context, latestRun, prevRun *Run
 			slog.WarnContext(ctx, "pit.save_data_health_failed", "err", sErr)
 		}
 		var minFetch, maxFetch int64
-		_ = p.db.QueryRowContext(ctx, "SELECT COALESCE(MIN(fetched_at), 0), COALESCE(MAX(fetched_at), 0) FROM fundamentals;").Scan(&minFetch, &maxFetch)
+		_ = p.db.QueryRowContext(ctx, `
+			SELECT COALESCE(MIN(f.fetched_at), 0), COALESCE(MAX(f.fetched_at), 0)
+			FROM v_pit_candidate_scores c
+			JOIN fundamentals f ON c.ticker = f.ticker
+			WHERE c.as_of_date = ? AND c.index_name = ? AND c.method = ?;
+		`, latestRun.AsOfDate, indexName, method).Scan(&minFetch, &maxFetch)
 		RenderDataHealthReport(w, healthRep, latestRun, prevRun, indexName, minFetch, maxFetch)
 	} else {
 		fmt.Fprintln(w, "\n--- 6. DATA INTEGRITY & FRESHNESS SENTRY ---")

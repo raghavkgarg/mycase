@@ -399,7 +399,12 @@ func (p *DB) RunDeepAnalysisWithOptions(ctx context.Context, indexName, method s
 		fmt.Fprintln(w, "=======================================================================================================================")
 
 		var minFetch, maxFetch int64
-		_ = p.db.QueryRowContext(ctx, "SELECT COALESCE(MIN(fetched_at), 0), COALESCE(MAX(fetched_at), 0) FROM fundamentals;").Scan(&minFetch, &maxFetch)
+		_ = p.db.QueryRowContext(ctx, `
+			SELECT COALESCE(MIN(f.fetched_at), 0), COALESCE(MAX(f.fetched_at), 0)
+			FROM v_pit_candidate_scores c
+			JOIN fundamentals f ON c.ticker = f.ticker
+			WHERE c.as_of_date = ? AND c.index_name = ? AND c.method = ?;
+		`, latestRun.AsOfDate, indexName, method).Scan(&minFetch, &maxFetch)
 		RenderDataHealthSectionD1(w, healthRep, &latestRun, prevRun, indexName, minFetch, maxFetch)
 
 		launchpadAlpha, _ := p.AnalyzeLaunchpadAlphaAudit(ctx, indexName, method)
