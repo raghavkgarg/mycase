@@ -858,7 +858,7 @@ func RenderDataHealthSectionD1(w io.Writer, healthRep *DataHealthReport, latestR
 	fmt.Fprintln(w, "\n  [D1.3 PROVENANCE, UNIVERSE COVERAGE & MANUAL AUDIT]")
 	provPart := ""
 	if healthRep.ProvenanceMix != "" {
-		provPart = fmt.Sprintf("%s | ConfigSHAs:%d | Clean-LIVE:%d | ", healthRep.ProvenanceMix, healthRep.DistinctConfigSHAs, healthRep.CleanLiveRuns)
+		provPart = fmt.Sprintf("%s | ", healthRep.ProvenanceMix)
 	}
 	cohortPart := healthRep.CohortStabilityNote
 	if cohortPart == "" {
