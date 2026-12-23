@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
+	"time"
 
 	"text/tabwriter"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/raghavkgarg/mycase/pkg/config"
 	"github.com/raghavkgarg/mycase/pkg/edgar"
 	"github.com/raghavkgarg/mycase/pkg/eod"
+	"github.com/raghavkgarg/mycase/pkg/kitecli"
 	"github.com/raghavkgarg/mycase/pkg/render"
 	"github.com/raghavkgarg/mycase/pkg/themedb"
 	"github.com/urfave/cli/v3"
@@ -188,6 +191,8 @@ var dbAuditPricesCmd = &cli.Command{
 		&cli.StringFlag{Name: "ignore-kind", Value: "DEMERGER", Usage: "Exception category (e.g. DEMERGER, MERGER, LISTING)"},
 		&cli.StringFlag{Name: "ignore-note", Usage: "Note explaining the verified price-spike exception"},
 		&cli.BoolFlag{Name: "list-exceptions", Usage: "List all verified exceptions stored in price_spike_exceptions"},
+		&cli.BoolFlag{Name: "verify-kite", Usage: "Cross-check flagged NSE/BSE spikes against Zerodha kite-cli candles (read-only by default)"},
+		&cli.BoolFlag{Name: "apply-kite", Usage: "With --verify-kite: delete confirmed holiday phantoms & record confirmed real-move exceptions (prints rescale commands for review)"},
 	},
 	Action: runDBAuditPrices,
 }
@@ -273,7 +278,123 @@ func runDBAuditPrices(ctx context.Context, c *cli.Command) error {
 			s.Ticker, s.Date, s.PrevClose, s.Open, s.Close, s.ReturnPct, s.Volume, kind, s.Source)
 	}
 	tw.Flush()
+
+	if c.Bool("verify-kite") {
+		verifySpikesWithKiteCLI(ctx, dc, spikes, threshold, c.Bool("apply-kite"))
+	}
 	return nil
+}
+
+// verifySpikesWithKiteCLI cross-checks flagged NSE/BSE spikes against official
+// Zerodha daily candles via kite-cli. When apply is true, it safely deletes
+// confirmed zero-volume holiday phantom rows and records REAL_MOVE exceptions,
+// while printing exact --rescale-ticker commands for human review.
+func verifySpikesWithKiteCLI(ctx context.Context, dc *cache.Cache, spikes []cache.PriceSpikeRow, threshold float64, apply bool) {
+	cli := kitecli.NewClient()
+	if !cli.Available() {
+		fmt.Println("\n[verify-kite] kite binary not found in PATH — skipped.")
+		return
+	}
+
+	var indian []cache.PriceSpikeRow
+	for _, s := range spikes {
+		if strings.HasPrefix(s.Ticker, "NSE:") || strings.HasPrefix(s.Ticker, "BSE:") {
+			indian = append(indian, s)
+		}
+	}
+	if len(indian) == 0 {
+		fmt.Println("\n[verify-kite] No NSE/BSE spikes to verify.")
+		return
+	}
+
+	fmt.Printf("\n🔍 KITE-CLI SPIKE VERIFICATION (%d NSE/BSE bar(s)):\n", len(indian))
+	tokens := make(map[string]int64)
+	phantomTickers := make(map[string]bool)
+	var realMoves []kitecli.SpikeCheck
+	var splitHints []string
+
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "Ticker\tDate\tVerdict\tKiteClose\tKiteRet%\tNote")
+	fmt.Fprintln(tw, "------\t----\t-------\t---------\t--------\t----")
+
+	for _, s := range indian {
+		tok, ok := tokens[s.Ticker]
+		if !ok {
+			inst, err := cli.Resolve(ctx, s.Ticker)
+			if err != nil {
+				fmt.Fprintf(tw, "%s\t%s\tSKIP\t-\t-\tresolve failed: %v\n", s.Ticker, s.Date, err)
+				tokens[s.Ticker] = -1
+				continue
+			}
+			tok = inst.InstrumentToken
+			tokens[s.Ticker] = tok
+		}
+		if tok <= 0 {
+			continue
+		}
+
+		dt, err := time.Parse("2006-01-02", s.Date)
+		if err != nil {
+			continue
+		}
+		candles, err := cli.HistoricalDay(ctx, tok, dt.AddDate(0, 0, -6), dt.AddDate(0, 0, 6))
+		if err != nil {
+			fmt.Fprintf(tw, "%s\t%s\tSKIP\t-\t-\thistorical failed: %v\n", s.Ticker, s.Date, err)
+			continue
+		}
+		chk := kitecli.ClassifySpike(s.Ticker, s.Date, s.PrevClose, s.Close, s.Volume, candles)
+		kiteCloseStr := "-"
+		kiteRetStr := "-"
+		if chk.KiteClose > 0 {
+			kiteCloseStr = fmt.Sprintf("%.2f", chk.KiteClose)
+		}
+		if chk.KitePrevClose > 0 {
+			kiteRetStr = fmt.Sprintf("%+.2f%%", chk.KiteReturnPct)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", chk.Ticker, chk.Date, chk.Verdict, kiteCloseStr, kiteRetStr, chk.Note)
+
+		switch chk.Verdict {
+		case kitecli.VerdictHolidayPhantom:
+			phantomTickers[chk.Ticker] = true
+		case kitecli.VerdictRealMove:
+			realMoves = append(realMoves, chk)
+		case kitecli.VerdictSplitArtifact:
+			splitHints = append(splitHints, fmt.Sprintf(
+				"mycase db audit-prices --rescale-ticker %s --before %s --factor %.0f",
+				chk.Ticker, chk.Date, chk.SplitFactor))
+		}
+	}
+	tw.Flush()
+
+	if !apply {
+		fmt.Println("\n[verify-kite] Read-only check complete. Re-run with --verify-kite --apply-kite to delete confirmed holiday phantoms and record REAL_MOVE exceptions.")
+	} else {
+		if len(phantomTickers) > 0 {
+			var tList []string
+			for t := range phantomTickers {
+				tList = append(tList, t)
+			}
+			if deleted, err := dc.SanitizeZeroVolPriceSpikes(ctx, threshold, tList...); err != nil {
+				fmt.Printf("⚠ Failed sanitizing phantom bars: %v\n", err)
+			} else {
+				fmt.Printf("✓ Deleted %d confirmed holiday phantom bar(s) across %v.\n", deleted, tList)
+			}
+		}
+		for _, rm := range realMoves {
+			if err := dc.AddPriceSpikeException(ctx, rm.Ticker, rm.Date, "REAL_MOVE", rm.Note); err != nil {
+				fmt.Printf("⚠ Failed recording exception for %s %s: %v\n", rm.Ticker, rm.Date, err)
+			} else {
+				fmt.Printf("✓ Recorded REAL_MOVE exception for %s on %s.\n", rm.Ticker, rm.Date)
+			}
+		}
+	}
+
+	if len(splitHints) > 0 {
+		fmt.Println("\nSuggested pre-split rescale commands (review before running — apply earliest date per ticker):")
+		for _, h := range splitHints {
+			fmt.Println("  " + h)
+		}
+	}
 }
 
 var dbMigrateCmd = &cli.Command{
