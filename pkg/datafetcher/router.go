@@ -21,6 +21,64 @@ type fundamentalsSource interface {
 	FetchFundamentals(ctx context.Context, tickers []string) (map[string]yfinance.Fundamentals, error)
 }
 
+// indiaQuoteSource is the narrow capability the Router needs from kite-cli
+// (or any fake in tests) to fetch live India batch LTP quotes.
+type indiaQuoteSource interface {
+	LTP(ctx context.Context, keys []string) (map[string]float64, error)
+}
+
+// indiaQuotesWithYahooFallback mirrors usPrimaryWithYahooFallback for non-US
+// (India) batch quotes: try kite-cli first when configured; if it fails or
+// omits any tickers, fetch only the missing tickers from Yahoo Finance.
+func indiaQuotesWithYahooFallback(
+	ctx context.Context,
+	tickers []string,
+	primary indiaQuoteSource,
+	yahoo func(context.Context, []string) (map[string]float64, error),
+) (map[string]float64, error) {
+	if primary == nil {
+		slog.DebugContext(ctx, "datafetcher.quotes_served",
+			"source", "yahoo", "reason", "no_kitecli_source", "count", len(tickers))
+		return yahoo(ctx, tickers)
+	}
+	got, err := primary.LTP(ctx, tickers)
+	if err != nil {
+		slog.WarnContext(ctx, "datafetcher.quotes_kitecli_fallback",
+			"source", "yahoo", "reason", "kitecli_error", "count", len(tickers), "err", err)
+		yfGot, yfErr := yahoo(ctx, tickers)
+		if yfErr != nil {
+			return nil, err
+		}
+		return yfGot, nil
+	}
+
+	result := make(map[string]float64, len(tickers))
+	var missing []string
+	for _, t := range tickers {
+		if p, ok := got[t]; ok && p > 0 {
+			result[t] = p
+		} else {
+			missing = append(missing, t)
+		}
+	}
+	if len(missing) == 0 {
+		slog.DebugContext(ctx, "datafetcher.quotes_served", "source", "kitecli", "count", len(tickers))
+		return result, nil
+	}
+
+	slog.WarnContext(ctx, "datafetcher.quotes_kitecli_partial_fallback",
+		"source", "yahoo", "missing", len(missing), "total", len(tickers))
+	yfGot, yfErr := yahoo(ctx, missing)
+	if yfErr != nil {
+		if len(result) > 0 {
+			return result, nil
+		}
+		return nil, yfErr
+	}
+	maps.Copy(result, yfGot)
+	return result, nil
+}
+
 // usPrimaryWithYahooFallback runs the standard US data path as one explicit
 // ordered chain: try the primary (Schwab) first, and on any error log a single
 // structured fallback event and retry the same tickers via Yahoo. If Yahoo also
@@ -66,13 +124,26 @@ func usPrimaryWithYahooFallback[V any](
 type Router struct {
 	schwabClient *schwab.Client     // nil if Schwab is not configured
 	edgarSource  fundamentalsSource // nil if EDGAR is not configured/enabled
+	indiaQuotes  indiaQuoteSource   // nil if optional kite-cli source is not attached
 }
 
 // NewRouter creates a Router. Pass nil for schwabClient if Schwab is not configured
-// (US tickers will fall back to Yahoo Finance). EDGAR is off by default; use
-// WithEDGAR to enable the composite US-fundamentals path.
+// (US tickers will fall back to Yahoo Finance). EDGAR and kite-cli are off by
+// default; use WithEDGAR / WithKiteCLI to enable them.
 func NewRouter(schwabClient *schwab.Client) *Router {
 	return &Router{schwabClient: schwabClient}
+}
+
+// WithKiteCLI attaches an optional kite-cli quote source for India batch
+// quotes (kite-cli → Yahoo fallback). Single-ticker historical methods are
+// intentionally NOT affected to avoid silently splicing price series.
+// Passing nil is a no-op. Returns the Router for chaining.
+func (r *Router) WithKiteCLI(src indiaQuoteSource) *Router {
+	if src == nil {
+		return r
+	}
+	r.indiaQuotes = src
+	return r
 }
 
 // WithEDGAR attaches an EDGAR fundamentals source, enabling the Schwab+EDGAR
@@ -142,13 +213,13 @@ func (r *Router) FetchQuotes(ctx context.Context, tickers []string) (map[string]
 
 	prices := make(map[string]float64, len(tickers))
 
-	// Fetch non-US tickers from Yahoo
+	// Fetch non-US (India) tickers from optional kite-cli source with Yahoo fallback
 	if len(otherTickers) > 0 {
-		yfPrices, err := yfinance.FetchQuotes(ctx, otherTickers)
+		indPrices, err := indiaQuotesWithYahooFallback(ctx, otherTickers, r.indiaQuotes, yfinance.FetchQuotes)
 		if err != nil {
 			return nil, err
 		}
-		maps.Copy(prices, yfPrices)
+		maps.Copy(prices, indPrices)
 	}
 
 	// Fetch US tickers from Schwab (or Yahoo fallback) via the shared ordered chain.

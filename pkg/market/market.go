@@ -45,18 +45,33 @@ func CheckMarketHours() bool {
 	return isOpen
 }
 
-// CalculateGTTParams returns trigger and limit price complying with Zerodha restrictions.
+// DefaultTickSize is the fallback NSE equity tick size when an instrument's
+// exact tick size has not been resolved via kite-cli or broker metadata.
+const DefaultTickSize = 0.10
+
+// RoundToTick rounds price to the nearest valid tickSize increment.
+// When tickSize <= 0, DefaultTickSize (0.10) is used.
+func RoundToTick(price, tickSize float64) float64 {
+	if tickSize <= 0 {
+		tickSize = DefaultTickSize
+	}
+	rounded := math.Round(price/tickSize) * tickSize
+	// Clean floating-point representation noise (e.g. 123.45000000000002).
+	return math.Round(rounded*1e6) / 1e6
+}
+
+// CalculateGTTParamsWithTick returns trigger and limit price complying with Zerodha
+// restrictions, rounded to tickSize (defaults to 0.10 when tickSize <= 0).
 // Trigger: Must differ from LTP by > 0.25% (we use 0.3%).
-// Rounded to nearest 0.10 tick size.
 // Limit price: flat ₹2.00 buffer.
-func CalculateGTTParams(ltp float64, txType string) (float64, float64) {
+func CalculateGTTParamsWithTick(ltp float64, txType string, tickSize float64) (float64, float64) {
 	var triggerPrice float64
 	if strings.ToUpper(txType) == "BUY" {
 		triggerPrice = ltp * 1.003
 	} else {
 		triggerPrice = ltp * 0.997
 	}
-	triggerRounded := math.Round(triggerPrice*10.0) / 10.0
+	triggerRounded := RoundToTick(triggerPrice, tickSize)
 
 	var limitPrice float64
 	if strings.ToUpper(txType) == "BUY" {
@@ -64,13 +79,27 @@ func CalculateGTTParams(ltp float64, txType string) (float64, float64) {
 	} else {
 		limitPrice = ltp - 2.0
 	}
-	limitRounded := math.Round(limitPrice*10.0) / 10.0
+	limitRounded := RoundToTick(limitPrice, tickSize)
 
 	return triggerRounded, limitRounded
 }
 
+// CalculateGTTParams returns trigger and limit price complying with Zerodha restrictions.
+// Trigger: Must differ from LTP by > 0.25% (we use 0.3%).
+// Rounded to nearest 0.10 tick size.
+// Limit price: flat ₹2.00 buffer.
+func CalculateGTTParams(ltp float64, txType string) (float64, float64) {
+	return CalculateGTTParamsWithTick(ltp, txType, DefaultTickSize)
+}
+
+// CalculateBufferedLimitPriceWithTick returns the buffered limit price (3% above LTP)
+// rounded to tickSize (defaults to 0.10 when tickSize <= 0).
+func CalculateBufferedLimitPriceWithTick(ltp, tickSize float64) float64 {
+	bufferPrice := ltp * 1.03
+	return RoundToTick(bufferPrice, tickSize)
+}
+
 // CalculateBufferedLimitPrice returns the buffered limit price (3% above LTP) rounded to the nearest tick size of 0.1.
 func CalculateBufferedLimitPrice(ltp float64) float64 {
-	bufferPrice := ltp * 1.03
-	return math.Round(bufferPrice*10.0) / 10.0
+	return CalculateBufferedLimitPriceWithTick(ltp, DefaultTickSize)
 }

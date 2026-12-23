@@ -111,3 +111,60 @@ func TestCalculateBufferedLimitPrice(t *testing.T) {
 		t.Errorf("expected %.2f, got %.2f", expected2, limitPrice2)
 	}
 }
+
+func TestRoundToTick(t *testing.T) {
+	cases := []struct {
+		name     string
+		price    float64
+		tickSize float64
+		want     float64
+	}{
+		{"0.01 tick (ETFs / sub-₹100)", 117.584, 0.01, 117.58},
+		{"0.05 tick round up", 100.13, 0.05, 100.15},
+		{"0.05 tick round down", 100.12, 0.05, 100.10},
+		{"0.10 tick", 1105.34, 0.10, 1105.30},
+		{"zero tick defaults to 0.10", 1105.36, 0, 1105.40},
+		{"negative tick defaults to 0.10", 1105.36, -0.05, 1105.40},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RoundToTick(tc.price, tc.tickSize)
+			if math.Abs(got-tc.want) > 1e-6 {
+				t.Errorf("RoundToTick(%v, %v) = %v, want %v", tc.price, tc.tickSize, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCalculateGTTParamsWithTick(t *testing.T) {
+	// BUY on 0.05 tick: 117.58 * 1.003 = 117.93274 -> 117.95; limit = 119.58 -> 119.60
+	triggerBuy, limitBuy := CalculateGTTParamsWithTick(117.58, "BUY", 0.05)
+	if math.Abs(triggerBuy-117.95) > 1e-6 {
+		t.Errorf("triggerBuy = %v, want 117.95", triggerBuy)
+	}
+	if math.Abs(limitBuy-119.60) > 1e-6 {
+		t.Errorf("limitBuy = %v, want 119.60", limitBuy)
+	}
+
+	// SELL on 0.01 tick: 117.58 * 0.997 = 117.22726 -> 117.23; limit = 115.58
+	triggerSell, limitSell := CalculateGTTParamsWithTick(117.58, "SELL", 0.01)
+	if math.Abs(triggerSell-117.23) > 1e-6 {
+		t.Errorf("triggerSell = %v, want 117.23", triggerSell)
+	}
+	if math.Abs(limitSell-115.58) > 1e-6 {
+		t.Errorf("limitSell = %v, want 115.58", limitSell)
+	}
+}
+
+func TestCalculateBufferedLimitPriceWithTick(t *testing.T) {
+	// 123.45 * 1.03 = 127.1535 -> 0.01 tick: 127.15, 0.05 tick: 127.15, 0.10 tick: 127.20
+	if got := CalculateBufferedLimitPriceWithTick(123.45, 0.01); math.Abs(got-127.15) > 1e-6 {
+		t.Errorf("0.01 tick: got %v, want 127.15", got)
+	}
+	if got := CalculateBufferedLimitPriceWithTick(123.45, 0.05); math.Abs(got-127.15) > 1e-6 {
+		t.Errorf("0.05 tick: got %v, want 127.15", got)
+	}
+	if got := CalculateBufferedLimitPriceWithTick(123.45, 0); math.Abs(got-127.20) > 1e-6 {
+		t.Errorf("default tick: got %v, want 127.20", got)
+	}
+}

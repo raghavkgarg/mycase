@@ -365,3 +365,92 @@ func TestUSPrimaryWithYahooFallback(t *testing.T) {
 		}
 	})
 }
+
+type fakeIndiaQuoteSource struct {
+	prices map[string]float64
+	err    error
+	calls  int
+}
+
+func (f *fakeIndiaQuoteSource) LTP(_ context.Context, _ []string) (map[string]float64, error) {
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.prices, nil
+}
+
+func TestIndiaQuotesWithYahooFallback(t *testing.T) {
+	ctx := context.Background()
+	tickers := []string{"NSE:INFY", "NSE:TCS"}
+
+	yahooCalled := false
+	yahooWith := func(m map[string]float64, err error) func(context.Context, []string) (map[string]float64, error) {
+		return func(_ context.Context, _ []string) (map[string]float64, error) {
+			yahooCalled = true
+			return m, err
+		}
+	}
+
+	t.Run("kitecli full hit skips yahoo", func(t *testing.T) {
+		yahooCalled = false
+		src := &fakeIndiaQuoteSource{prices: map[string]float64{"NSE:INFY": 1105.3, "NSE:TCS": 2510}}
+		got, err := indiaQuotesWithYahooFallback(ctx, tickers, src, yahooWith(map[string]float64{"NSE:INFY": 1}, nil))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if yahooCalled {
+			t.Fatal("expected yahoo NOT to be called on full kite-cli hit")
+		}
+		if got["NSE:INFY"] != 1105.3 || got["NSE:TCS"] != 2510 {
+			t.Fatalf("unexpected prices: %v", got)
+		}
+	})
+
+	t.Run("kitecli partial hit fetches only missing from yahoo", func(t *testing.T) {
+		var requested []string
+		src := &fakeIndiaQuoteSource{prices: map[string]float64{"NSE:INFY": 1105.3}}
+		got, err := indiaQuotesWithYahooFallback(ctx, tickers, src, func(_ context.Context, ts []string) (map[string]float64, error) {
+			requested = ts
+			return map[string]float64{"NSE:TCS": 2510}, nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(requested) != 1 || requested[0] != "NSE:TCS" {
+			t.Fatalf("expected only NSE:TCS from yahoo, got %v", requested)
+		}
+		if got["NSE:INFY"] != 1105.3 || got["NSE:TCS"] != 2510 {
+			t.Fatalf("unexpected merged prices: %v", got)
+		}
+	})
+
+	t.Run("kitecli error falls back to yahoo", func(t *testing.T) {
+		yahooCalled = false
+		src := &fakeIndiaQuoteSource{err: context.DeadlineExceeded}
+		got, err := indiaQuotesWithYahooFallback(ctx, tickers, src, yahooWith(map[string]float64{"NSE:INFY": 1100, "NSE:TCS": 2500}, nil))
+		if err != nil || !yahooCalled || got["NSE:INFY"] != 1100 {
+			t.Fatalf("expected yahoo fallback on kite-cli error, got %v err=%v yahooCalled=%v", got, err, yahooCalled)
+		}
+	})
+
+	t.Run("nil source uses yahoo directly", func(t *testing.T) {
+		yahooCalled = false
+		got, err := indiaQuotesWithYahooFallback(ctx, tickers, nil, yahooWith(map[string]float64{"NSE:INFY": 1100}, nil))
+		if err != nil || !yahooCalled || got["NSE:INFY"] != 1100 {
+			t.Fatalf("expected yahoo direct call when source is nil, got %v err=%v", got, err)
+		}
+	})
+
+	t.Run("router WithKiteCLI serves India quotes without network", func(t *testing.T) {
+		src := &fakeIndiaQuoteSource{prices: map[string]float64{"NSE:INFY": 1105.3, "NSE:TCS": 2510}}
+		r := NewRouter(nil).WithKiteCLI(src)
+		got, err := r.FetchQuotes(ctx, tickers)
+		if err != nil {
+			t.Fatalf("FetchQuotes: %v", err)
+		}
+		if src.calls != 1 || got["NSE:INFY"] != 1105.3 || got["NSE:TCS"] != 2510 {
+			t.Fatalf("unexpected FetchQuotes result: %v (calls=%d)", got, src.calls)
+		}
+	})
+}
